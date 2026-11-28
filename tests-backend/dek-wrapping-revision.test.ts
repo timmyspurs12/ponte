@@ -1,0 +1,1070 @@
+/**
+ * Phase 2D.2.3: persisted DEK wrapping revisions — migration and function
+ * behaviour suite.
+ *
+ * Every test exercises the REAL PostgreSQL functions and constraints against a
+ * disposable database provisioned through the real runner
+ * (`applyMigrations`) and the two-phase provisioning plan. Nothing here mocks
+ * the SQL functions.
+ *
+ * Coverage:
+ *
+ * - **Migration 009 on a populated database** — a seeded evidence row survives
+ *   the migration; the sidecar table, the four functions and the immutability
+ *   trigger exist with the approved catalogue state (owner, SECURITY DEFINER,
+ *   search_path, volatility, PUBLIC EXECUTE revoked, exact ACL set).
+ * - **Revision constraints** — revision 1 is implicit (no sidecar row); the
+ *   revision-2 NULL-predecessor and revision>2 non-NULL-predecessor CHECKs
+ *   are enforced; gaps and forks are rejected.
+ * - **Append-only trigger** — UPDATE and DELETE on the sidecar fail.
+ * - **Revision 2 and revision 3+ appends** — the append function produces the
+ *   exact predecessor chain.
+ * - **Same-evidence and exact-predecessor enforcement** — a predecessor from
+ *   another evidence record is rejected by the validator.
+ * - **Supersedes-version mismatches** — an append whose supersedes version
+ *   does not match the source fails closed.
+ * - **Invalid history fails closed in read and append** — a corrupted chain
+ *   raises from the read functions and from the append.
+ * - **Digest verification** — the worker-side SHA-256 recomputation matches
+ *   the stored digests; a tampered digest is rejected.
+ * - **AAD reconstruction** — the canonical AAD rebuilt from persisted fields
+ *   equals the existing canonical AAD implementation output.
+ * - **Duplicate operation keys** — matching keys replay idempotently;
+ *   conflicting keys raise.
+ * - **Stale sources and concurrent same-key append** — a behind-source
+ *   append fails; two concurrent same-key appends yield one applied and one
+ *   already_applied.
+ * - **Ambiguous commit recovery** — an operation key persisted before the
+ *   append yields the recovered already_applied outcome.
+ * - **Exact ACL set and PUBLIC revocation** — the bidirectional EXCEPT ALL
+ *   comparison and the operator/app grant surface.
+ *
+ * The suite requires `PONTE_BOOTSTRAP_DATABASE_URL` and skips with an
+ * explicit reason when it is absent.
+ */
+
+import { after, before, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { Pool } from "pg";
+import { applyMigrations } from "../scripts/migrate";
+import {
+  APP_ROLE,
+  DEK_REWRAP_ROLE,
+  DEK_WRAPPING_APPEND_ARGS,
+  DEK_WRAPPING_FUNCTIONS,
+  DEK_WRAPPING_SEARCH_PATH,
+  PONTE_SCHEMA,
+  REWRAP_OPERATOR_ROLE,
+  provisionDatabasePhase1,
+  provisionDatabasePhase2,
+} from "../src/server/database-provisioning";
+import {
+  loadWrappingHistory,
+  reconstructCanonicalAadForRecord,
+  RewrapWorkerError,
+  sha256WrappedDek,
+  verifyHistoryDigests,
+  type WrappingHistoryRow,
+} from "../src/server/rewrap/worker";
+import { buildCanonicalPrivateEvidenceAad } from "../src/server/evidence/aad";
+
+const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+const provisioned = Boolean(bootstrapUrl);
+
+let bootstrap: Pool;
+/** The currently-active test database pool, used by `superuser`. */
+let activePool: Pool | undefined;
+/** The connection string of the currently-active test database. */
+let activeUrl: string | undefined;
+/** Every test-database pool created, so teardown can close them all. */
+const testPools: Pool[] = [];
+
+before(() => {
+  if (!provisioned) return;
+  bootstrap = new Pool({ connectionString: bootstrapUrl, max: 2 });
+});
+
+after(async () => {
+  await bootstrap?.end().catch(() => {});
+});
+
+/** Runs a statement as the superuser against the active test database. */
+async function superuser(sql: string, values: unknown[] = []) {
+  const client = await activePool!.connect();
+  try {
+    return await client.query(sql, values as never[]);
+  } finally {
+    client.release();
+  }
+}
+
+async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool; url: string }> {
+  const name = `ponte_dwr_${prefix}_${randomUUID().slice(0, 8)}`;
+  const client = await bootstrap!.connect();
+  try {
+    await client.query(`CREATE DATABASE ${name}`);
+  } finally {
+    client.release();
+  }
+  const url = bootstrapUrl!.replace(/\/[^/]*$/, `/${name}`);
+  return { name, pool: new Pool({ connectionString: url, max: 4 }), url };
+}
+
+async function dropDatabase(name: string): Promise<void> {
+  const client = await bootstrap!.connect();
+  try {
+    await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+  } finally {
+    client.release();
+  }
+}
+
+/** Provisions + migrates a fresh database and returns its pool. */
+async function provisionedDatabase(prefix: string): Promise<{ name: string; pool: Pool }> {
+  const fresh = await freshDatabase(prefix);
+  activePool = fresh.pool;
+  activeUrl = fresh.url;
+  testPools.push(fresh.pool);
+  await provisionDatabasePhase1(fresh.pool, { allowScratchSchemaCreates: true });
+  await applyMigrations(fresh.pool);
+  await provisionDatabasePhase2(fresh.pool, { allowScratchSchemaCreates: true });
+  return fresh;
+}
+
+/** A connected pool presenting the rewrap-operator principal. */
+async function operatorPool(): Promise<Pool> {
+  await superuser(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD 'test-only-rewrap'`);
+  // Reuse the active test database's host/port; only the principal changes.
+  const connectionString = activeUrl!.replace(
+    /^postgres:\/\/[^/@]+@/,
+    `postgres://${REWRAP_OPERATOR_ROLE}:test-only-rewrap@`,
+  );
+  return new Pool({ connectionString, max: 2 });
+}
+
+/** Minimal valid scaffolding for one evidence record. */
+async function seedEvidence(pool: Pool): Promise<{
+  evidenceId: string;
+  businessId: string;
+  wrappedDek: Buffer;
+}> {
+  const businessId = randomUUID();
+  const userId = randomUUID();
+  const invoiceId = randomUUID();
+  const quoteId = randomUUID();
+  const evidenceId = randomUUID();
+  const wrappedDek = randomBytes(48);
+  await superuser(
+    `INSERT INTO businesses(id,name) VALUES($1,'rewrap fixture')`,
+    [businessId],
+  );
+  await superuser(`INSERT INTO users(id,email) VALUES($1,$2)`, [
+    userId,
+    `${randomUUID()}@example.invalid`,
+  ]);
+  await superuser(
+    `INSERT INTO memberships(business_id,user_id,role,status) VALUES($1,$2,'admin','active')`,
+    [businessId, userId],
+  );
+  // The invoice's `data` JSONB drives generated columns (supplier, wallet,
+  // currencies, due date, description) and the snapshot-consistency CHECK, so
+  // it must be a complete, self-consistent presentation snapshot.
+  const fundingMinor = 1000;
+  const invoiceData = JSON.stringify({
+    id: invoiceId,
+    reference: "REWRAP-1",
+    status: "Funded",
+    fundingMinor,
+    amount: fundingMinor / 100,
+    supplier: "fixture supplier",
+    wallet: "0x2222222222222222222222222222222222222222",
+    fundingCurrency: "BRL",
+    settlementCurrency: "USDG",
+    due: "2027-01-01",
+    description: "rewrap fixture",
+  });
+  await superuser(
+    `INSERT INTO invoices(id,business_id,reference,funding_minor,status,data)
+     VALUES($1,$2,$3,$4,'Funded',$5::jsonb)`,
+    [invoiceId, businessId, "REWRAP-1", fundingMinor, invoiceData],
+  );
+  await superuser(
+    `INSERT INTO quotes(id,business_id,invoice_id,source,simulated,data,expires_at)
+     VALUES($1,$2,$3,'simulation-fixed-525',true,'{}'::jsonb,
+            date_trunc('milliseconds', now() + interval '1 hour'))`,
+    [quoteId, businessId, invoiceId],
+  );
+  await superuser(
+    `INSERT INTO route_decision_evidence(
+       id, business_id, invoice_id, quote_id, created_by_user_id,
+       routing_correlation_id, public_evidence_id, evidence_schema_version,
+       quote_schema_version, chain_id, registry_address, sequence, evidence_kind,
+       selected_route_code, quote_snapshot_hash, previous_payload_hash,
+       payload_hash, envelope_version, content_algorithm, ciphertext, nonce,
+       authentication_tag, wrapped_dek, kms_provider, wrapped_dek_algorithm,
+       wrapped_dek_format, kms_key_reference, kms_key_version, aad_version
+     ) VALUES(
+       $1,$2,$3,$4,$5,$6,$7,1,1,421614,$8,1,1,1,$9,$10,$11,1,'AES-256-GCM',
+       $12,$13,$14,$15,'local-test-only','LOCAL_TEST_RANDOM_BYTES_V1',
+       'local-test-random-bytes-v1','local-test-only/fixture/v1',
+       'local-test-only/fixture/v1',1)`,
+    [
+      evidenceId,
+      businessId,
+      invoiceId,
+      quoteId,
+      userId,
+      randomUUID(),
+      randomBytes(32),
+      Buffer.alloc(20, 2),
+      Buffer.alloc(32, 3),
+      Buffer.alloc(32, 0),
+      Buffer.alloc(32, 4),
+      Buffer.alloc(24, 5),
+      Buffer.alloc(12, 6),
+      Buffer.alloc(16, 7),
+      wrappedDek,
+    ],
+  );
+  return { evidenceId, businessId, wrappedDek };
+}
+
+const APPEND_SQL = `SELECT * FROM public.ponte_append_dek_wrapping_revision(
+  $1::uuid, $2::uuid, $3::bytea, $4::smallint, $5::bytea, $6::bytea,
+  $7::text, $8::text, $9::text, $10::text, $11::text, $12::text
+)`;
+
+/** Resolves a function OID by name in the public schema (exactly one overload). */
+async function functionOid(name: string): Promise<string> {
+  const row = (await superuser(
+    `SELECT p.oid::text AS oid FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public' AND p.proname = $1`,
+    [name],
+  )).rows[0] as { oid: string };
+  return row.oid;
+}
+
+function appendValues(
+  evidenceId: string,
+  businessId: string,
+  operationKey: Buffer,
+  sourceRevision: number,
+  sourceDigest: Buffer,
+  wrappedDek: Buffer,
+  kmsKeyVersion = "local-test-only/fixture/v2",
+  supersedesKmsKeyVersion = "local-test-only/fixture/v1",
+) {
+  return [
+    evidenceId,
+    businessId,
+    operationKey,
+    sourceRevision,
+    sourceDigest,
+    wrappedDek,
+    "local-test-only",
+    "local-test-only/fixture/v2",
+    kmsKeyVersion,
+    "LOCAL_TEST_RANDOM_BYTES_V1",
+    "local-test-random-bytes-v1",
+    supersedesKmsKeyVersion,
+  ];
+}
+
+describe("Phase 2D.2.3 dek wrapping revisions", { skip: !provisioned }, () => {
+  const databases: string[] = [];
+
+  after(async () => {
+    // Close every test pool before dropping the databases: dropping a
+    // database terminates its connections, and a still-open pool would
+    // surface that as an uncaught asynchronous error after the tests ended.
+    await Promise.all(testPools.map((pool) => pool.end().catch(() => {})));
+    testPools.length = 0;
+    activePool = undefined;
+    for (const name of databases) await dropDatabase(name).catch(() => {});
+  });
+
+  test("migration 009 applies on a populated database and leaves the approved catalogue", async () => {
+    const { name, pool } = await provisionedDatabase("catalogue");
+    databases.push(name);
+    const { evidenceId } = await seedEvidence(pool);
+
+    // The evidence row survives the migration untouched.
+    const evidence = await superuser(
+      `SELECT wrapped_dek, kms_key_version FROM route_decision_evidence WHERE id=$1`,
+      [evidenceId],
+    );
+    assert.equal(evidence.rowCount, 1);
+
+    // No revision-1 sidecar row exists: revision 1 is implicit.
+    const sidecar = await superuser(
+      `SELECT COUNT(*)::int AS n FROM dek_wrapping_revision
+       WHERE evidence_record_id=$1`,
+      [evidenceId],
+    );
+    assert.equal(sidecar.rows[0].n, 0);
+
+    // The four functions carry the approved properties.
+    const funcs = await superuser(
+      `SELECT p.proname,
+              pg_get_function_identity_arguments(p.oid) AS args,
+              p.proowner::regrole::text AS owner,
+              p.prosecdef,
+              p.proconfig,
+              p.provolatile
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = $1
+          AND p.proname = ANY($2::text[])
+        ORDER BY p.proname`,
+      [PONTE_SCHEMA, DEK_WRAPPING_FUNCTIONS.map((fn) => fn.name)],
+    );
+    const byName = new Map(funcs.rows.map((row) => [row.proname, row]));
+    for (const fn of DEK_WRAPPING_FUNCTIONS) {
+      const row = byName.get(fn.name);
+      assert.ok(row, `${fn.name} exists`);
+      assert.equal(row.args, fn.args);
+      assert.equal(row.owner, DEK_REWRAP_ROLE);
+      assert.equal(row.prosecdef, true);
+      assert.deepEqual(row.proconfig, [DEK_WRAPPING_SEARCH_PATH]);
+      assert.equal(row.provolatile, fn.volatile);
+    }
+
+    // PUBLIC EXECUTE is revoked on all four.
+    for (const fn of DEK_WRAPPING_FUNCTIONS) {
+      const oid = await functionOid(fn.name);
+      const pub = await superuser(
+        `SELECT has_function_privilege('public', $1::oid, 'EXECUTE') AS can`,
+        [oid],
+      );
+      assert.equal(pub.rows[0].can, false, `${fn.name} PUBLIC EXECUTE revoked`);
+    }
+
+    // The immutability trigger exists and is armed.
+    const triggers = await superuser(
+      `SELECT tgname FROM pg_trigger
+        WHERE NOT tgisinternal AND tgrelid = 'public.dek_wrapping_revision'::regclass`,
+    );
+    assert.ok(
+      triggers.rows.some((row) => row.tgname === "immutable_dek_wrapping_revision"),
+    );
+
+    // The exact seven-entry ACL set via bidirectional EXCEPT ALL.
+    const aclCheck = await superuser(
+      `WITH actual AS (
+         SELECT p.proname,
+                COALESCE(acl.grantor::regrole::text, 'oid:' || acl.grantor::text) AS grantor,
+                CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                     ELSE COALESCE(acl.grantee::regrole::text, 'oid:' || acl.grantee::text)
+                END AS grantee,
+                acl.privilege_type,
+                acl.is_grantable
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace,
+           LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+          WHERE n.nspname = $1
+            AND p.proname = ANY($2::text[])
+       ), expected AS (
+         SELECT * FROM (VALUES
+           ('ponte_validate_dek_wrapping_chain','${DEK_REWRAP_ROLE}','${DEK_REWRAP_ROLE}','EXECUTE',false),
+           ('ponte_get_active_dek_wrapping','${DEK_REWRAP_ROLE}','${DEK_REWRAP_ROLE}','EXECUTE',false),
+           ('ponte_get_active_dek_wrapping','${DEK_REWRAP_ROLE}','${REWRAP_OPERATOR_ROLE}','EXECUTE',false),
+           ('ponte_get_dek_wrapping_history','${DEK_REWRAP_ROLE}','${DEK_REWRAP_ROLE}','EXECUTE',false),
+           ('ponte_get_dek_wrapping_history','${DEK_REWRAP_ROLE}','${REWRAP_OPERATOR_ROLE}','EXECUTE',false),
+           ('ponte_append_dek_wrapping_revision','${DEK_REWRAP_ROLE}','${DEK_REWRAP_ROLE}','EXECUTE',false),
+           ('ponte_append_dek_wrapping_revision','${DEK_REWRAP_ROLE}','${REWRAP_OPERATOR_ROLE}','EXECUTE',false)
+         ) AS t(fn, grantor, grantee, priv, grantable)
+       )
+       SELECT
+         (SELECT COUNT(*)::int FROM (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual) d) AS missing,
+         (SELECT COUNT(*)::int FROM (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected) d) AS unexpected,
+         (SELECT COUNT(*)::int FROM actual) AS total`,
+      [PONTE_SCHEMA, DEK_WRAPPING_FUNCTIONS.map((fn) => fn.name)],
+    );
+    const aclRow = aclCheck.rows[0] as { missing: number; unexpected: number; total: number };
+    assert.equal(aclRow.missing, 0);
+    assert.equal(aclRow.unexpected, 0);
+    assert.equal(aclRow.total, 7);
+  });
+
+  test("revision constraints: revision 2 NULL predecessor, revision>2 non-NULL, no sidecar revision 1", async () => {
+    const { name, pool } = await provisionedDatabase("constraints");
+    databases.push(name);
+    const { evidenceId } = await seedEvidence(pool);
+
+    // Revision 1 as a sidecar row is impossible: revision >= 2.
+    await assert.rejects(
+      () =>
+        superuser(
+          `INSERT INTO dek_wrapping_revision(
+             id, evidence_record_id, revision, operation_key, source_revision,
+             source_wrapped_dek_digest, wrapped_dek, kms_provider,
+             kms_key_reference, kms_key_version, wrapped_dek_algorithm,
+             wrapped_dek_format, supersedes_kms_key_version, previous_revision_id)
+           VALUES(gen_random_uuid(),$1,1,$2,1,$3,$4,'local-test-only',
+             'r','v','LOCAL_TEST_RANDOM_BYTES_V1','local-test-random-bytes-v1','v',NULL)`,
+          [evidenceId, randomBytes(32), randomBytes(32), randomBytes(8)],
+        ),
+      /revision >= 2|CHECK/i,
+    );
+
+    // Revision 2 with a non-NULL predecessor violates the CHECK.
+    await assert.rejects(
+      () =>
+        superuser(
+          `INSERT INTO dek_wrapping_revision(
+             id, evidence_record_id, revision, operation_key, source_revision,
+             source_wrapped_dek_digest, wrapped_dek, kms_provider,
+             kms_key_reference, kms_key_version, wrapped_dek_algorithm,
+             wrapped_dek_format, supersedes_kms_key_version, previous_revision_id)
+           VALUES(gen_random_uuid(),$1,2,$2,1,$3,$4,'local-test-only',
+             'r','v','LOCAL_TEST_RANDOM_BYTES_V1','local-test-random-bytes-v1','v',gen_random_uuid())`,
+          [evidenceId, randomBytes(32), randomBytes(32), randomBytes(8)],
+        ),
+      /CHECK/i,
+    );
+
+    // A gap: revision 3 with no revision-2 predecessor row referenced is a
+    // CHECK violation only when previous_revision_id is NULL; with a
+    // predecessor from nowhere the FK rejects it.
+    await assert.rejects(
+      () =>
+        superuser(
+          `INSERT INTO dek_wrapping_revision(
+             id, evidence_record_id, revision, operation_key, source_revision,
+             source_wrapped_dek_digest, wrapped_dek, kms_provider,
+             kms_key_reference, kms_key_version, wrapped_dek_algorithm,
+             wrapped_dek_format, supersedes_kms_key_version, previous_revision_id)
+           VALUES(gen_random_uuid(),$1,3,$2,2,$3,$4,'local-test-only',
+             'r','v','LOCAL_TEST_RANDOM_BYTES_V1','local-test-random-bytes-v1','v',NULL)`,
+          [evidenceId, randomBytes(32), randomBytes(32), randomBytes(8)],
+        ),
+      /CHECK/i,
+    );
+  });
+
+  test("the sidecar is append-only: UPDATE and DELETE fail", async () => {
+    const { name, pool } = await provisionedDatabase("appendonly");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const appended = await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+    const row = appended.rows[0] as { outcome: string };
+    assert.equal(row.outcome, "applied");
+
+    const sidecarId = (await superuser(
+      `SELECT id FROM dek_wrapping_revision WHERE evidence_record_id=$1`,
+      [evidenceId],
+    )).rows[0] as { id: string };
+
+    await assert.rejects(
+      () => superuser(`UPDATE dek_wrapping_revision SET wrapped_dek = $2 WHERE id=$1`, [
+        sidecarId.id,
+        randomBytes(8),
+      ]),
+      /immutable/i,
+    );
+    await assert.rejects(
+      () => superuser(`DELETE FROM dek_wrapping_revision WHERE id=$1`, [sidecarId.id]),
+      /immutable/i,
+    );
+  });
+
+  test("revision 2 and revision 3+ appends build the exact predecessor chain", async () => {
+    const { name, pool } = await provisionedDatabase("chain");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const first = await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+      "local-test-only/fixture/v2",
+    ));
+    const firstRow = first.rows[0] as {
+      outcome: string;
+      operation_revision: number;
+      current_active_revision: number;
+      current_active_wrapped_dek: Buffer;
+      current_active_kms_key_version: string;
+    };
+    assert.equal(firstRow.outcome, "applied");
+    assert.equal(firstRow.operation_revision, 2);
+    assert.equal(firstRow.current_active_revision, 2);
+    assert.equal(firstRow.current_active_kms_key_version, "local-test-only/fixture/v2");
+
+    // The revision-2 row has a NULL predecessor.
+    const rev2 = await superuser(
+      `SELECT revision, previous_revision_id FROM dek_wrapping_revision
+       WHERE evidence_record_id=$1 AND revision=2`,
+      [evidenceId],
+    );
+    assert.equal(rev2.rows[0].revision, 2);
+    assert.equal(rev2.rows[0].previous_revision_id, null);
+
+    // The active read now returns revision 2.
+    const active = await superuser(
+      `SELECT * FROM public.ponte_get_active_dek_wrapping($1::uuid)`,
+      [evidenceId],
+    );
+    assert.equal(active.rows.length, 1);
+    assert.equal((active.rows[0] as { revision: number }).revision, 2);
+
+    // Revision 3 appends with the exact revision-2 predecessor; it supersedes
+    // revision 2's KMS key version (v2).
+    const rev2Wrapped = (active.rows[0] as { wrapped_dek: Buffer }).wrapped_dek;
+    const second = await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      2,
+      sha256WrappedDek(rev2Wrapped),
+      randomBytes(48),
+      "local-test-only/fixture/v3",
+      "local-test-only/fixture/v2",
+    ));
+    const secondRow = second.rows[0] as { operation_revision: number };
+    assert.equal(secondRow.operation_revision, 3);
+
+    const rev3 = await superuser(
+      `SELECT r3.revision, r3.previous_revision_id, r2.revision AS prev_revision
+         FROM dek_wrapping_revision r3
+         JOIN dek_wrapping_revision r2 ON r2.id = r3.previous_revision_id
+        WHERE r3.evidence_record_id=$1 AND r3.revision=3`,
+      [evidenceId],
+    );
+    assert.equal(rev3.rows[0].revision, 3);
+    assert.equal(rev3.rows[0].prev_revision, 2);
+
+    // The history returns revisions 1, 2, 3 in order.
+    const history = await superuser(
+      `SELECT revision FROM public.ponte_get_dek_wrapping_history($1::uuid)`,
+      [evidenceId],
+    );
+    assert.deepEqual(
+      history.rows.map((row) => (row as { revision: number }).revision),
+      [1, 2, 3],
+    );
+  });
+
+  test("same-evidence and exact-predecessor enforcement: a cross-evidence predecessor is rejected", async () => {
+    const { name, pool } = await provisionedDatabase("predecessor");
+    databases.push(name);
+    const a = await seedEvidence(pool);
+    const b = await seedEvidence(pool);
+
+    // Give record B a revision-2 row, then try to make record A's revision-3
+    // row reference B's revision-2 row. The validator rejects the cross-evidence
+    // predecessor.
+    await superuser(APPEND_SQL, appendValues(
+      b.evidenceId,
+      b.businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(b.wrappedDek),
+      randomBytes(48),
+    ));
+    const bRev2Id = (await superuser(
+      `SELECT id FROM dek_wrapping_revision WHERE evidence_record_id=$1 AND revision=2`,
+      [b.evidenceId],
+    )).rows[0] as { id: string };
+
+    // A revision-3 row for record A whose predecessor points at record B's
+    // revision-2 row: the table CHECK and FK both accept it (revision>2 with
+    // a non-NULL predecessor that exists), so the INSERT succeeds. The
+    // validator enforces same-evidence at read time and fails closed.
+    await superuser(
+      `INSERT INTO dek_wrapping_revision(
+         id, evidence_record_id, revision, operation_key, source_revision,
+         source_wrapped_dek_digest, wrapped_dek, kms_provider,
+         kms_key_reference, kms_key_version, wrapped_dek_algorithm,
+         wrapped_dek_format, supersedes_kms_key_version, previous_revision_id)
+       VALUES(gen_random_uuid(),$1,3,$2,2,$3,$4,'local-test-only',
+         'r','v','LOCAL_TEST_RANDOM_BYTES_V1','local-test-random-bytes-v1','v',$5)`,
+      [a.evidenceId, randomBytes(32), randomBytes(32), randomBytes(8), bRev2Id.id],
+    );
+    await assert.rejects(
+      () => superuser(`SELECT * FROM public.ponte_get_dek_wrapping_history($1::uuid)`, [
+        a.evidenceId,
+      ]),
+      /invalid DEK wrapping chain/i,
+    );
+    await assert.rejects(
+      () => superuser(`SELECT * FROM public.ponte_get_active_dek_wrapping($1::uuid)`, [
+        a.evidenceId,
+      ]),
+      /invalid DEK wrapping chain/i,
+    );
+
+    // A gap: revision 4 referencing revision 2 (skipping revision 3) is
+    // structurally allowed by the CHECK but the validator rejects it. Use a
+    // fresh record C so the chain starts clean.
+    const c = await seedEvidence(pool);
+    await superuser(APPEND_SQL, appendValues(
+      c.evidenceId,
+      c.businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(c.wrappedDek),
+      randomBytes(48),
+    ));
+    const cRev2Id = (await superuser(
+      `SELECT id FROM dek_wrapping_revision WHERE evidence_record_id=$1 AND revision=2`,
+      [c.evidenceId],
+    )).rows[0] as { id: string };
+    await superuser(
+      `INSERT INTO dek_wrapping_revision(
+         id, evidence_record_id, revision, operation_key, source_revision,
+         source_wrapped_dek_digest, wrapped_dek, kms_provider,
+         kms_key_reference, kms_key_version, wrapped_dek_algorithm,
+         wrapped_dek_format, supersedes_kms_key_version, previous_revision_id)
+       VALUES(gen_random_uuid(),$1,4,$2,3,$3,$4,'local-test-only',
+         'r','v','LOCAL_TEST_RANDOM_BYTES_V1','local-test-random-bytes-v1','v',$5)`,
+      [c.evidenceId, randomBytes(32), randomBytes(32), randomBytes(8), cRev2Id.id],
+    );
+    // Revision 4 referencing revision 2 (a gap: revision 3 missing) is
+    // structurally allowed by the CHECK but the validator rejects it.
+    await assert.rejects(
+      () => superuser(`SELECT * FROM public.ponte_get_dek_wrapping_history($1::uuid)`, [
+        c.evidenceId,
+      ]),
+      /invalid DEK wrapping chain/i,
+    );
+    await assert.rejects(
+      () => superuser(`SELECT * FROM public.ponte_get_active_dek_wrapping($1::uuid)`, [
+        c.evidenceId,
+      ]),
+      /invalid DEK wrapping chain/i,
+    );
+  });
+
+  test("supersedes-version mismatches fail closed", async () => {
+    const { name, pool } = await provisionedDatabase("supersedes");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    // The active row's kms_key_version is 'local-test-only/fixture/v1'.
+    // Claiming to supersede a different version fails closed.
+    const values = appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    );
+    values[11] = "local-test-only/WRONG-SUPERSEDES";
+    await assert.rejects(
+      () => superuser(APPEND_SQL, values),
+      /supersedes_kms_key_version/i,
+    );
+  });
+
+  test("invalid history fails closed in append", async () => {
+    const { name, pool } = await provisionedDatabase("appendinvalid");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    // Build a valid revision 2, then corrupt the chain with a direct revision-4
+    // gap row (revision 3 missing).
+    await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+    const rev2Id = (await superuser(
+      `SELECT id FROM dek_wrapping_revision WHERE evidence_record_id=$1 AND revision=2`,
+      [evidenceId],
+    )).rows[0] as { id: string };
+    await superuser(
+      `INSERT INTO dek_wrapping_revision(
+         id, evidence_record_id, revision, operation_key, source_revision,
+         source_wrapped_dek_digest, wrapped_dek, kms_provider,
+         kms_key_reference, kms_key_version, wrapped_dek_algorithm,
+         wrapped_dek_format, supersedes_kms_key_version, previous_revision_id)
+       VALUES(gen_random_uuid(),$1,4,$2,3,$3,$4,'local-test-only',
+         'r','v','LOCAL_TEST_RANDOM_BYTES_V1','local-test-random-bytes-v1','v',$5)`,
+      [evidenceId, randomBytes(32), randomBytes(32), randomBytes(8), rev2Id.id],
+    );
+    await assert.rejects(
+      () => superuser(APPEND_SQL, appendValues(
+        evidenceId,
+        businessId,
+        randomBytes(32),
+        4,
+        randomBytes(32),
+        randomBytes(48),
+      )),
+      /invalid DEK wrapping chain/i,
+    );
+  });
+
+  test("the worker loads the complete history through the operator principal", async () => {
+    const { name, pool } = await provisionedDatabase("loadhistory");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const rev2WrappedDek = randomBytes(48);
+    await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      rev2WrappedDek,
+    ));
+    await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      2,
+      sha256WrappedDek(rev2WrappedDek),
+      randomBytes(48),
+      "local-test-only/fixture/v3",
+      "local-test-only/fixture/v2",
+    ));
+
+    const op = await operatorPool();
+    try {
+      const history = await loadWrappingHistory(op, evidenceId);
+      assert.deepEqual(
+        history.map((row) => row.revision),
+        [1, 2, 3],
+      );
+      // The worker verifies the complete persisted chain from real rows.
+      verifyHistoryDigests(history);
+    } finally {
+      await op.end().catch(() => {});
+    }
+  });
+
+  test("digest verification: stored digests match recomputed SHA-256; tampering is rejected", async () => {
+    const { name, pool } = await provisionedDatabase("digest");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+
+    const history = (await superuser(
+      `SELECT * FROM public.ponte_get_dek_wrapping_history($1::uuid)`,
+      [evidenceId],
+    )).rows as unknown as WrappingHistoryRow[];
+    verifyHistoryDigests(history); // must not throw
+
+    // A tampered digest is rejected.
+    const tampered = history.map((row) =>
+      row.revision === 2
+        ? { ...row, source_wrapped_dek_digest: randomBytes(32) }
+        : row,
+    );
+    assert.throws(
+      () => verifyHistoryDigests(tampered),
+      (error: unknown) =>
+        error instanceof RewrapWorkerError && error.code === "DIGEST_MISMATCH",
+    );
+  });
+
+  test("AAD reconstruction from persisted fields equals the canonical AAD implementation", async () => {
+    const { name, pool } = await provisionedDatabase("aad");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+
+    const history = (await superuser(
+      `SELECT * FROM public.ponte_get_dek_wrapping_history($1::uuid)`,
+      [evidenceId],
+    )).rows as unknown as WrappingHistoryRow[];
+    const reconstructed = reconstructCanonicalAadForRecord(history, evidenceId);
+
+    // The evidence row's persisted identity fields, fed to the existing
+    // canonical AAD builder, must produce the identical buffer.
+    const row = (await superuser(
+      `SELECT business_id, invoice_id, quote_id, public_evidence_id,
+              evidence_schema_version, chain_id, registry_address
+         FROM route_decision_evidence WHERE id=$1`,
+      [evidenceId],
+    )).rows[0] as {
+      business_id: string;
+      invoice_id: string;
+      quote_id: string;
+      public_evidence_id: Buffer;
+      evidence_schema_version: number;
+      chain_id: string;
+      registry_address: Buffer;
+    };
+    const expected = buildCanonicalPrivateEvidenceAad({
+      aadVersion: 1,
+      evidenceRecordId: evidenceId,
+      businessId: row.business_id,
+      invoiceId: row.invoice_id,
+      quoteId: row.quote_id,
+      publicEvidenceId: `0x${row.public_evidence_id.toString("hex")}`,
+      evidenceSchemaVersion: row.evidence_schema_version,
+      chainId: BigInt(row.chain_id),
+      registryAddress: `0x${row.registry_address.toString("hex")}`,
+    });
+    assert.ok(reconstructed.equals(expected));
+  });
+
+  test("matching duplicate operation keys replay idempotently; conflicting keys raise", async () => {
+    const { name, pool } = await provisionedDatabase("duplicate");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const key = randomBytes(32);
+    const values = appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    );
+    const first = await superuser(APPEND_SQL, values);
+    assert.equal((first.rows[0] as { outcome: string }).outcome, "applied");
+
+    // The exact same operation replays.
+    const replay = await superuser(APPEND_SQL, values);
+    const replayRow = replay.rows[0] as { outcome: string; operation_revision: number };
+    assert.equal(replayRow.outcome, "already_applied");
+    assert.equal(replayRow.operation_revision, 2);
+
+    // A conflicting operation (same key, different wrapped DEK) raises.
+    const conflict = appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    );
+    await assert.rejects(
+      () => superuser(APPEND_SQL, conflict),
+      /operation_key conflicts/i,
+    );
+  });
+
+  test("stale sources fail closed", async () => {
+    const { name, pool } = await provisionedDatabase("stale");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+    // Active is now revision 2; a source_revision of 1 is stale.
+    await assert.rejects(
+      () => superuser(APPEND_SQL, appendValues(
+        evidenceId,
+        businessId,
+        randomBytes(32),
+        1,
+        sha256WrappedDek(wrappedDek),
+        randomBytes(48),
+      )),
+      /stale source/i,
+    );
+  });
+
+  test("concurrent same-key append yields one applied and one already_applied", async () => {
+    const { name, pool } = await provisionedDatabase("concurrent");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const key = randomBytes(32);
+    const values = appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    );
+    const [a, b] = await Promise.allSettled([
+      superuser(APPEND_SQL, values),
+      superuser(APPEND_SQL, values),
+    ]);
+    // Exactly one append wins. The loser either observes the winner's commit
+    // (already_applied) or races it to the uniqueness constraint (a
+    // unique-violation), which the CAS still converts into a single applied
+    // row. Both are safe; neither double-applies.
+    const fulfilled = [a, b].filter(
+      (r) => r.status === "fulfilled",
+    ) as Array<PromiseFulfilledResult<{ rows: { outcome: string }[] }>>;
+    const rejected = [a, b].filter(
+      (r) => r.status === "rejected",
+    ) as Array<PromiseRejectedResult>;
+    const outcomes = fulfilled.map((r) => r.value.rows[0].outcome);
+    assert.ok(outcomes.includes("applied"));
+    assert.ok(
+      rejected.every((r) => (r.reason as { code?: string })?.code === "23505")
+        || outcomes.includes("already_applied"),
+      "loser is already_applied or a unique violation, never a second apply",
+    );
+    // The sidecar holds exactly one row for this operation key.
+    const count = await superuser(
+      `SELECT COUNT(*)::int AS n FROM dek_wrapping_revision
+       WHERE evidence_record_id=$1 AND operation_key=$2`,
+      [evidenceId, key],
+    );
+    assert.equal(count.rows[0].n, 1);
+  });
+
+  test("ambiguous commit recovery: a persisted operation key yields already_applied", async () => {
+    const { name, pool } = await provisionedDatabase("ambiguous");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    // Model a commit that won but whose acknowledgement was lost: the exact
+    // same operation was persisted, and the worker retries the identical
+    // inputs. The append recovers it as already_applied instead of failing.
+    const key = randomBytes(32);
+    const targetWrappedDek = randomBytes(48);
+    const values = appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      targetWrappedDek,
+    );
+    const first = await superuser(APPEND_SQL, values);
+    assert.equal((first.rows[0] as { outcome: string }).outcome, "applied");
+
+    const retry = await superuser(APPEND_SQL, values);
+    const retryRow = retry.rows[0] as { outcome: string; operation_revision: number };
+    assert.equal(retryRow.outcome, "already_applied");
+    assert.equal(retryRow.operation_revision, 2);
+    // The retry did not create a second sidecar row.
+    const count = await superuser(
+      `SELECT COUNT(*)::int AS n FROM dek_wrapping_revision
+       WHERE evidence_record_id=$1 AND operation_key=$2`,
+      [evidenceId, key],
+    );
+    assert.equal(count.rows[0].n, 1);
+  });
+
+  test("the operator can EXECUTE the three public functions; the application cannot", async () => {
+    const { name, pool } = await provisionedDatabase("operator");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const op = await operatorPool();
+    try {
+      // The operator reads the active state and history through the real
+      // functions.
+      const active = await op.query(
+        `SELECT * FROM public.ponte_get_active_dek_wrapping($1::uuid)`,
+        [evidenceId],
+      );
+      assert.equal(active.rows.length, 1);
+      assert.equal((active.rows[0] as { revision: number }).revision, 1);
+
+      // The operator appends through the real function.
+      const appended = await op.query(APPEND_SQL, appendValues(
+        evidenceId,
+        businessId,
+        randomBytes(32),
+        1,
+        sha256WrappedDek(wrappedDek),
+        randomBytes(48),
+      ));
+      assert.equal((appended.rows[0] as { outcome: string }).outcome, "applied");
+
+      // The operator cannot EXECUTE the internal validator.
+      await assert.rejects(
+        () => op.query(`SELECT * FROM public.ponte_validate_dek_wrapping_chain($1::uuid)`, [
+          evidenceId,
+        ]),
+        /42501|permission denied/i,
+      );
+    } finally {
+      await op.end().catch(() => {});
+    }
+
+    // The application identity holds no EXECUTE on any of the four functions.
+    // Verified from the catalogue: `has_function_privilege` reports the grant
+    // surface directly, and the exact-ACL test already proved the grantee set
+    // excludes ponte_app and ponte_app_login.
+    for (const fn of DEK_WRAPPING_FUNCTIONS) {
+      const oid = await functionOid(fn.name);
+      const appCan = await superuser(
+        `SELECT has_function_privilege($2::regrole, $1::oid, 'EXECUTE') AS can`,
+        [oid, APP_ROLE],
+      );
+      assert.equal(appCan.rows[0].can, false, `${fn.name}: ${APP_ROLE} EXECUTE denied`);
+    }
+  });
+
+  test("append with a wrong business_id or a missing record returns zero rows", async () => {
+    const { name, pool } = await provisionedDatabase("business");
+    databases.push(name);
+    const { evidenceId, wrappedDek } = await seedEvidence(pool);
+
+    const wrongBusiness = await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      randomUUID(),
+      randomBytes(32),
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+    assert.equal(wrongBusiness.rowCount, 0);
+
+    const missing = await superuser(APPEND_SQL, appendValues(
+      randomUUID(),
+      randomUUID(),
+      randomBytes(32),
+      1,
+      randomBytes(32),
+      randomBytes(48),
+    ));
+    assert.equal(missing.rowCount, 0);
+  });
+
+  test("the append function signature is exactly the reviewed contract", async () => {
+    // Guards the reviewed signature string against drift in the migration.
+    assert.equal(
+      DEK_WRAPPING_APPEND_ARGS,
+      "p_evidence_record_id uuid, p_business_id uuid, p_operation_key bytea,"
+        + " p_source_revision smallint, p_source_wrapped_dek_digest bytea,"
+        + " p_wrapped_dek bytea, p_kms_provider text, p_kms_key_reference text,"
+        + " p_kms_key_version text, p_wrapped_dek_algorithm text,"
+        + " p_wrapped_dek_format text, p_supersedes_kms_key_version text",
+    );
+  });
+});

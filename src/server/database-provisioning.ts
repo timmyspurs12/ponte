@@ -34,13 +34,14 @@ import { Pool } from "pg";
 
 /** Marks the provisioning contract; bump only alongside a design change. */
 /**
- * Identifies the provisioning contract this code implements. Phase 2C.3
- * added the `ponte_routing_lock` role, its membership and the lock-function
- * grants/verification, so the marker is the Phase 2C.3 identifier — the R1
- * (`phase2c2b-r1`) label it replaced described the earlier base contract
- * only and no longer describes the provisioned surface.
+ * Identifies the provisioning contract this code implements. Phase 2D.2.3
+ * added the `ponte_dek_rewrap` / `ponte_rewrap_operator` roles, the
+ * SECURITY DEFINER DEK-wrapping function grants/verification and the
+ * exact seven-entry ACL comparison, so the marker is the Phase 2D.2.3
+ * identifier — the Phase 2C.3 label it replaced described the earlier base
+ * contract only and no longer describes the provisioned surface.
  */
-export const PROVISIONING_VERSION = "phase2c3-routing-lock";
+export const PROVISIONING_VERSION = "phase2d23-dek-rewrapping";
 
 /** The only schema this design touches. */
 export const PONTE_SCHEMA = "public";
@@ -68,6 +69,108 @@ export const ROUTING_LOCK_ROLE = "ponte_routing_lock";
 
 /** The exact identity arguments of the membership lock function. */
 export const ROUTING_LOCK_MEMBERSHIP_ARGS = "p_business_id uuid, p_user_id uuid";
+
+/**
+ * The two Phase 2D.2.3 rewrap roles.
+ *
+ * - `ponte_dek_rewrap` is the NOLOGIN owner of the four SECURITY DEFINER
+ *   DEK-wrapping functions. It holds exactly the evidence column SELECT and
+ *   the sidecar SELECT, INSERT granted by migration 009. Its `rolinherit`
+ *   attribute is the PostgreSQL default (`true`): the role is NOLOGIN and a
+ *   leaf with no memberships, so the attribute has no privilege-inheritance
+ *   consequence. It is deliberately NOT set to NOINHERIT — the attribute is
+ *   documented and read back as `true`.
+ * - `ponte_rewrap_operator` is the LOGIN NOINHERIT identity of the separate
+ *   rewrap worker. NOINHERIT controls the default inheritance setting for
+ *   memberships in which the operator is the member; it does NOT override an
+ *   explicit `WITH INHERIT TRUE`, and it is NOT what prevents other roles
+ *   from inheriting the operator's EXECUTE grants — the option-independent
+ *   zero-members check is. The operator holds EXECUTE on exactly the three
+ *   public worker functions and no table privileges.
+ */
+export const DEK_REWRAP_ROLE = "ponte_dek_rewrap";
+export const REWRAP_OPERATOR_ROLE = "ponte_rewrap_operator";
+
+/** The exact identity arguments of the internal chain validator. */
+export const DEK_WRAPPING_VALIDATOR_ARGS = "p_evidence_record_id uuid";
+/** The exact identity arguments of the active wrapping read. */
+export const DEK_WRAPPING_ACTIVE_ARGS = "p_evidence_record_id uuid";
+/** The exact identity arguments of the history read. */
+export const DEK_WRAPPING_HISTORY_ARGS = "p_evidence_record_id uuid";
+/** The exact identity arguments of the append function. */
+export const DEK_WRAPPING_APPEND_ARGS =
+  "p_evidence_record_id uuid, p_business_id uuid, p_operation_key bytea,"
+  + " p_source_revision smallint, p_source_wrapped_dek_digest bytea,"
+  + " p_wrapped_dek bytea, p_kms_provider text, p_kms_key_reference text,"
+  + " p_kms_key_version text, p_wrapped_dek_algorithm text,"
+  + " p_wrapped_dek_format text, p_supersedes_kms_key_version text";
+/** The shared `SET` configuration all four functions must carry. */
+export const DEK_WRAPPING_SEARCH_PATH = "search_path=pg_catalog, public, pg_temp";
+
+/**
+ * The four Phase 2D.2.3 SECURITY DEFINER functions, with their exact
+ * signatures and expected volatility. Phase 2 verifies every field of these
+ * (existence, identity arguments, return type, owner, SECURITY DEFINER,
+ * search_path, volatility, ACLs) and fails explicitly on any mismatch.
+ */
+export const DEK_WRAPPING_FUNCTIONS = [
+  {
+    name: "ponte_validate_dek_wrapping_chain",
+    args: DEK_WRAPPING_VALIDATOR_ARGS,
+    result: "void",
+    volatile: "s",
+  },
+  {
+    name: "ponte_get_active_dek_wrapping",
+    args: DEK_WRAPPING_ACTIVE_ARGS,
+    result:
+      "TABLE(revision smallint, operation_key bytea, source_revision smallint,"
+      + " source_wrapped_dek_digest bytea, wrapped_dek bytea, kms_provider text,"
+      + " kms_key_reference text, kms_key_version text,"
+      + " wrapped_dek_algorithm text, wrapped_dek_format text,"
+      + " supersedes_kms_key_version text, previous_revision_id uuid,"
+      + " business_id uuid, invoice_id uuid, quote_id uuid,"
+      + " public_evidence_id bytea, evidence_schema_version smallint,"
+      + " chain_id numeric, registry_address bytea)",
+    volatile: "s",
+  },
+  {
+    name: "ponte_get_dek_wrapping_history",
+    args: DEK_WRAPPING_HISTORY_ARGS,
+    result:
+      "TABLE(revision smallint, operation_key bytea, source_revision smallint,"
+      + " source_wrapped_dek_digest bytea, wrapped_dek bytea, kms_provider text,"
+      + " kms_key_reference text, kms_key_version text,"
+      + " wrapped_dek_algorithm text, wrapped_dek_format text,"
+      + " supersedes_kms_key_version text, previous_revision_id uuid,"
+      + " business_id uuid, invoice_id uuid, quote_id uuid,"
+      + " public_evidence_id bytea, evidence_schema_version smallint,"
+      + " chain_id numeric, registry_address bytea)",
+    volatile: "s",
+  },
+  {
+    name: "ponte_append_dek_wrapping_revision",
+    args: DEK_WRAPPING_APPEND_ARGS,
+    result:
+      "TABLE(outcome text, operation_revision smallint, operation_key bytea,"
+      + " source_revision smallint, target_kms_key_reference text,"
+      + " target_kms_key_version text, current_active_revision smallint,"
+      + " current_active_wrapped_dek bytea,"
+      + " current_active_kms_key_version text)",
+    volatile: "v",
+  },
+] as const;
+
+/** The three public worker functions the operator may EXECUTE. */
+export const REWRAP_OPERATOR_FUNCTIONS = [
+  "ponte_get_active_dek_wrapping",
+  "ponte_get_dek_wrapping_history",
+  "ponte_append_dek_wrapping_revision",
+] as const;
+
+/** The exact expected seven-entry ACL matrix of the four functions. */
+export const DEK_WRAPPING_ACL_OWNER = DEK_REWRAP_ROLE;
+export const DEK_WRAPPING_ACL_OPERATOR = REWRAP_OPERATOR_ROLE;
 /** The exact identity arguments of the quote lock function. */
 export const ROUTING_LOCK_QUOTE_ARGS =
   "p_business_id uuid, p_invoice_id uuid, p_quote_id uuid";
@@ -127,6 +230,7 @@ export const TRIGGER_FUNCTIONS = [
   "deny_event_mutation()",
   "deny_route_decision_evidence_mutation()",
   "deny_external_identity_remap()",
+  "deny_dek_wrapping_revision_mutation()",
 ] as const;
 
 /**
@@ -182,6 +286,7 @@ export const EXPECTED_TABLES = [
   "rate_limits",
   "route_decision_evidence",
   "evidence_outbox",
+  "dek_wrapping_revision",
 ] as const;
 
 /**
@@ -374,6 +479,58 @@ export type ProvisioningReport = {
     /** True when PUBLIC still holds EXECUTE — must always be false. */
     publicExecute: boolean;
     /** True when `ponte_app` holds EXECUTE — must always be true. */
+    appExecute: boolean;
+  }[];
+  /**
+   * Phase 2D.2.3: the two rewrap roles, read back from `pg_roles`. The
+   * `inherit` field records the exact `rolinherit` attribute: `ponte_dek_rewrap`
+   * is expected to be `true` (the PostgreSQL default — its creation statement
+   * adds no NOINHERIT option); `ponte_rewrap_operator` is expected to be
+   * `false` (LOGIN NOINHERIT).
+   */
+  rewrapRoles: Record<
+    string,
+    {
+      exists: boolean;
+      canLogin: boolean;
+      inherit: boolean;
+      superuser: boolean;
+      createdb: boolean;
+      createrole: boolean;
+      replication: boolean;
+      bypassrls: boolean;
+    }
+  >;
+  /**
+   * Phase 2D.2.3: the two directions of the rewrap membership graph, read
+   * from `pg_auth_members` for both privileged roles. Every list is expected
+   * to be empty — both roles are leaves with no members and no parent
+   * memberships, and the check is option-independent.
+   */
+  rewrapMemberships: {
+    membersOfDekRewrap: string[];
+    dekRewrapParents: string[];
+    membersOfRewrapOperator: string[];
+    rewrapOperatorParents: string[];
+  };
+  /**
+   * Phase 2D.2.3: the exact signature and security properties of the four
+   * DEK-wrapping functions, read back from the catalogue, including
+   * volatility and the operator EXECUTE surface.
+   */
+  rewrapFunctions: {
+    name: string;
+    args: string;
+    result: string;
+    owner: string;
+    securityDefiner: boolean;
+    searchPath: string | null;
+    volatile: string;
+    /** True when PUBLIC still holds EXECUTE — must always be false. */
+    publicExecute: boolean;
+    /** True when `ponte_rewrap_operator` holds EXECUTE. */
+    operatorExecute: boolean;
+    /** True when `ponte_app` holds EXECUTE — must always be false. */
     appExecute: boolean;
   }[];
   databaseAcl: string | null;
@@ -577,6 +734,131 @@ END $$;`,
     sql: `ALTER ROLE ${ROUTING_LOCK_ROLE} RESET ROLE;`,
   });
 
+  // (3e) Phase 2D.2.3: the two rewrap roles. `ponte_dek_rewrap` is created
+  //      NOLOGIN with the hardening attributes; its `rolinherit` attribute
+  //      is the PostgreSQL default (`true`) and is deliberately NOT set to
+  //      NOINHERIT — the role is NOLOGIN and a leaf, so the attribute has no
+  //      privilege-inheritance consequence. `ponte_rewrap_operator` is
+  //      created LOGIN NOINHERIT: NOINHERIT is the intended default
+  //      inheritance setting for memberships in which the operator is the
+  //      member (defence in depth against a future parent membership).
+  steps.push(
+    createRoleStatement(
+      DEK_REWRAP_ROLE,
+      `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`,
+    ),
+  );
+  steps.push(
+    createRoleStatement(
+      REWRAP_OPERATOR_ROLE,
+      `LOGIN NOINHERIT ${ROLE_HARDENING_ATTRIBUTES}`,
+    ),
+  );
+
+  // (3f) Phase 2D.2.3: existing-role reconciliation for both rewrap roles,
+  //      on the same fail-explicit pattern as `ponte_routing_lock`: an
+  //      existing role is never silently altered, dropped, or recreated.
+  //      Dangerous attributes, an unexpected member, or a parent membership
+  //      are security-relevant drift that must fail explicitly. The operator
+  //      additionally fails when `rolinherit` is enabled: NOINHERIT is a
+  //      load-bearing attribute for a LOGIN identity. The `ponte_dek_rewrap`
+  //      INHERIT attribute is NOT checked here: `true` (the PostgreSQL
+  //      default) is the approved value and is read back by the Phase 2
+  //      verification step. Neither role receives any membership.
+  steps.push({
+    id: "reconcile-role:dek-rewrap",
+    sql: `
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${DEK_REWRAP_ROLE}') THEN
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${DEK_REWRAP_ROLE}'
+        AND (r.rolcanlogin OR r.rolsuper OR r.rolcreatedb
+             OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_dek_rewrap exists with dangerous attributes (LOGIN/superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.roleid = '${DEK_REWRAP_ROLE}'::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_dek_rewrap has unexpected members; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.member = '${DEK_REWRAP_ROLE}'::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_dek_rewrap must be a leaf role with no parent memberships; reconcile the role manually';
+    END IF;
+  END IF;
+END $$;`,
+  });
+
+  steps.push({
+    id: "reconcile-role:rewrap-operator",
+    sql: `
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}') THEN
+    -- NOINHERIT is load-bearing for a LOGIN identity: without it the
+    -- operator would inherit the privileges of any parent role it is
+    -- (incorrectly) granted membership in.
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${REWRAP_OPERATOR_ROLE}'
+        AND r.rolinherit
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_rewrap_operator exists with INHERIT enabled; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${REWRAP_OPERATOR_ROLE}'
+        AND (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
+             OR r.rolreplication OR r.rolbypassrls)
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_rewrap_operator exists with dangerous attributes (superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile the role manually';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${REWRAP_OPERATOR_ROLE}'
+        AND r.rolcanlogin
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_rewrap_operator must be a LOGIN role; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_rewrap_operator has unexpected members; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.member = '${REWRAP_OPERATOR_ROLE}'::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_rewrap_operator must be a leaf role with no parent memberships; reconcile the role manually';
+    END IF;
+  END IF;
+END $$;`,
+  });
+
+  // (3g) Defence in depth: never leave a session-level role on either
+  //      rewrap role.
+  steps.push({
+    id: "alter-role:dek-rewrap-reset-role",
+    sql: `ALTER ROLE ${DEK_REWRAP_ROLE} RESET ROLE;`,
+  });
+  steps.push({
+    id: "alter-role:rewrap-operator-reset-role",
+    sql: `ALTER ROLE ${REWRAP_OPERATOR_ROLE} RESET ROLE;`,
+  });
+
   // (4) Membership options, stated on every run. A bare `GRANT` leaves stored
   //     options untouched, and an explicit `GRANT` *corrects* drifted ones.
   steps.push({
@@ -612,6 +894,14 @@ END $$;`,
   steps.push({
     id: "database:grant-migrator",
     sql: `GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${MIGRATOR_ROLE};`,
+  });
+  // The rewrap operator is the separate worker's LOGIN database identity. It
+  // needs database CONNECT to establish its own connection; it holds no
+  // table-level privileges (the SECURITY DEFINER functions are its entire
+  // table-access surface).
+  steps.push({
+    id: "database:grant-rewrap-operator",
+    sql: `GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${REWRAP_OPERATOR_ROLE};`,
   });
 
   // (6) Owner schema privileges. `ponte_owner` owns the objects; it is NOLOGIN
@@ -822,6 +1112,35 @@ export function provisioningPlanPhase2(
     });
   }
 
+  // (11b) Phase 2D.2.3: re-assert the rewrap grant surface on every run.
+  //      Migration 009 grants these once; re-applying them here is the same
+  //      drift-repair discipline as the lock-function grants above: the
+  //      approved call surface is exactly the operator's EXECUTE on the three
+  //      public worker functions and the owner's sidecar/evidence-column
+  //      privileges. The internal validator receives no runtime grant, and
+  //      neither application identity receives any EXECUTE on these
+  //      functions.
+  for (const name of REWRAP_OPERATOR_FUNCTIONS) {
+    const fn = DEK_WRAPPING_FUNCTIONS.find((f) => f.name === name)!;
+    steps.push({
+      id: `rewrap-function:${name}`,
+      sql: `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) TO ${REWRAP_OPERATOR_ROLE};`,
+    });
+  }
+  steps.push({
+    id: "dek_wrapping_revision:rewrap-owner",
+    sql: `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.dek_wrapping_revision TO ${DEK_REWRAP_ROLE};`,
+  });
+  steps.push({
+    id: "route_decision_evidence:rewrap-owner-columns",
+    sql: `GRANT SELECT (
+      id, business_id, invoice_id, quote_id, public_evidence_id,
+      evidence_schema_version, chain_id, registry_address,
+      wrapped_dek, kms_provider, kms_key_reference, kms_key_version,
+      wrapped_dek_algorithm, wrapped_dek_format
+    ) ON ${PONTE_SCHEMA}.route_decision_evidence TO ${DEK_REWRAP_ROLE};`,
+  });
+
   // (12) Phase 2C.3: exact-signature and security-property verification.
   //     The grants above assume the migration created the functions with the
   //     approved shape; this step proves it from the catalogue and fails
@@ -930,6 +1249,426 @@ BEGIN
 END $$;`,
   });
 
+  // (12b) Phase 2D.2.3: exact ACL, role-attribute, membership and reachability
+  //      verification for the four DEK-wrapping functions and the two rewrap
+  //      roles. The ACL check is a bidirectional `EXCEPT ALL` multiset
+  //      comparison against the exact seven expected tuples (owner EXECUTE on
+  //      all four; operator EXECUTE on the three public worker functions),
+  //      with every `aclexplode` expression explicitly aliased so an
+  //      unexpected tuple reaches the intended RAISE. The grantor of every
+  //      entry is `ponte_dek_rewrap` after the migration's ownership
+  //      transfer (`aclnewowner()` rewrites it on every entry). The role
+  //      checks verify the exact attributes, the exact direct memberships,
+  //      and the separate inherited-privilege and SET ROLE reachability
+  //      closures from `ponte_app_login` and `ponte_app`.
+  steps.push({
+    id: "verify:dek-wrapping-acl-and-roles",
+    sql: `
+DO $$
+DECLARE
+  v_v_fn oid;
+  v_r_fn oid;
+  v_h_fn oid;
+  v_a_fn oid;
+  rec record;
+BEGIN
+  -- (A) Resolve the four exact signatures and the two roles.
+  --     to_regprocedure (not to_regproc) resolves a signature-qualified
+  --     name; to_regproc takes a bare function name and returns NULL when the
+  --     argument list is included.
+  SELECT to_regprocedure('${PONTE_SCHEMA}.ponte_validate_dek_wrapping_chain(uuid)')::oid INTO v_v_fn;
+  SELECT to_regprocedure('${PONTE_SCHEMA}.ponte_get_active_dek_wrapping(uuid)')::oid INTO v_r_fn;
+  SELECT to_regprocedure('${PONTE_SCHEMA}.ponte_get_dek_wrapping_history(uuid)')::oid INTO v_h_fn;
+  SELECT to_regprocedure('${PONTE_SCHEMA}.ponte_append_dek_wrapping_revision(
+    uuid, uuid, bytea, smallint, bytea, bytea, text, text, text, text, text, text)')::oid INTO v_a_fn;
+  IF v_v_fn IS NULL OR v_r_fn IS NULL OR v_h_fn IS NULL OR v_a_fn IS NULL THEN
+    RAISE EXCEPTION 'one or more DEK wrapping functions are missing or have the wrong signature';
+  END IF;
+  IF to_regrole('${DEK_REWRAP_ROLE}') IS NULL
+     OR to_regrole('${REWRAP_OPERATOR_ROLE}') IS NULL THEN
+    RAISE EXCEPTION 'one or both rewrap roles are missing';
+  END IF;
+
+  -- (B) Exact signature and overload uniqueness.
+  IF (SELECT COUNT(*) FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = '${PONTE_SCHEMA}'
+         AND p.proname = 'ponte_validate_dek_wrapping_chain') <> 1 THEN
+    RAISE EXCEPTION 'ponte_validate_dek_wrapping_chain has an unexpected number of overloads';
+  END IF;
+  IF (SELECT COUNT(*) FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = '${PONTE_SCHEMA}'
+         AND p.proname = 'ponte_get_active_dek_wrapping') <> 1 THEN
+    RAISE EXCEPTION 'ponte_get_active_dek_wrapping has an unexpected number of overloads';
+  END IF;
+  IF (SELECT COUNT(*) FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = '${PONTE_SCHEMA}'
+         AND p.proname = 'ponte_get_dek_wrapping_history') <> 1 THEN
+    RAISE EXCEPTION 'ponte_get_dek_wrapping_history has an unexpected number of overloads';
+  END IF;
+  IF (SELECT COUNT(*) FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = '${PONTE_SCHEMA}'
+         AND p.proname = 'ponte_append_dek_wrapping_revision') <> 1 THEN
+    RAISE EXCEPTION 'ponte_append_dek_wrapping_revision has an unexpected number of overloads';
+  END IF;
+
+  -- (C) Per-row ACL checks on the expanded ACL of each function.
+  FOR rec IN
+    SELECT p.proname AS fn,
+           acl.grantor,
+           acl.grantee,
+           acl.privilege_type,
+           acl.is_grantable
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace,
+      LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+     WHERE n.nspname = '${PONTE_SCHEMA}'
+       AND p.oid = ANY(ARRAY[v_v_fn, v_r_fn, v_h_fn, v_a_fn])
+  LOOP
+    IF rec.privilege_type <> 'EXECUTE' THEN
+      RAISE EXCEPTION 'unexpected privilege % on DEK wrapping function %',
+        rec.privilege_type, rec.fn;
+    END IF;
+    IF rec.is_grantable THEN
+      RAISE EXCEPTION 'unexpected grant option on DEK wrapping function %', rec.fn;
+    END IF;
+    IF rec.grantee = 0 THEN
+      RAISE EXCEPTION 'PUBLIC still holds EXECUTE on DEK wrapping function %', rec.fn;
+    END IF;
+    IF rec.grantee IN (to_regrole('${APP_ROLE}'), to_regrole('${APP_LOGIN_ROLE}')) THEN
+      RAISE EXCEPTION 'application role holds EXECUTE on DEK wrapping function %', rec.fn;
+    END IF;
+    IF rec.grantor <> to_regrole('${DEK_REWRAP_ROLE}') THEN
+      RAISE EXCEPTION 'unexpected grantor % on DEK wrapping function %',
+        rec.grantor, rec.fn;
+    END IF;
+    IF rec.fn = 'ponte_validate_dek_wrapping_chain'
+       AND rec.grantee <> to_regrole('${DEK_REWRAP_ROLE}') THEN
+      RAISE EXCEPTION 'the internal validator has an unexpected grantee';
+    END IF;
+    IF rec.fn <> 'ponte_validate_dek_wrapping_chain'
+       AND rec.grantee NOT IN (to_regrole('${DEK_REWRAP_ROLE}'),
+                               to_regrole('${REWRAP_OPERATOR_ROLE}')) THEN
+      RAISE EXCEPTION 'unexpected grantee on DEK wrapping function %', rec.fn;
+    END IF;
+  END LOOP;
+
+  -- (D) The three per-function operator-grant checks: the operator holds
+  --     EXECUTE on exactly the three public worker functions, and the
+  --     internal validator has NO operator grant.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_proc p
+     JOIN pg_namespace n ON n.oid = p.pronamespace,
+     LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+    WHERE n.nspname = '${PONTE_SCHEMA}'
+      AND p.proname = 'ponte_get_active_dek_wrapping'
+      AND acl.grantee = to_regrole('${REWRAP_OPERATOR_ROLE}')
+      AND acl.privilege_type = 'EXECUTE'
+  ) THEN
+    RAISE EXCEPTION 'ponte_rewrap_operator lacks EXECUTE on ponte_get_active_dek_wrapping';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_proc p
+     JOIN pg_namespace n ON n.oid = p.pronamespace,
+     LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+    WHERE n.nspname = '${PONTE_SCHEMA}'
+      AND p.proname = 'ponte_get_dek_wrapping_history'
+      AND acl.grantee = to_regrole('${REWRAP_OPERATOR_ROLE}')
+      AND acl.privilege_type = 'EXECUTE'
+  ) THEN
+    RAISE EXCEPTION 'ponte_rewrap_operator lacks EXECUTE on ponte_get_dek_wrapping_history';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_proc p
+     JOIN pg_namespace n ON n.oid = p.pronamespace,
+     LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+    WHERE n.nspname = '${PONTE_SCHEMA}'
+      AND p.proname = 'ponte_append_dek_wrapping_revision'
+      AND acl.grantee = to_regrole('${REWRAP_OPERATOR_ROLE}')
+      AND acl.privilege_type = 'EXECUTE'
+  ) THEN
+    RAISE EXCEPTION 'ponte_rewrap_operator lacks EXECUTE on ponte_append_dek_wrapping_revision';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_proc p
+     JOIN pg_namespace n ON n.oid = p.pronamespace,
+     LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+    WHERE n.nspname = '${PONTE_SCHEMA}'
+      AND p.proname = 'ponte_validate_dek_wrapping_chain'
+      AND acl.grantee = to_regrole('${REWRAP_OPERATOR_ROLE}')
+  ) THEN
+    RAISE EXCEPTION 'the internal validator must not grant the operator';
+  END IF;
+
+  -- (E) Exact seven-row ACL multiset comparison, bidirectional EXCEPT ALL.
+  --     Direction 1: expected EXCEPT ALL actual -> missing rows.
+  FOR rec IN
+    SELECT * FROM (VALUES
+      ('ponte_validate_dek_wrapping_chain'::text,
+       '${DEK_REWRAP_ROLE}'::text, '${DEK_REWRAP_ROLE}'::text,
+       'EXECUTE'::text, false::boolean),
+      ('ponte_get_active_dek_wrapping'::text,
+       '${DEK_REWRAP_ROLE}'::text, '${DEK_REWRAP_ROLE}'::text,
+       'EXECUTE'::text, false::boolean),
+      ('ponte_get_active_dek_wrapping'::text,
+       '${DEK_REWRAP_ROLE}'::text, '${REWRAP_OPERATOR_ROLE}'::text,
+       'EXECUTE'::text, false::boolean),
+      ('ponte_get_dek_wrapping_history'::text,
+       '${DEK_REWRAP_ROLE}'::text, '${DEK_REWRAP_ROLE}'::text,
+       'EXECUTE'::text, false::boolean),
+      ('ponte_get_dek_wrapping_history'::text,
+       '${DEK_REWRAP_ROLE}'::text, '${REWRAP_OPERATOR_ROLE}'::text,
+       'EXECUTE'::text, false::boolean),
+      ('ponte_append_dek_wrapping_revision'::text,
+       '${DEK_REWRAP_ROLE}'::text, '${DEK_REWRAP_ROLE}'::text,
+       'EXECUTE'::text, false::boolean),
+      ('ponte_append_dek_wrapping_revision'::text,
+       '${DEK_REWRAP_ROLE}'::text, '${REWRAP_OPERATOR_ROLE}'::text,
+       'EXECUTE'::text, false::boolean)
+    ) AS expected(fn, grantor, grantee, priv, grantable)
+    EXCEPT ALL
+    SELECT p.proname,
+           COALESCE(acl.grantor::regrole::text, 'oid:' || acl.grantor::text),
+           CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                ELSE COALESCE(acl.grantee::regrole::text,
+                              'oid:' || acl.grantee::text)
+           END,
+           acl.privilege_type,
+           acl.is_grantable
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace,
+      LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+     WHERE n.nspname = '${PONTE_SCHEMA}'
+       AND p.oid = ANY(ARRAY[v_v_fn, v_r_fn, v_h_fn, v_a_fn])
+  LOOP
+    RAISE EXCEPTION
+      'missing ACL row: function=% grantor=% grantee=% privilege=% grantable=%',
+      rec.fn, rec.grantor, rec.grantee, rec.priv, rec.grantable;
+  END LOOP;
+
+  -- Direction 2: actual EXCEPT ALL expected -> unexpected rows. Every
+  -- expression is explicitly aliased to the handler's field names.
+  FOR rec IN
+    SELECT p.proname AS fn,
+           COALESCE(acl.grantor::regrole::text,
+                    'oid:' || acl.grantor::text) AS grantor,
+           CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
+                ELSE COALESCE(acl.grantee::regrole::text,
+                              'oid:' || acl.grantee::text)
+           END AS grantee,
+           acl.privilege_type AS priv,
+           acl.is_grantable AS grantable
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace,
+      LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+     WHERE n.nspname = '${PONTE_SCHEMA}'
+       AND p.oid = ANY(ARRAY[v_v_fn, v_r_fn, v_h_fn, v_a_fn])
+    EXCEPT ALL
+    SELECT *
+      FROM (VALUES
+        ('ponte_validate_dek_wrapping_chain'::text,
+         '${DEK_REWRAP_ROLE}'::text, '${DEK_REWRAP_ROLE}'::text,
+         'EXECUTE'::text, false::boolean),
+        ('ponte_get_active_dek_wrapping'::text,
+         '${DEK_REWRAP_ROLE}'::text, '${DEK_REWRAP_ROLE}'::text,
+         'EXECUTE'::text, false::boolean),
+        ('ponte_get_active_dek_wrapping'::text,
+         '${DEK_REWRAP_ROLE}'::text, '${REWRAP_OPERATOR_ROLE}'::text,
+         'EXECUTE'::text, false::boolean),
+        ('ponte_get_dek_wrapping_history'::text,
+         '${DEK_REWRAP_ROLE}'::text, '${DEK_REWRAP_ROLE}'::text,
+         'EXECUTE'::text, false::boolean),
+        ('ponte_get_dek_wrapping_history'::text,
+         '${DEK_REWRAP_ROLE}'::text, '${REWRAP_OPERATOR_ROLE}'::text,
+         'EXECUTE'::text, false::boolean),
+        ('ponte_append_dek_wrapping_revision'::text,
+         '${DEK_REWRAP_ROLE}'::text, '${DEK_REWRAP_ROLE}'::text,
+         'EXECUTE'::text, false::boolean),
+        ('ponte_append_dek_wrapping_revision'::text,
+         '${DEK_REWRAP_ROLE}'::text, '${REWRAP_OPERATOR_ROLE}'::text,
+         'EXECUTE'::text, false::boolean)
+      ) AS expected(fn, grantor, grantee, priv, grantable)
+  LOOP
+    RAISE EXCEPTION
+      'unexpected ACL row: function=% grantor=% grantee=% privilege=% grantable=%',
+      rec.fn, rec.grantor, rec.grantee, rec.priv, rec.grantable;
+  END LOOP;
+
+  -- (F) Function catalogue properties: owner, SECURITY DEFINER, exact
+  --     search_path and volatility.
+  FOR rec IN
+    SELECT p.proname AS fn,
+           p.proowner::regrole::text AS owner,
+           p.prosecdef,
+           p.proconfig,
+           p.provolatile
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = '${PONTE_SCHEMA}'
+       AND p.oid = ANY(ARRAY[v_v_fn, v_r_fn, v_h_fn, v_a_fn])
+  LOOP
+    IF rec.owner <> '${DEK_REWRAP_ROLE}' THEN
+      RAISE EXCEPTION 'DEK wrapping function % is owned by %, expected ${DEK_REWRAP_ROLE}',
+        rec.fn, rec.owner;
+    END IF;
+    IF NOT rec.prosecdef THEN
+      RAISE EXCEPTION 'DEK wrapping function % is not SECURITY DEFINER', rec.fn;
+    END IF;
+    IF NOT (rec.proconfig IS NOT NULL
+            AND rec.proconfig = ARRAY['${DEK_WRAPPING_SEARCH_PATH}']::text[]) THEN
+      RAISE EXCEPTION
+        'DEK wrapping function % has an unexpected security configuration: %, expected exactly [%]',
+        rec.fn, rec.proconfig, ARRAY['${DEK_WRAPPING_SEARCH_PATH}'];
+    END IF;
+    IF rec.fn = 'ponte_validate_dek_wrapping_chain' AND rec.provolatile <> 's' THEN
+      RAISE EXCEPTION 'ponte_validate_dek_wrapping_chain must be STABLE';
+    END IF;
+    IF rec.fn = 'ponte_get_active_dek_wrapping' AND rec.provolatile <> 's' THEN
+      RAISE EXCEPTION 'ponte_get_active_dek_wrapping must be STABLE';
+    END IF;
+    IF rec.fn = 'ponte_get_dek_wrapping_history' AND rec.provolatile <> 's' THEN
+      RAISE EXCEPTION 'ponte_get_dek_wrapping_history must be STABLE';
+    END IF;
+    IF rec.fn = 'ponte_append_dek_wrapping_revision' AND rec.provolatile <> 'v' THEN
+      RAISE EXCEPTION 'ponte_append_dek_wrapping_revision must be VOLATILE';
+    END IF;
+  END LOOP;
+
+  -- (G) Role attributes, read back exactly.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_roles r
+    WHERE r.rolname = '${DEK_REWRAP_ROLE}'
+      AND NOT r.rolcanlogin
+      AND r.rolinherit
+      AND NOT r.rolsuper AND NOT r.rolcreatedb
+      AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls) THEN
+    RAISE EXCEPTION 'ponte_dek_rewrap has drifted role attributes';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_roles r
+    WHERE r.rolname = '${REWRAP_OPERATOR_ROLE}'
+      AND r.rolcanlogin
+      AND NOT r.rolinherit
+      AND NOT r.rolsuper AND NOT r.rolcreatedb
+      AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls) THEN
+    RAISE EXCEPTION 'ponte_rewrap_operator has drifted role attributes';
+  END IF;
+
+  -- (H) Exact direct memberships. The two privileged roles are leaves in
+  --     both directions, option-independent. ponte_app_login has exactly
+  --     one membership (ponte_app) with INHERIT TRUE, SET FALSE, ADMIN
+  --     FALSE; ponte_app has no parent memberships.
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    WHERE am.roleid = '${DEK_REWRAP_ROLE}'::regrole) THEN
+    RAISE EXCEPTION 'ponte_dek_rewrap has unexpected members';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    WHERE am.member = '${DEK_REWRAP_ROLE}'::regrole) THEN
+    RAISE EXCEPTION 'ponte_dek_rewrap must be a leaf role with no parent memberships';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole) THEN
+    RAISE EXCEPTION 'ponte_rewrap_operator has unexpected members';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    WHERE am.member = '${REWRAP_OPERATOR_ROLE}'::regrole) THEN
+    RAISE EXCEPTION 'ponte_rewrap_operator must be a leaf role with no parent memberships';
+  END IF;
+  IF (SELECT COUNT(*) FROM pg_auth_members am
+       WHERE am.member = '${APP_LOGIN_ROLE}'::regrole) <> 1 THEN
+    RAISE EXCEPTION 'ponte_app_login must have exactly one membership';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    WHERE am.member = '${APP_LOGIN_ROLE}'::regrole
+      AND am.roleid = '${APP_ROLE}'::regrole
+      AND am.inherit_option = TRUE
+      AND am.set_option = FALSE
+      AND am.admin_option = FALSE) THEN
+    RAISE EXCEPTION
+      'ponte_app_login membership of ponte_app must be exactly INHERIT TRUE, SET FALSE, ADMIN FALSE';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    WHERE am.member = '${APP_ROLE}'::regrole) THEN
+    RAISE EXCEPTION 'ponte_app must be a leaf role with no parent memberships';
+  END IF;
+
+  -- (I) Separate recursive reachability closures. Inherited privileges use
+  --     inherit_option = true on the initial and every recursive edge; SET
+  --     ROLE reachability uses set_option = true on every edge. Neither
+  --     privileged role may be reachable from the application identities
+  --     through either closure.
+  IF EXISTS (
+    WITH RECURSIVE inh(roleid) AS (
+      SELECT am.roleid FROM pg_auth_members am
+       WHERE am.member = '${APP_LOGIN_ROLE}'::regrole AND am.inherit_option
+      UNION
+      SELECT am.roleid FROM pg_auth_members am
+        JOIN inh i ON am.member = i.roleid
+       WHERE am.inherit_option
+    )
+    SELECT 1 FROM inh
+     WHERE roleid IN ('${DEK_REWRAP_ROLE}'::regrole,
+                      '${REWRAP_OPERATOR_ROLE}'::regrole)
+  ) THEN
+    RAISE EXCEPTION 'a privileged rewrap role is reachable through the application inheritance graph';
+  END IF;
+  IF EXISTS (
+    WITH RECURSIVE inh(roleid) AS (
+      SELECT am.roleid FROM pg_auth_members am
+       WHERE am.member = '${APP_ROLE}'::regrole AND am.inherit_option
+      UNION
+      SELECT am.roleid FROM pg_auth_members am
+        JOIN inh i ON am.member = i.roleid
+       WHERE am.inherit_option
+    )
+    SELECT 1 FROM inh
+     WHERE roleid IN ('${DEK_REWRAP_ROLE}'::regrole,
+                      '${REWRAP_OPERATOR_ROLE}'::regrole)
+  ) THEN
+    RAISE EXCEPTION 'a privileged rewrap role is reachable through the ponte_app inheritance graph';
+  END IF;
+  IF EXISTS (
+    WITH RECURSIVE setr(roleid) AS (
+      SELECT am.roleid FROM pg_auth_members am
+       WHERE am.member = '${APP_LOGIN_ROLE}'::regrole AND am.set_option
+      UNION
+      SELECT am.roleid FROM pg_auth_members am
+        JOIN setr i ON am.member = i.roleid
+       WHERE am.set_option
+    )
+    SELECT 1 FROM setr
+     WHERE roleid IN ('${DEK_REWRAP_ROLE}'::regrole,
+                      '${REWRAP_OPERATOR_ROLE}'::regrole)
+  ) THEN
+    RAISE EXCEPTION 'a privileged rewrap role is SET ROLE reachable from ponte_app_login';
+  END IF;
+  IF EXISTS (
+    WITH RECURSIVE setr(roleid) AS (
+      SELECT am.roleid FROM pg_auth_members am
+       WHERE am.member = '${APP_ROLE}'::regrole AND am.set_option
+      UNION
+      SELECT am.roleid FROM pg_auth_members am
+        JOIN setr i ON am.member = i.roleid
+       WHERE am.set_option
+    )
+    SELECT 1 FROM setr
+     WHERE roleid IN ('${DEK_REWRAP_ROLE}'::regrole,
+                      '${REWRAP_OPERATOR_ROLE}'::regrole)
+  ) THEN
+    RAISE EXCEPTION 'a privileged rewrap role is SET ROLE reachable from ponte_app';
+  END IF;
+END $$;`,
+  });
+
   // `database` is unused in Phase 2 but kept in the signature so both phases
   // share one options type.
   void database;
@@ -1001,6 +1740,37 @@ export async function verifyExpectedObjects(
   ) as { rows: { proname: string; args: string; result: string }[] }).rows;
   for (const expected of ROUTING_LOCK_FUNCTIONS) {
     const found = lockFunctions.find((row) => row.proname === expected.name);
+    if (
+      !found ||
+      found.args !== expected.args ||
+      found.result !== expected.result
+    ) {
+      missingFunctions.push(
+        `${expected.name}(${expected.args}) returns ${expected.result}`,
+      );
+    }
+  }
+
+  // Phase 2D.2.3: the four SECURITY DEFINER DEK-wrapping functions are matched
+  // by exact signature (identity arguments and return type), not by name, on
+  // the same principle as the lock functions above.
+  const dekWrappingFunctions = ((
+    await client.query(
+      `SELECT p.proname,
+              pg_get_function_identity_arguments(p.oid) AS args,
+              pg_get_function_result(p.oid) AS result
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = '${PONTE_SCHEMA}'
+          AND p.proname = ANY(${arrayLiteral([
+            ...DEK_WRAPPING_FUNCTIONS.map((fn) => fn.name),
+          ])})`,
+    )
+  ) as { rows: { proname: string; args: string; result: string }[] }).rows;
+  for (const expected of DEK_WRAPPING_FUNCTIONS) {
+    const found = dekWrappingFunctions.find(
+      (row) => row.proname === expected.name,
+    );
     if (
       !found ||
       found.args !== expected.args ||
@@ -1089,8 +1859,8 @@ export async function readProvisioningReport(
   )) as { rows: { n: number }[] };
 
   const roles = (await client.query(
-    `SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
-            rolreplication, rolbypassrls
+    `SELECT rolname, rolcanlogin, rolinherit, rolsuper, rolcreatedb,
+            rolcreaterole, rolreplication, rolbypassrls
        FROM pg_roles
       WHERE rolname = ANY(${arrayLiteral([
         OWNER_ROLE,
@@ -1098,11 +1868,14 @@ export async function readProvisioningReport(
         MIGRATOR_ROLE,
         APP_LOGIN_ROLE,
         ROUTING_LOCK_ROLE,
+        DEK_REWRAP_ROLE,
+        REWRAP_OPERATOR_ROLE,
       ])})`,
   )) as {
     rows: {
       rolname: string;
       rolcanlogin: boolean;
+      rolinherit: boolean;
       rolsuper: boolean;
       rolcreatedb: boolean;
       rolcreaterole: boolean;
@@ -1207,6 +1980,78 @@ export async function readProvisioningReport(
       prosecdef: boolean;
       proconfig: string[] | null;
       public_exec: boolean;
+      app_exec: boolean;
+    }[];
+  };
+
+  /**
+   * Phase 2D.2.3: the two directions of the rewrap membership graph, read
+   * from `pg_auth_members` for both privileged roles. Both directions of
+   * both roles are expected to be empty.
+   */
+  const rewrapMembersOfDekRewrap = (await client.query(
+    `SELECT m.rolname AS member
+       FROM pg_auth_members am
+       JOIN pg_roles m ON m.oid = am.member
+      WHERE am.roleid = '${DEK_REWRAP_ROLE}'::regrole
+      ORDER BY m.rolname`,
+  )) as { rows: { member: string }[] };
+  const rewrapDekRewrapParents = (await client.query(
+    `SELECT r.rolname AS parent
+       FROM pg_auth_members am
+       JOIN pg_roles r ON r.oid = am.roleid
+      WHERE am.member = '${DEK_REWRAP_ROLE}'::regrole
+      ORDER BY r.rolname`,
+  )) as { rows: { parent: string }[] };
+  const rewrapMembersOfOperator = (await client.query(
+    `SELECT m.rolname AS member
+       FROM pg_auth_members am
+       JOIN pg_roles m ON m.oid = am.member
+      WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+      ORDER BY m.rolname`,
+  )) as { rows: { member: string }[] };
+  const rewrapOperatorParents = (await client.query(
+    `SELECT r.rolname AS parent
+       FROM pg_auth_members am
+       JOIN pg_roles r ON r.oid = am.roleid
+      WHERE am.member = '${REWRAP_OPERATOR_ROLE}'::regrole
+      ORDER BY r.rolname`,
+  )) as { rows: { parent: string }[] };
+
+  /**
+   * Phase 2D.2.3: the exact signature and security properties of the four
+   * DEK-wrapping functions, read back from the catalogue, including
+   * volatility and the operator/app EXECUTE surface.
+   */
+  const rewrapFunctions = (await client.query(
+    `SELECT p.proname,
+            pg_get_function_identity_arguments(p.oid) AS args,
+            pg_get_function_result(p.oid) AS result,
+            p.proowner::regrole::text AS owner,
+            p.prosecdef,
+            p.proconfig,
+            p.provolatile,
+            has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
+            has_function_privilege('${REWRAP_OPERATOR_ROLE}', p.oid, 'EXECUTE') AS operator_exec,
+            has_function_privilege('${APP_ROLE}', p.oid, 'EXECUTE') AS app_exec
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = '${PONTE_SCHEMA}'
+        AND p.proname = ANY(${arrayLiteral([
+          ...DEK_WRAPPING_FUNCTIONS.map((fn) => fn.name),
+        ])})
+      ORDER BY p.proname`,
+  )) as {
+    rows: {
+      proname: string;
+      args: string;
+      result: string;
+      owner: string;
+      prosecdef: boolean;
+      proconfig: string[] | null;
+      provolatile: string;
+      public_exec: boolean;
+      operator_exec: boolean;
       app_exec: boolean;
     }[];
   };
@@ -1356,6 +2201,50 @@ export async function readProvisioningReport(
         row.proconfig?.find((entry) => entry.startsWith("search_path=")) ??
         null,
       publicExecute: row.public_exec,
+      appExecute: row.app_exec,
+    })),
+    rewrapRoles: Object.fromEntries(
+      [DEK_REWRAP_ROLE, REWRAP_OPERATOR_ROLE].map((name) => {
+        const found = roles.rows.find((row) => row.rolname === name);
+        return [
+          name,
+          {
+            exists: Boolean(found),
+            canLogin: found?.rolcanlogin ?? false,
+            inherit: found?.rolinherit ?? false,
+            superuser: found?.rolsuper ?? false,
+            createdb: found?.rolcreatedb ?? false,
+            createrole: found?.rolcreaterole ?? false,
+            replication: found?.rolreplication ?? false,
+            bypassrls: found?.rolbypassrls ?? false,
+          },
+        ];
+      }),
+    ),
+    rewrapMemberships: {
+      membersOfDekRewrap: rewrapMembersOfDekRewrap.rows.map(
+        (row) => row.member,
+      ),
+      dekRewrapParents: rewrapDekRewrapParents.rows.map((row) => row.parent),
+      membersOfRewrapOperator: rewrapMembersOfOperator.rows.map(
+        (row) => row.member,
+      ),
+      rewrapOperatorParents: rewrapOperatorParents.rows.map(
+        (row) => row.parent,
+      ),
+    },
+    rewrapFunctions: rewrapFunctions.rows.map((row) => ({
+      name: row.proname,
+      args: row.args,
+      result: row.result,
+      owner: row.owner,
+      securityDefiner: row.prosecdef,
+      searchPath:
+        row.proconfig?.find((entry) => entry.startsWith("search_path=")) ??
+        null,
+      volatile: row.provolatile,
+      publicExecute: row.public_exec,
+      operatorExecute: row.operator_exec,
       appExecute: row.app_exec,
     })),
     databaseAcl: acl.rows[0]?.datacl ?? null,

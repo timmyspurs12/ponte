@@ -1,0 +1,200 @@
+/**
+ * Phase 2D.2.3: rewrap worker credential and identity isolation.
+ *
+ * These tests exercise the worker boundary directly against a provisioned
+ * disposable database — the REAL `current_user` of the REAL connection, not
+ * a mock:
+ *
+ * - `resolveRewrapWorkerDatabaseUrl` never falls back to the web
+ *   `DATABASE_URL`: with only `DATABASE_URL` set it fails closed with
+ *   `WORKER_URL_MISSING`.
+ * - `assertRewrapWorkerIdentity` accepts a connection presenting
+ *   `ponte_rewrap_operator` and rejects the web application principal
+ *   (`ponte_app_login` / `ponte_app`), which is the entire privilege
+ *   boundary of the worker.
+ * - The worker is DORMANT when the approved KMS configuration is absent:
+ *   `isRewrapWorkerEnabled` is false and `createRewrapWorkerDekRewrapper`
+ *   fails closed with `CONFIG_MISSING`, creating no provider.
+ *
+ * The suite requires `PONTE_BOOTSTRAP_DATABASE_URL` and skips with an
+ * explicit reason when it is absent.
+ */
+
+import { after, before, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { Pool } from "pg";
+import { applyMigrations } from "../scripts/migrate";
+import {
+  APP_LOGIN_ROLE,
+  REWRAP_OPERATOR_ROLE,
+  provisionDatabasePhase1,
+  provisionDatabasePhase2,
+} from "../src/server/database-provisioning";
+import {
+  assertRewrapWorkerIdentity,
+  createRewrapWorkerDekRewrapper,
+  isRewrapWorkerEnabled,
+  RewrapWorkerError,
+  REWRAP_WORKER_DATABASE_URL_VARIABLE,
+  resolveRewrapWorkerDatabaseUrl,
+} from "../src/server/rewrap/worker";
+
+const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+const provisioned = Boolean(bootstrapUrl);
+
+let bootstrap: Pool;
+let savedWorkerUrl: string | undefined;
+let savedWebUrl: string | undefined;
+/** The app-login password before this suite changed it, for restoration. */
+let savedAppLoginPassword: string | undefined;
+
+/** Extracts the password from a `postgres://user:password@...` URL. */
+function passwordFromUrl(url: string): string | undefined {
+  const match = url.match(/^postgres:\/\/[^:@/]+:([^@/]*)@/);
+  return match?.[1];
+}
+
+before(() => {
+  if (!provisioned) return;
+  bootstrap = new Pool({ connectionString: bootstrapUrl!, max: 2 });
+  savedWorkerUrl = process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
+  savedWebUrl = process.env.DATABASE_URL;
+  // The identity test temporarily changes the shared app-login password to
+  // present a non-operator principal. Save the original so teardown restores
+  // it and later suites (which authenticate as ponte_app_login) keep working.
+  savedAppLoginPassword = passwordFromUrl(savedWebUrl ?? "");
+});
+
+after(async () => {
+  if (savedWorkerUrl === undefined) delete process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
+  else process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE] = savedWorkerUrl;
+  if (savedWebUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = savedWebUrl;
+  // Restore the app-login password this suite overwrote. `ALTER ROLE ...
+  // PASSWORD` requires a string literal (a bind parameter is a syntax error),
+  // so the password is escaped and inlined.
+  if (savedAppLoginPassword !== undefined) {
+    const escaped = savedAppLoginPassword.replace(/'/g, "''");
+    await superuser(
+      `ALTER ROLE ${APP_LOGIN_ROLE} PASSWORD '${escaped}'`,
+    ).catch(() => {});
+  }
+  await bootstrap?.end().catch(() => {});
+});
+
+async function superuser(sql: string, values: unknown[] = []) {
+  const client = await bootstrap!.connect();
+  try {
+    return await client.query(sql, values as never[]);
+  } finally {
+    client.release();
+  }
+}
+
+async function freshDatabase(prefix: string): Promise<{ name: string; url: string }> {
+  const name = `ponte_dwiso_${prefix}_${randomUUID().slice(0, 8)}`;
+  await superuser(`CREATE DATABASE ${name}`);
+  const url = bootstrapUrl!.replace(/\/[^/]*$/, `/${name}`);
+  return { name, url };
+}
+
+async function dropDatabase(name: string): Promise<void> {
+  const client = await bootstrap!.connect();
+  try {
+    await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+  } finally {
+    client.release();
+  }
+}
+
+/** Rewrites a bootstrap URL to present a different principal. */
+function asPrincipal(url: string, role: string, password: string): string {
+  return url.replace(
+    /^postgres:\/\/[^/@]+@/,
+    `postgres://${role}:${password}@`,
+  );
+}
+
+describe("rewrap worker credential and identity isolation", { skip: !provisioned }, () => {
+  const databases: string[] = [];
+  const testPools: Pool[] = [];
+
+  after(async () => {
+    // Close every pool before dropping the databases: dropping a database
+    // terminates its connections, and a still-open pool would surface that as
+    // an uncaught asynchronous error after the tests ended.
+    await Promise.all(testPools.map((pool) => pool.end().catch(() => {})));
+    testPools.length = 0;
+    for (const name of databases) await dropDatabase(name).catch(() => {});
+  });
+
+  test("the worker URL is required and never falls back to DATABASE_URL", () => {
+    delete process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
+    // Only the web connection string is present — the worker must NOT use it.
+    process.env.DATABASE_URL = "postgres://some-web-principal@localhost:54329/db";
+    assert.throws(
+      () => resolveRewrapWorkerDatabaseUrl(),
+      (error: unknown) =>
+        error instanceof RewrapWorkerError && error.code === "WORKER_URL_MISSING",
+    );
+  });
+
+  test("the worker resolves its own dedicated URL when present", () => {
+    const dedicated = "postgres://ponte_rewrap_operator@localhost:54329/db";
+    process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE] = dedicated;
+    assert.equal(resolveRewrapWorkerDatabaseUrl(), dedicated);
+  });
+
+  test("worker identity gate accepts ponte_rewrap_operator and rejects the web principal", async () => {
+    const fresh = await freshDatabase("identity");
+    databases.push(fresh.name);
+    const provisioningPool = new Pool({ connectionString: fresh.url, max: 2 });
+    testPools.push(provisioningPool);
+    await provisionDatabasePhase1(provisioningPool, {
+      allowScratchSchemaCreates: true,
+    });
+    await applyMigrations(provisioningPool);
+    await provisionDatabasePhase2(provisioningPool, {
+      allowScratchSchemaCreates: true,
+    });
+
+    // The real operator principal is accepted.
+    await superuser(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD 'test-only'`);
+    const operatorUrl = asPrincipal(fresh.url, REWRAP_OPERATOR_ROLE, "test-only");
+    const operatorPool = new Pool({ connectionString: operatorUrl, max: 1 });
+    try {
+      await assertRewrapWorkerIdentity(operatorPool); // resolves, no throw
+    } finally {
+      await operatorPool.end().catch(() => {});
+    }
+
+    // The application login principal is rejected: the web process never
+    // presents the operator credential. The web process authenticates as
+    // `ponte_app_login` (ponte_app itself is NOLOGIN).
+    await superuser(`ALTER ROLE ${APP_LOGIN_ROLE} PASSWORD 'test-only'`);
+    const appUrl = asPrincipal(fresh.url, APP_LOGIN_ROLE, "test-only");
+    const appPool = new Pool({ connectionString: appUrl, max: 1 });
+    try {
+      await assert.rejects(
+        () => assertRewrapWorkerIdentity(appPool),
+        (error: unknown) =>
+          error instanceof RewrapWorkerError && error.code === "IDENTITY_MISMATCH",
+      );
+    } finally {
+      await appPool.end().catch(() => {});
+    }
+  });
+
+  test("the worker is dormant and fails closed with CONFIG_MISSING when KMS config is absent", () => {
+    // The approved KMS configuration is absent in this environment, so the
+    // worker must stay dormant: the enabled gate is false and the rewrapper
+    // factory refuses rather than constructing an unapproved provider.
+    assert.equal(isRewrapWorkerEnabled(), false);
+    assert.throws(
+      () => createRewrapWorkerDekRewrapper(),
+      (error: unknown) =>
+        error instanceof RewrapWorkerError && error.code === "CONFIG_MISSING",
+    );
+  });
+});

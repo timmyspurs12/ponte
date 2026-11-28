@@ -196,6 +196,7 @@ describe("routing lock migration and provisioning", {
           "006_github_external_identities",
           "007_evidence_outbox_pending_default",
           "008_routing_lock_functions",
+          "009_dek_wrapping_revisions",
         ]);
 
         // Both lock functions exist with the approved security properties.
