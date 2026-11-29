@@ -249,13 +249,15 @@ jobs:
           openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key \
             -CAcreateserial -out server.crt -days 1 \
             -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1")
-          # The key must be owned by the postgres user (uid 999) and not
-          # group/world accessible for PostgreSQL to load it with ssl=on.
-          # Ownership/permissions are fixed inside the container (where the
-          # postgres user lives) after the server is up, so here we only
-          # generate the files.
-          chmod 600 server.key
-          chmod 644 server.crt ca.crt
+          # The key must be owned by the postgres user (uid 999 in the
+          # official image) and 0600 for PostgreSQL to load it with
+          # ssl=on. Fix ownership/permissions on the host so the
+          # bind-mounted files are already readable by the container's
+          # postgres process from the very first start — this lets TLS
+          # enable without any exec/config-append/restart dance.
+          sudo chown 999:999 server.key server.crt
+          sudo chmod 600 server.key
+          sudo chmod 644 server.crt ca.crt
           echo "Certificates generated."
       - name: Start TLS-enabled PostgreSQL
         run: |
@@ -264,6 +266,12 @@ jobs:
           # summary so the cause is visible even when the run log is
           # unavailable.
           trap 'echo "### TLS PostgreSQL container logs"; docker logs pg-tls 2>&1 | tail -60 >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true' EXIT
+          # Pass PostgreSQL config args AFTER the image name (postgres:16
+          # postgres ...) so they reach the postgres process; args placed
+          # before the image name are docker flags, not postgres config.
+          # The key was pre-chowned to uid 999 (postgres) and 0600 in the
+          # Generate step, so TLS enables on the very first start — no
+          # exec/config-append/restart needed.
           docker run -d --name pg-tls \
             -e POSTGRES_USER=ponte \
             -e POSTGRES_PASSWORD=ci-only-tls-password \
@@ -272,13 +280,13 @@ jobs:
             -v "$PWD/server.crt:/var/lib/postgresql/server.crt" \
             -v "$PWD/server.key:/var/lib/postgresql/server.key" \
             -p 5434:5432 \
-            postgres:16
-          # First, wait for the server to finish first-time initialization
-          # and become ready. The official image runs initdb on the very
-          # first start, which creates PGDATA and postgresql.auto.conf.
-          # We must NOT touch postgresql.auto.conf until that is done,
-          # otherwise the redirect fails with "No such file or directory"
-          # and the step aborts under `set -e`.
+            postgres:16 postgres \
+            -c ssl=on \
+            -c ssl_cert_file=/var/lib/postgresql/server.crt \
+            -c ssl_key_file=/var/lib/postgresql/server.key
+          # Wait for the server to be ready. The official image runs
+          # initdb on first start; pg_isready succeeds only once postgres
+          # is accepting connections.
           for i in $(seq 1 30); do
             if docker exec pg-tls pg_isready -U ponte -d ponte_test -h localhost; then
               break
@@ -286,31 +294,8 @@ jobs:
             sleep 1
           done
           docker exec pg-tls pg_isready -U ponte -d ponte_test -h localhost
-          # The bind-mounted files are owned by the runner user. The
-          # container's postgres process runs as uid 999, so fix ownership
-          # so it can read the key. Mount under /var/lib/postgresql (owned
-          # by postgres) so directory traversal succeeds. Without a readable
-          # key, PostgreSQL refuses to start with ssl=on and TLS never
-          # enables.
-          docker exec pg-tls chown postgres:postgres /var/lib/postgresql/server.crt /var/lib/postgresql/server.key
-          docker exec pg-tls chmod 600 /var/lib/postgresql/server.key
-          docker exec pg-tls chmod 644 /var/lib/postgresql/server.crt
-          # Configure PostgreSQL to use TLS. The official image does not
-          # enable TLS by default; write the config and restart so it is
-          # applied on the next start. PGDATA now exists (the server is
-          # ready above), so the append target is present.
-          docker exec pg-tls bash -c 'printf "ssl = on\nssl_cert_file = /var/lib/postgresql/server.crt\nssl_key_file = /var/lib/postgresql/server.key\nlisten_addresses = \"*\"\n" >> /var/lib/postgresql/data/postgresql.auto.conf'
-          docker restart pg-tls
-          # Wait for the server to be ready again after the TLS restart.
-          for i in $(seq 1 30); do
-            if docker exec pg-tls pg_isready -U ponte -d ponte_test -h localhost; then
-              break
-            fi
-            sleep 1
-          done
-          docker exec pg-tls pg_isready -U ponte -d ponte_test -h localhost
-          # Surface whether TLS is actually enabled (non-fatal: the
-          # integration test asserts this, but the value aids diagnosis).
+          # Surface whether TLS is enabled (non-fatal; the test asserts
+          # this, but the value aids diagnosis).
           docker exec -e PGPASSWORD=ci-only-tls-password pg-tls psql -U ponte -d ponte_test -tAc "SHOW ssl" || true
           echo "TLS PostgreSQL is up."
       - name: Run TLS integration tests
