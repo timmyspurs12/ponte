@@ -365,6 +365,18 @@ jobs:
               if any(c != '0' for c in upper):
                   raise ValueError('noncanonical: upper 192 bits not zero')
               return int(gas_hex, 16)
+
+          def validate_result_format(result_str):
+              # The activationGas() result must match exactly
+              # ^0x[0-9a-fA-F]{64}$ before the prefix is removed.
+              if not result_str.startswith('0x'):
+                  raise ValueError('missing 0x prefix')
+              hex_part = result_str[2:]
+              if len(hex_part) != 64:
+                  raise ValueError('expected 64 hex chars after 0x, got {}'.format(len(hex_part)))
+              if not all(c in '0123456789abcdefABCDEF' for c in hex_part):
+                  raise ValueError('invalid hex characters after 0x prefix')
+              return hex_part
           
           cases = [
               (canonical_uint64_hex(0), False, 'zero'),
@@ -384,12 +396,11 @@ jobs:
           noncanonical = [
               ('0' * 47 + '1' + '0' * 16, 'nonzero bit in upper 192'),
               ('f' * 48 + '0' * 16, 'all-ones upper 192 bits, zero lower'),
-              ('0' * 47 + '1' + '0' * 16, 'single nonzero bit in upper 192'),
               ('0' * 63, 'wrong length (63 hex chars)'),
               ('0' * 65, 'wrong length (65 hex chars)'),
               ('0' * 62 + 'zz', 'invalid hex characters'),
           ]
-          
+
           for bad_hex, desc in noncanonical:
               try:
                   validate_canonical_uint64(bad_hex)
@@ -397,6 +408,31 @@ jobs:
                   sys.exit(1)
               except ValueError as e:
                   print('OK: {}: correctly rejected ({})'.format(desc, e))
+
+          # Format validation: activationGas() result must match ^0x[0-9a-fA-F]{64}$.
+          malformed_results = [
+              ('0' * 64, 'missing 0x prefix'),
+              ('0x' + '0' * 62, 'wrong length after prefix (62 hex chars)'),
+              ('0x' + '0' * 64 + '00', 'wrong length after prefix (66 hex chars)'),
+              ('0x' + '0' * 62 + 'zz', 'invalid hex characters after prefix'),
+              ('0X' + '0' * 64, 'uppercase 0X prefix rejected'),
+              ('0x', 'empty hex after prefix'),
+          ]
+
+          for bad_result, desc in malformed_results:
+              try:
+                  validate_result_format(bad_result)
+                  print('FAIL: {}: expected rejection but was accepted'.format(desc))
+                  sys.exit(1)
+              except ValueError as e:
+                  print('OK: {}: correctly rejected ({})'.format(desc, e))
+
+          # Valid format results pass through
+          for hex_val, expected, desc in cases:
+              valid_result = '0x' + hex_val
+              parsed = validate_result_format(valid_result)
+              assert parsed == hex_val
+              print('OK: format validation accepted {} (result={})'.format(desc, valid_result))
           
           for hex_val, expected, desc in cases:
               val = validate_canonical_uint64(hex_val)
@@ -478,10 +514,12 @@ jobs:
           }
 
           # Embed HTTP status into the response JSON for the validator.
-          # Only include error key when the response actually has one.
+          # Preserve all original response fields including an explicitly
+          # present error field (including error: null); rpc_validate
+          # rejects any response containing that field.
           jq -n --argjson id 1 --arg status "$(cat "$preflight_dir/chain-id-http-status.txt")" \
             --slurpfile body "$chain_id_response" \
-            'if $body[0].error != null then {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:$body[0].error, http_status:($status | tonumber)} else {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, http_status:($status | tonumber)} end' \
+            'if $body[0] | has("error") then {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:$body[0].error, http_status:($status | tonumber)} else {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, http_status:($status | tonumber)} end' \
             > "$chain_id_response.validated"
           mv "$chain_id_response.validated" "$chain_id_response"
 
@@ -517,20 +555,32 @@ jobs:
           }
 
           # Embed HTTP status into the response JSON for the validator.
-          # Only include error key when the response actually has one.
+          # Preserve all original response fields including an explicitly
+          # present error field (including error: null); rpc_validate
+          # rejects any response containing that field.
           jq -n --argjson id 2 --arg status "$(cat "$preflight_dir/activation-gas-http-status.txt")" \
             --slurpfile body "$call_response" \
-            'if $body[0].error != null then {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:$body[0].error, http_status:($status | tonumber)} else {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, http_status:($status | tonumber)} end' \
+            'if $body[0] | has("error") then {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:$body[0].error, http_status:($status | tonumber)} else {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, http_status:($status | tonumber)} end' \
             > "$call_response.validated"
           mv "$call_response.validated" "$call_response"
 
           rpc_validate "$call_response" 2 "string" "activationGas"
 
+          # Validate the activationGas() result format before stripping the
+          # 0x prefix. The result must match exactly ^0x[0-9a-fA-F]{64}$;
+          # missing prefix, wrong length, or invalid characters fail closed.
+          gas_result=$(jq -r '.result' "$call_response")
+          [[ "$gas_result" =~ ^0x[0-9a-fA-F]{64}$ ]] || {
+            echo "Malformed activationGas() result: '$gas_result' does not match ^0x[0-9a-fA-F]{64}$." >&2
+            cat "$call_response" >&2
+            exit 1
+          }
+
           # Validate canonical uint64 ABI encoding using Python arbitrary-precision.
           # The eth_call result is a 32-byte hex string. The first 24 bytes
           # (48 hex chars) must be zero; the final 8 bytes (16 hex chars)
           # contain the uint64 value. Noncanonical encodings are rejected.
-          gas_hex=$(jq -r '.result' "$call_response" | sed 's/^0x//')
+          gas_hex="${gas_result#0x}"
           python_script="$preflight_dir/uint64-validate.py"
           cat > "$python_script" <<'PYEOF'
           import sys
