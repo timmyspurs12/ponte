@@ -304,6 +304,17 @@ jobs:
       - name: Destroy TLS PostgreSQL
         if: always()
         run: |
+          # Capture container logs before destroying so the cause of a TLS
+          # startup failure is available as an artifact (the run log itself
+          # can be unavailable due to blob-storage EOF).
+          docker logs pg-tls > tls-pg-logs.txt 2>&1 || true
           docker stop pg-tls 2>/dev/null || true
           docker rm pg-tls 2>/dev/null || true
           echo "TLS PostgreSQL container destroyed."
+      - name: Upload TLS PostgreSQL logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: tls-pg-logs
+          path: tls-pg-logs.txt
+          if-no-files-found: ignore
