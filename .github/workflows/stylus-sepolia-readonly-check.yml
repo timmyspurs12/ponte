@@ -6,6 +6,7 @@ on:
   push:
     branches:
       - arena/40fa34c0-ponte
+      - arena/stylus-sepolia-activation-preflight
 
 permissions:
   contents: read
@@ -325,7 +326,89 @@ jobs:
           node scripts/test_wasm_entrypoint.cjs "$wasm" 2>&1 | tee "$EVIDENCE_DIR/offline-wasm-entrypoint.txt"
           echo 'Offline WASM artifact and entrypoint validation passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
 
-      - name: 4c. Activation-gas preflight against Arbitrum Sepolia RPC
+      - name: 4c. Validate uint64 comparison and ABI encoding (regression tests)
+        id: uint64-regression
+        run: |
+          set -euo pipefail
+          # Regression validation for the unsigned uint64 comparison and
+          # canonical ABI encoding check used in step 4d (activation-gas
+          # preflight). Bash arithmetic cannot safely compare values in the
+          # full uint64 range, so all comparison uses Python arbitrary-
+          # precision integers.
+          
+          # Canonical uint64 ABI encoding: 32 bytes total.
+          #   First 24 bytes (48 hex chars) must be zero.
+          #   Last 8 bytes (16 hex chars) contain the uint64 value.
+          # Any nonzero upper 192 bits are a noncanonical encoding and are
+          # rejected as malformed RPC data.
+          
+          regression_script="$EVIDENCE_DIR/uint64-regression.py"
+          cat > "$regression_script" <<'PYEOF'
+          import sys
+          
+          THRESHOLD = 30_000_000
+          
+          def canonical_uint64_hex(value):
+              if not (0 <= value <= 0xFFFFFFFFFFFFFFFF):
+                  raise ValueError('value out of uint64 range')
+              return '{:064x}'.format(value)
+          
+          def is_paused(gas_hex, threshold=THRESHOLD):
+              return int(gas_hex, 16) > threshold
+          
+          def validate_canonical_uint64(gas_hex):
+              if len(gas_hex) != 64:
+                  raise ValueError('expected 64 hex chars, got {}'.format(len(gas_hex)))
+              if not all(c in '0123456789abcdefABCDEF' for c in gas_hex):
+                  raise ValueError('invalid hex characters')
+              upper = gas_hex[:48]
+              if any(c != '0' for c in upper):
+                  raise ValueError('noncanonical: upper 192 bits not zero')
+              return int(gas_hex, 16)
+          
+          cases = [
+              (canonical_uint64_hex(0), False, 'zero'),
+              (canonical_uint64_hex(30_000_000), False, 'threshold - not paused (strictly greater than)'),
+              (canonical_uint64_hex(30_000_001), True, 'threshold + 1 - paused'),
+              (canonical_uint64_hex(9_223_372_036_854_775_808), True, 'above signed int64 max'),
+              (canonical_uint64_hex(18_446_744_073_709_551_615), True, 'u64::MAX - paused'),
+          ]
+          
+          for hex_val, expected, desc in cases:
+              actual = is_paused(hex_val)
+              if actual != expected:
+                  print('FAIL: {}: expected paused={}, got {}'.format(desc, expected, actual))
+                  sys.exit(1)
+              print('OK: {}: paused={}'.format(desc, actual))
+          
+          noncanonical = [
+              ('0' * 47 + '1' + '0' * 16, 'nonzero bit in upper 192'),
+              ('f' * 48 + '0' * 16, 'all-ones upper 192 bits, zero lower'),
+              ('0' * 47 + '1' + '0' * 16, 'single nonzero bit in upper 192'),
+              ('0' * 63, 'wrong length (63 hex chars)'),
+              ('0' * 65, 'wrong length (65 hex chars)'),
+              ('0' * 62 + 'zz', 'invalid hex characters'),
+          ]
+          
+          for bad_hex, desc in noncanonical:
+              try:
+                  validate_canonical_uint64(bad_hex)
+                  print('FAIL: {}: expected rejection but was accepted'.format(desc))
+                  sys.exit(1)
+              except ValueError as e:
+                  print('OK: {}: correctly rejected ({})'.format(desc, e))
+          
+          for hex_val, expected, desc in cases:
+              val = validate_canonical_uint64(hex_val)
+              assert val == int(hex_val, 16)
+              print('OK: canonical validation accepted {} (value={})'.format(desc, val))
+          
+          print('All uint64 regression tests passed.')
+          PYEOF
+          
+          python3 "$regression_script" 2>&1 | tee "$EVIDENCE_DIR/uint64-regression.txt"
+          echo 'uint64 comparison and ABI encoding regression tests passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+      - name: 4d. Activation-gas preflight against Arbitrum Sepolia RPC
         id: activation-gas-preflight
         run: |
           set -euo pipefail
@@ -344,21 +427,64 @@ jobs:
           preflight_dir="$EVIDENCE_DIR/activation-gas-preflight"
           mkdir -p "$preflight_dir"
 
-          # Re-verify the chain ID against the same official endpoint before
-          # deriving any conclusion from the precompile call.
+          # Hardened JSON-RPC helper: validates HTTP status, jsonrpc version,
+          # exact request ID, typed result, and rejects any error field.
+          # Transport errors, malformed JSON, and unexpected responses are
+          # hard failures — never classified as a chain pause.
+          rpc_validate() {
+            local response_file="$1" expected_id="$2" expected_type="$3" label="$4"
+
+            local http_status
+            http_status=$(jq -r '.http_status // "missing"' "$response_file" 2>/dev/null || echo "invalid")
+            if [[ ! "$http_status" =~ ^2[0-9][0-9]$ ]]; then
+              echo "$label: HTTP status is not 2xx ($http_status); see retained response." >&2
+              return 1
+            fi
+
+            if ! jq -e --argjson id "$expected_id" \
+              '.jsonrpc == "2.0" and .id == $id and has("result") and (has("error") | not)' \
+              "$response_file" >/dev/null 2>&1; then
+              echo "$label: Invalid or failed JSON-RPC response." >&2
+              cat "$response_file" >&2
+              return 1
+            fi
+
+            if ! jq -e ".result | type == \"$expected_type\"" "$response_file" >/dev/null 2>&1; then
+              echo "$label: result is not of expected type $expected_type." >&2
+              return 1
+            fi
+
+            return 0
+          }
+
+          # --- Chain-ID re-verification (same official endpoint) ---
           chain_id_request='{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
           echo "$chain_id_request" > "$preflight_dir/chain-id-request.json"
           chain_id_response="$preflight_dir/chain-id-response.json"
+
           curl --silent --show-error --noproxy '*' --connect-timeout 15 --max-time 30 \
             --request POST \
             --header 'Content-Type: application/json' \
             --header 'Accept: application/json' \
             --data-binary "$chain_id_request" \
+            --dump-header "$preflight_dir/chain-id-headers.txt" \
             --output "$chain_id_response" \
-            "$RPC_ENDPOINT" || {
+            --write-out '%{http_code}' \
+            "$RPC_ENDPOINT" > "$preflight_dir/chain-id-http-status.txt" 2> "$preflight_dir/chain-id-curl-error.txt" || {
             echo 'Activation-gas preflight chain-ID request failed (curl error).' >&2
+            echo 'Do not classify an RPC failure as a chain pause.' >&2
+            cat "$preflight_dir/chain-id-curl-error.txt" >&2
             exit 1
           }
+
+          # Embed HTTP status into the response JSON for the validator.
+          jq -n --argjson id 1 --arg status "$(cat "$preflight_dir/chain-id-http-status.txt")" \
+            --slurpfile body "$chain_id_response" \
+            '{jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:($body[0].error // null), http_status:($status | tonumber)}' \
+            > "$chain_id_response.validated"
+          mv "$chain_id_response.validated" "$chain_id_response"
+
+          rpc_validate "$chain_id_response" 1 "string" "chain-ID"
           chain_id=$(jq -r '.result' "$chain_id_response")
           [[ "$chain_id" == "0x66eee" ]] || {
             echo "Unexpected chain ID '$chain_id' during activation-gas preflight; expected 0x66eee." >&2
@@ -366,50 +492,72 @@ jobs:
           }
           echo "Confirmed Arbitrum Sepolia chain ID during preflight: $chain_id" | tee "$preflight_dir/chain-id-result.txt"
 
-          # Read-only eth_call to ArbWasm.activationGas()
+          # --- Read-only eth_call to ArbWasm.activationGas() ---
           call_request=$(jq -cn \
             --arg to "$ARB_WASM_ADDRESS" \
             --arg data "$ACTIVATION_GAS_SELECTOR" \
             '{jsonrpc:"2.0", id:2, method:"eth_call", params:[{to:$to, data:$data}, "latest"]}')
           echo "$call_request" > "$preflight_dir/activation-gas-request.json"
           call_response="$preflight_dir/activation-gas-response.json"
+
           curl --silent --show-error --noproxy '*' --connect-timeout 15 --max-time 30 \
             --request POST \
             --header 'Content-Type: application/json' \
             --header 'Accept: application/json' \
             --data-binary "$call_request" \
+            --dump-header "$preflight_dir/activation-gas-headers.txt" \
             --output "$call_response" \
-            "$RPC_ENDPOINT" || {
+            --write-out '%{http_code}' \
+            "$RPC_ENDPOINT" > "$preflight_dir/activation-gas-http-status.txt" 2> "$preflight_dir/activation-gas-curl-error.txt" || {
             echo 'Activation-gas preflight RPC call failed (curl error).' >&2
             echo 'Do not classify an RPC failure as a chain pause.' >&2
-            cat "$call_response" >&2
+            cat "$preflight_dir/activation-gas-curl-error.txt" >&2
             exit 1
           }
 
-          # Validate the JSON-RPC response structure: must have a result and no error.
-          jq -e '.jsonrpc == "2.0" and .id == 2 and has("result") and (has("error") | not)' \
-            "$call_response" >/dev/null || {
-            echo 'Invalid or failed JSON-RPC response for activationGas() call.' >&2
-            cat "$call_response" >&2
-            exit 1
-          }
+          # Embed HTTP status into the response JSON for the validator.
+          jq -n --argjson id 2 --arg status "$(cat "$preflight_dir/activation-gas-http-status.txt")" \
+            --slurpfile body "$call_response" \
+            '{jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:($body[0].error // null), http_status:($status | tonumber)}' \
+            > "$call_response.validated"
+          mv "$call_response.validated" "$call_response"
 
-          # Parse the uint64 activation gas value from the 32-byte ABI-encoded result.
+          rpc_validate "$call_response" 2 "string" "activationGas"
+
+          # Validate canonical uint64 ABI encoding using Python arbitrary-precision.
+          # The eth_call result is a 32-byte hex string. The first 24 bytes
+          # (48 hex chars) must be zero; the final 8 bytes (16 hex chars)
+          # contain the uint64 value. Noncanonical encodings are rejected.
           gas_hex=$(jq -r '.result' "$call_response" | sed 's/^0x//')
-          [[ "$gas_hex" =~ ^[0-9a-fA-F]+$ ]] || {
-            echo "Malformed activationGas() result: '$gas_hex' is not valid hex." >&2
+          python_script="$preflight_dir/uint64-validate.py"
+          cat > "$python_script" <<'PYEOF'
+          import sys
+          
+          THRESHOLD = 30_000_000
+          gas_hex = sys.argv[1]
+          
+          if len(gas_hex) != 64:
+              print(f'FAIL: expected 64 hex chars (32 bytes), got {len(gas_hex)}', file=sys.stderr)
+              sys.exit(1)
+          if not all(c in '0123456789abcdefABCDEF' for c in gas_hex):
+              print(f'FAIL: invalid hex characters in \'{gas_hex}\'', file=sys.stderr)
+              sys.exit(1)
+          upper = gas_hex[:48]
+          if any(c != '0' for c in upper):
+              print(f'FAIL: noncanonical uint64 ABI encoding: upper 192 bits not zero', file=sys.stderr)
+              sys.exit(1)
+          gas_dec = int(gas_hex, 16)
+          paused = gas_dec > THRESHOLD
+          print(f'{gas_dec}|{paused}')
+          PYEOF
+          
+          gas_dec_and_paused=$(python3 "$python_script" "$gas_hex") || {
+            echo 'Malformed activationGas() result: canonical uint64 ABI encoding validation failed.' >&2
+            cat "$call_response" >&2
             exit 1
           }
-          [[ $(( ${#gas_hex} % 2 )) -eq 0 ]] || {
-            echo "Malformed activationGas() result: odd-length hex '$gas_hex'." >&2
-            exit 1
-          }
-          (( ${#gas_hex} == 64 )) || {
-            echo "Malformed activationGas() result: expected 32 bytes (64 hex chars), got ${#gas_hex}." >&2
-            exit 1
-          }
-          gas_dec=$(python3 -c "print(int('$gas_hex', 16))")
-
+          gas_dec="${gas_dec_and_paused%%|*}"
+          paused="${gas_dec_and_paused##*|}"
           {
             printf 'arb_wasm_precompile=%s\n' "$ARB_WASM_ADDRESS"
             printf 'function=activationGas()\n'
@@ -419,9 +567,10 @@ jobs:
             printf 'observed_activation_gas=%s\n' "$gas_dec"
             printf 'observed_activation_gas_hex=0x%s\n' "$gas_hex"
             printf 'chain_id=%s\n' "$chain_id"
+            printf 'paused=%s\n' "$paused"
           } | tee "$preflight_dir/activation-gas-result.txt"
 
-          if [[ "$gas_dec" -gt "$PAUSED_THRESHOLD" ]]; then
+          if [[ "$paused" == "True" ]]; then
             echo 'BLOCKED_BY_CHAIN_CONFIGURATION: activation gas '"$gas_dec"' exceeds threshold '"$PAUSED_THRESHOLD"'.' | tee -a "$preflight_dir/activation-gas-result.txt"
             echo 'On-chain Stylus compatibility was NOT tested.' | tee -a "$preflight_dir/activation-gas-result.txt"
             echo "paused=true" >> "$GITHUB_OUTPUT"
@@ -432,7 +581,7 @@ jobs:
             echo "observed_activation_gas=$gas_dec" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: 4d. Run cargo stylus check (skipped when chain activations are paused)
+      - name: 4e. Run cargo stylus check (skipped when chain activations are paused)
         id: stylus-check
         if: steps.activation-gas-preflight.outputs.paused != 'true'
         run: |
@@ -448,26 +597,53 @@ jobs:
             2>&1 | tee "$EVIDENCE_DIR/stylus-check.log"
           echo 'Stylus compatibility check completed successfully.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
 
-      - name: 4e. Activation feasibility summary
+      - name: 4f. Activation feasibility summary
         if: ${{ always() }}
         run: |
           set -euo pipefail
+
+          # Map GitHub Actions step outcomes to human-readable labels.
+          offline_outcome="${{ steps.offline-wasm-validation.outcome }}"
+          preflight_outcome="${{ steps.activation-gas-preflight.outcome }}"
+          stylus_outcome="${{ steps.stylus-check.outcome }}"
+
           paused="${{ steps.activation-gas-preflight.outputs.paused }}"
           observed_gas="${{ steps.activation-gas-preflight.outputs.observed_activation_gas }}"
+
+          map_outcome() {
+            local outcome="$1"
+            case "$outcome" in
+              success) echo "PASSED" ;;
+              failure) echo "FAILED" ;;
+              skipped) echo "SKIPPED" ;;
+              *) echo "NOT REACHED" ;;
+            esac
+          }
+
+          offline_status=$(map_outcome "$offline_outcome")
+          preflight_status=$(map_outcome "$preflight_outcome")
+          stylus_status=$(map_outcome "$stylus_outcome")
+
           {
             echo "=== Activation feasibility summary ==="
-            echo "Offline WASM artifact and entrypoint validation: PASSED"
-            echo "Activation-gas preflight observed value: ${observed_gas:-unavailable}"
+            echo "Offline WASM artifact and entrypoint validation: ${offline_status}"
+            echo "Activation-gas preflight: ${preflight_status}"
+            if [[ -n "$observed_gas" ]]; then
+              echo "Activation-gas preflight observed value: $observed_gas"
+            else
+              echo "Activation-gas preflight observed value: unavailable"
+            fi
             echo "SDK pause threshold: 30000000"
             if [[ "$paused" == "true" ]]; then
               echo "Chain activation status: PAUSED (BLOCKED_BY_CHAIN_CONFIGURATION)"
-              echo "cargo stylus check: SKIPPED (on-chain compatibility NOT tested)"
+              echo "cargo stylus check: ${stylus_status}"
+              echo "On-chain compatibility was NOT tested."
             elif [[ -n "$paused" ]]; then
               echo "Chain activation status: NOT PAUSED"
-              echo "cargo stylus check: RAN"
+              echo "cargo stylus check: ${stylus_status}"
             else
               echo "Chain activation status: preflight did not complete"
-              echo "cargo stylus check: NOT REACHED"
+              echo "cargo stylus check: ${stylus_status}"
             fi
             echo "=== End summary ==="
           } | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
