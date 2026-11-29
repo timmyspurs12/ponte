@@ -1,5 +1,5 @@
 /**
- * Phase 2D.2.3: the separate DEK-rewrap worker entrypoint.
+ * Phase 2D.2.3 / 2D.2.5B: the separate DEK-rewrap worker entrypoint.
  *
  * Runs as a dedicated process with its OWN database connection
  * (`PONTE_REWRAP_DATABASE_URL`). The web application's `DATABASE_URL` is
@@ -18,6 +18,19 @@
  * The worker stays DORMANT when the approved KMS configuration is absent:
  * startup reports `CONFIG_MISSING` and performs no operation, and missing
  * configuration continues to fail closed.
+ *
+ * Phase 2D.2.5B lifecycle (this file is a SINGLE-SHOT, CLI-ONLY worker — no
+ * HTTP server, queue, scheduler, or polling):
+ * - SIGTERM/SIGINT request a cooperative shutdown: the batch stops starting new
+ *   records and the in-flight record is bounded by a drain deadline. The
+ *   in-flight operation is never cancelled — its outcome is reported honestly
+ *   (`succeeded` / `failed` / `timeout` with an unknown outcome), never a false
+ *   "cancelled" claim.
+ * - A record failure is isolated: the batch records `failed` and continues to
+ *   the next record.
+ * - The process exit code reflects the real batch outcome (0 only when every
+ *   record reached a terminal success status). Output is structured and never
+ *   logs credentials, plaintext DEKs, wrapped DEKs, or raw provider responses.
  */
 
 import { Pool } from "pg";
@@ -30,6 +43,40 @@ import {
   RewrapWorkerError,
   isRewrapWorkerEnabled,
 } from "../src/server/rewrap/worker";
+import {
+  RewrapShutdownController,
+  formatRewrapBatchSummary,
+  rewrapBatchExitCode,
+  runRewrapBatch,
+  type RewrapBatchResult,
+  type RewrapRecordStatus,
+  type RewrapTimer,
+} from "../src/server/rewrap/lifecycle";
+
+/**
+ * Bounded-execution tunables. These only make the worker *fail fast* on a
+ * truly hung connection or query; they never truncate a transaction in a way
+ * that would compromise correctness — the append is a single
+ * append-in-transaction statement guarded by a per-record advisory lock, so a
+ * statement_timeout aborts the whole transaction atomically (no partial write)
+ * and idempotent re-invocation replays it.
+ */
+const CONNECTION_TIMEOUT_MS = Number(
+  process.env.PONTE_REWRAP_CONNECTION_TIMEOUT_MS ?? 30_000,
+);
+const STATEMENT_TIMEOUT_MS = Number(
+  process.env.PONTE_REWRAP_STATEMENT_TIMEOUT_MS ?? 120_000,
+);
+/** Bounded drain for the in-flight record after a shutdown signal. */
+const DRAIN_TIMEOUT_MS = Number(
+  process.env.PONTE_REWRAP_DRAIN_TIMEOUT_MS ?? 30_000,
+);
+
+/** Real-time timer for the production worker. */
+const realTimer: RewrapTimer = {
+  now: () => Date.now(),
+  setTimeout: (handler, timeoutMs) => setTimeout(handler, timeoutMs),
+};
 
 async function main(): Promise<void> {
   let connectionString: string;
@@ -67,20 +114,69 @@ async function main(): Promise<void> {
   // returned as an explicit Pool parameter (not via connectionString) so
   // URL query parameters cannot silently override the approved SSL policy.
   const poolConfig = resolveRewrapWorkerConnectionConfig(connectionString);
-  const pool = new Pool({ ...poolConfig, max: 1 });
+  // The worker holds at most one connection at a time (single-shot, records
+  // processed sequentially). max: 1 prevents connection-pool amplification
+  // and makes the bounded-drain accounting deterministic.
+  const pool = new Pool({
+    ...poolConfig,
+    max: 1,
+    connectionTimeoutMillis: CONNECTION_TIMEOUT_MS,
+    statement_timeout: STATEMENT_TIMEOUT_MS,
+  });
+
+  const shutdown = new RewrapShutdownController(realTimer, DRAIN_TIMEOUT_MS);
+  let signalsRegistered = false;
+  const registerShutdownSignals = (): void => {
+    if (signalsRegistered) {
+      return;
+    }
+    signalsRegistered = true;
+    // Cooperative, non-default handlers: request a drain instead of dying
+    // mid-record and leaving an in-flight COMMIT ambiguous. The handler never
+    // calls process.exit; the batch's bounded drain decides when to stop.
+    for (const signal of ["SIGTERM", "SIGINT"] as const) {
+      process.once(signal, () => {
+        shutdown.request();
+        console.error(
+          `rewrap-worker: ${signal} received; draining the in-flight record and stopping`,
+        );
+      });
+    }
+  };
+
   try {
+    registerShutdownSignals();
+
     // Startup identity gate: the whole privilege boundary of the worker.
     await assertRewrapWorkerIdentity(pool);
     const rewrapper = createRewrapWorkerDekRewrapper();
-    for (const evidenceRecordId of evidenceRecordIds) {
+
+    const processRecord = async (evidenceRecordId: string) => {
       const outcome = await rewrapEvidenceRecord(
         { pool, rewrapper },
         evidenceRecordId,
       );
-      console.log(
-        `rewrap ${evidenceRecordId}: ${outcome.outcome} (operation revision ${outcome.operationRevision})`,
-      );
+      return {
+        evidenceRecordId,
+        // Map the append outcome to the lifecycle status vocabulary.
+        status: (
+          outcome.outcome === "applied" ? "succeeded" : "already_applied"
+        ) as RewrapRecordStatus,
+      };
+    };
+
+    const batch: RewrapBatchResult = await runRewrapBatch({
+      evidenceRecordIds,
+      shutdown,
+      processRecord,
+    });
+
+    for (const outcome of batch.outcomes) {
+      console.log(`rewrap ${outcome.evidenceRecordId}: ${outcome.status}`);
     }
+    console.log(formatRewrapBatchSummary(batch));
+
+    process.exitCode = rewrapBatchExitCode(batch);
   } catch (error) {
     if (error instanceof RewrapWorkerError) {
       console.error(`Rewrap worker failed: ${error.message}`);
