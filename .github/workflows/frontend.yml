@@ -258,20 +258,22 @@ jobs:
             -e POSTGRES_PASSWORD=ci-only-tls-password \
             -e POSTGRES_DB=ponte_test \
             -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
-            -v "$PWD/server.crt:/etc/ssl/certs/server.crt" \
-            -v "$PWD/server.key:/etc/ssl/private/server.key" \
+            -v "$PWD/server.crt:/var/lib/postgresql/server.crt" \
+            -v "$PWD/server.key:/var/lib/postgresql/server.key" \
             -p 5434:5432 \
             postgres:16
-          # The bind-mounted server.key is owned by the runner user with
-          # restrictive permissions; the container's postgres process runs as
-          # the `postgres` user and cannot read it. Without a readable key,
-          # PostgreSQL refuses to start with `ssl = on`, so TLS silently never
-          # enables. Fix ownership so the postgres user can read the key.
-          docker exec pg-tls chown postgres:postgres /etc/ssl/private/server.key
-          docker exec pg-tls chmod 600 /etc/ssl/private/server.key
+          # The bind-mounted files are owned by the runner user. Mount them
+          # under /var/lib/postgresql (owned by the `postgres` user) rather
+          # than /etc/ssl/private (root:ssl-cert, not traversable by
+          # postgres), then fix ownership so the postgres process can read
+          # the key. Without a readable key, PostgreSQL refuses to start with
+          # `ssl = on`, so TLS silently never enables.
+          docker exec pg-tls chown postgres:postgres /var/lib/postgresql/server.crt /var/lib/postgresql/server.key
+          docker exec pg-tls chmod 600 /var/lib/postgresql/server.key
+          docker exec pg-tls chmod 644 /var/lib/postgresql/server.crt
           # Configure PostgreSQL to use TLS. The official image does not
           # enable TLS by default; write the config and restart.
-          docker exec pg-tls bash -c 'printf "ssl = on\nssl_cert_file = /etc/ssl/certs/server.crt\nssl_key_file = /etc/ssl/private/server.key\nlisten_addresses = \"*\"\n" >> /var/lib/postgresql/data/postgresql.auto.conf'
+          docker exec pg-tls bash -c 'printf "ssl = on\nssl_cert_file = /var/lib/postgresql/server.crt\nssl_key_file = /var/lib/postgresql/server.key\nlisten_addresses = \"*\"\n" >> /var/lib/postgresql/data/postgresql.auto.conf'
           docker restart pg-tls
           # Wait for the server to be ready.
           for i in $(seq 1 20); do
