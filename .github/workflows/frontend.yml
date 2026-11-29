@@ -285,11 +285,11 @@ jobs:
           docker exec pg-tls pg_isready -U ponte -d ponte_test -h localhost
           # Verify TLS is actually enabled before running the tests, so a
           # silent TLS failure fails here with a clear message rather than
-          # surfacing as confusing connection errors in the test step. Run
-          # as the `postgres` OS user so peer authentication on the Unix
-          # socket succeeds (docker exec defaults to root, which cannot
-          # authenticate as the ponte role over the socket).
-          docker exec -u postgres pg-tls psql -U postgres -d postgres -tAc "SHOW ssl" | grep -q "on"
+          # surfacing as confusing connection errors in the test step. Connect
+          # over TCP with the superuser password (auth that the test itself
+          # proves works) and sslmode=disable so the check does not depend on
+          # local peer authentication or on TLS already being up.
+          docker exec pg-tls psql "postgres://ponte:ci-only-tls-password@localhost:5432/ponte_test?sslmode=disable" -tAc "SHOW ssl" | grep -q "on"
       - name: Run TLS integration tests
         env:
           PONTE_TLS_TEST_DATABASE_URL: postgres://ponte:ci-only-tls-password@localhost:5434/ponte_test?sslmode=verify-full
