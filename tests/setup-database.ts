@@ -246,7 +246,7 @@ export async function resetFixtures() {
     throw new Error("Test database required");
   await adminWrite(adminPool(), async ({ db }) => {
     await db.query(
-      "TRUNCATE idempotency,payment_events,evidence_outbox,route_decision_evidence,settlements,quotes,payments,invoices,rate_limits",
+      "TRUNCATE idempotency,payment_events,evidence_outbox,route_decision_evidence,settlements,quotes,payments,invoices,rate_limits,dek_wrapping_revision",
     );
   });
   execFileSync(
