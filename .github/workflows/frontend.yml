@@ -308,9 +308,14 @@ jobs:
         if: always()
         run: |
           # Capture container logs before destroying so the cause of a TLS
-          # startup failure is available as an artifact (the run log itself
-          # can be unavailable due to blob-storage EOF).
+          # startup failure is visible. Write them to the step summary
+          # (readable via the API) and as an artifact, because the run log
+          # itself can be unavailable due to blob-storage EOF.
           docker logs pg-tls > tls-pg-logs.txt 2>&1 || true
+          {
+            echo "### TLS PostgreSQL container logs"
+            cat tls-pg-logs.txt
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           docker stop pg-tls 2>/dev/null || true
           docker rm pg-tls 2>/dev/null || true
           echo "TLS PostgreSQL container destroyed."
