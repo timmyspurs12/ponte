@@ -18,7 +18,12 @@
  *    returns the expected principal.
  * 2. An untrusted certificate is rejected: connecting with sslmode=verify-full
  *    but without the correct CA (system store only) fails the TLS handshake.
- * 3. The TLS policy rejects a non-TLS connection string targeting the TLS server.
+ *    The failure must be a TLS certificate-validation error (allowlisted code),
+ *    not a connection refusal, timeout, or authentication error.
+ * 3. A hostname that does not match the certificate SAN is rejected with
+ *    ERR_TLS_CERT_ALTNAME_INVALID, while a valid hostname with the same
+ *    trusted CA still succeeds.
+ * 4. The TLS policy rejects a non-TLS connection string targeting the TLS server.
  */
 
 import { after, before, describe, test } from "node:test";
@@ -28,6 +33,26 @@ import {
   resolveRewrapWorkerConnectionConfig,
   RewrapWorkerError,
 } from "../src/server/rewrap/worker";
+
+/**
+ * TLS certificate-validation failure codes surfaced by Node's `tls` module
+ * (OpenSSL 3.x, the runtime used by the pinned Node 24) when
+ * `rejectUnauthorized: true` and certificate verification fails. These are
+ * the only error codes that indicate the TLS handshake was rejected for a
+ * certificate reason.
+ *
+ * Connection refusal (ECONNREFUSED), timeouts (ETIMEDOUT), authentication
+ * failures (28P01, 3D000, SASL_*) and any other unrelated error carry a
+ * code that is NOT in this set, so they cannot satisfy a certificate-
+ * validation assertion.
+ */
+const TLS_CERT_VALIDATION_FAILURE_CODES = new Set([
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+]);
 
 const tlsUrl = process.env.PONTE_TLS_TEST_DATABASE_URL;
 const caPath = process.env.PONTE_TLS_TEST_CA_PATH;
@@ -92,25 +117,61 @@ describe("rewrap worker TLS integration", { skip: skipReason }, () => {
       await assert.rejects(
         () => badPool.query("SELECT 1"),
         (error: unknown) => {
-          // The TLS handshake should fail. pg surfaces TLS errors as
-          // Error with a message containing "unable to verify" or
-          // "certificate" or "self-signed" or "unable to get local".
-          const message = (error as Error)?.message ?? "";
-          return (
-            message.includes("certificate") ||
-            message.includes("self-signed") ||
-            message.includes("unable to verify") ||
-            message.includes("unable to get local") ||
-            message.includes("DEPTH_ZERO_SELF_SIGNED") ||
-            message.includes("UNABLE_TO_VERIFY") ||
-            message.includes("ERR_TLS_CERT_ALTNAME_INVALID") ||
-            message.includes("ssl") ||
-            (error as { code?: string })?.code !== undefined
-          );
+          // Only a TLS certificate-validation failure satisfies this
+          // assertion. Connection refusal, timeouts, authentication errors
+          // and unrelated failures have a code outside the allowlist and
+          // must NOT pass.
+          const code = (error as { code?: string })?.code ?? "";
+          return TLS_CERT_VALIDATION_FAILURE_CODES.has(code);
         },
       );
     } finally {
       await badPool.end().catch(() => {});
+    }
+  });
+
+  test("a hostname that does not match the certificate SAN is rejected", async () => {
+    if (!tlsUrl || !caPath) throw new Error("TLS URL/CA not set");
+
+    const ca = encodeURIComponent(caPath);
+
+    // Positive control: the trusted CA plus a hostname present in the
+    // certificate SAN succeeds, proving the certificate chain is trusted.
+    const validUrl = `${tlsUrl}&sslrootcert=${ca}`;
+    const validPool = new Pool({
+      ...resolveRewrapWorkerConnectionConfig(validUrl),
+      max: 1,
+      connectionTimeoutMillis: 5000,
+    });
+    try {
+      const ok = await validPool.query("SELECT 1");
+      assert.equal(ok.rows.length, 1);
+    } finally {
+      await validPool.end().catch(() => {});
+    }
+
+    // Negative: connect to the SAME server via an IP that is NOT in the
+    // certificate SAN. The chain is still trusted (same CA), so the
+    // handshake passes certificate verification and fails specifically on
+    // hostname validation. This proves hostname validation rejects the
+    // connection independently of chain trust.
+    const mismatchUrl =
+      tlsUrl.replace("@localhost:", "@127.0.0.1:") + `&sslrootcert=${ca}`;
+    const mismatchPool = new Pool({
+      ...resolveRewrapWorkerConnectionConfig(mismatchUrl),
+      max: 1,
+      connectionTimeoutMillis: 5000,
+    });
+    try {
+      await assert.rejects(
+        () => mismatchPool.query("SELECT 1"),
+        (error: unknown) => {
+          const code = (error as { code?: string })?.code ?? "";
+          return code === "ERR_TLS_CERT_ALTNAME_INVALID";
+        },
+      );
+    } finally {
+      await mismatchPool.end().catch(() => {});
     }
   });
 
