@@ -25,6 +25,7 @@ import {
   assertRewrapWorkerIdentity,
   createRewrapWorkerDekRewrapper,
   rewrapEvidenceRecord,
+  resolveRewrapWorkerConnectionConfig,
   resolveRewrapWorkerDatabaseUrl,
   RewrapWorkerError,
   isRewrapWorkerEnabled,
@@ -60,7 +61,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  const pool = new Pool({ connectionString, max: 1 });
+  // Resolve the TLS-enforced Pool configuration. The connection string is
+  // parsed and validated by the fail-closed TLS policy: sslmode must be
+  // verify-full, rejectUnauthorized is always true, and the ssl config is
+  // returned as an explicit Pool parameter (not via connectionString) so
+  // URL query parameters cannot silently override the approved SSL policy.
+  const poolConfig = resolveRewrapWorkerConnectionConfig(connectionString);
+  const pool = new Pool({ ...poolConfig, max: 1 });
   try {
     // Startup identity gate: the whole privilege boundary of the worker.
     await assertRewrapWorkerIdentity(pool);

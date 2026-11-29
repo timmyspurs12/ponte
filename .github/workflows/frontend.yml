@@ -40,6 +40,23 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U ponte -d ponte_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      postgres-isolated:
+        # Phase 2D.2.5A: a SEPARATE disposable PostgreSQL cluster for real
+        # password-authentication testing of ponte_rewrap_operator. Role
+        # passwords are cluster-wide, so a second database on the same cluster
+        # is NOT sufficient isolation. This independent cluster uses
+        # SCRAM-SHA-256 host authentication so real password authentication
+        # can be exercised. Destroyed automatically when the job ends.
+        image: postgres:${{ matrix.postgres-version }}
+        env:
+          POSTGRES_USER: ponte
+          POSTGRES_PASSWORD: ci-only-isolated-password
+          POSTGRES_DB: ponte_isolated
+          POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+        ports: ['5433:5432']
+        options: >-
+          --health-cmd "pg_isready -U ponte -d ponte_isolated"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       NEXT_TELEMETRY_DISABLED: '1'
       # The application identity the backend suite and the app under test run
@@ -57,6 +74,12 @@ jobs:
       # (provision / migrate / seed / test:migrations), which must run as the
       # schema owner. Passed inline so DATABASE_URL stays the app identity.
       PONTE_BOOTSTRAP_DATABASE_URL: postgres://ponte:ci-only-password@localhost:5432/ponte_test
+      # Phase 2D.2.5A: superuser URL for the isolated PostgreSQL cluster used
+      # by the real password-authentication test for ponte_rewrap_operator.
+      # This is a separate cluster with SCRAM-SHA-256 authentication, so the
+      # test can set and verify a real password without touching the shared
+      # CI cluster's role credentials.
+      PONTE_ISOLATED_REWRAP_AUTH_DATABASE_URL: postgres://ponte:ci-only-isolated-password@localhost:5433/ponte_isolated
       PONTE_DEV_AUTH: '1'
       PONTE_DEV_TOKEN: ci-only-not-a-production-credential-000000000000
       PONTE_DEV_BUSINESS_ID: 00000000-0000-4000-8000-000000000001
@@ -195,3 +218,71 @@ jobs:
             exit 1
           fi
           echo "Guard correctly rejected PostgreSQL 15 with the explicit 'PostgreSQL 16+ required' error."
+
+  # Phase 2D.2.5A: TLS integration tests for the rewrap worker. Starts a
+  # TLS-enabled PostgreSQL via Docker, generates a self-signed CA + server
+  # certificate, configures PostgreSQL to use TLS, and runs the integration
+  # tests that verify: TLS is accepted with a trusted CA, a non-TLS connection
+  # is rejected, and an untrusted certificate is rejected. The container is
+  # destroyed in all cases via `if: always()`.
+  rewrap-tls-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24.22.1'
+          cache: npm
+      - run: npm ci
+      - name: Generate TLS certificates
+        run: |
+          set -euo pipefail
+          # Generate a test CA and a server certificate signed by that CA,
+          # with localhost as the SAN so hostname verification succeeds.
+          openssl req -x509 -newkey rsa:2048 -keyout ca.key -out ca.crt \
+            -days 1 -nodes -subj "/CN=Ponte Test CA"
+          openssl req -newkey rsa:2048 -keyout server.key -out server.csr \
+            -days 1 -nodes -subj "/CN=localhost"
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key \
+            -CAcreateserial -out server.crt -days 1 \
+            -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1")
+          echo "Certificates generated."
+      - name: Start TLS-enabled PostgreSQL
+        run: |
+          set -euo pipefail
+          docker run -d --name pg-tls \
+            -e POSTGRES_USER=ponte \
+            -e POSTGRES_PASSWORD=ci-only-tls-password \
+            -e POSTGRES_DB=ponte_test \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            -v "$PWD/server.crt:/etc/ssl/certs/server.crt" \
+            -v "$PWD/server.key:/etc/ssl/private/server.key" \
+            -p 5434:5432 \
+            postgres:16
+          # Configure PostgreSQL to use TLS. The official image does not
+          # enable TLS by default; write the config and restart.
+          docker exec pg-tls bash -c 'printf "ssl = on\nssl_cert_file = /etc/ssl/certs/server.crt\nssl_key_file = /etc/ssl/private/server.key\nlisten_addresses = \"*\"\n" >> /var/lib/postgresql/data/postgresql.auto.conf'
+          docker restart pg-tls
+          # Wait for the server to be ready with TLS.
+          for i in $(seq 1 20); do
+            if docker exec pg-tls pg_isready -U ponte -d ponte_test -h localhost; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec pg-tls pg_isready -U ponte -d ponte_test -h localhost
+      - name: Run TLS integration tests
+        env:
+          PONTE_TLS_TEST_DATABASE_URL: postgres://ponte:ci-only-tls-password@localhost:5434/ponte_test?sslmode=verify-full
+          PONTE_TLS_TEST_CA_PATH: $PWD/ca.crt
+        run: |
+          npm run test:backend -- tests-backend/rewrap-tls-integration.test.ts
+      - name: Destroy TLS PostgreSQL
+        if: always()
+        run: |
+          docker stop pg-tls 2>/dev/null || true
+          docker rm pg-tls 2>/dev/null || true
+          echo "TLS PostgreSQL container destroyed."
