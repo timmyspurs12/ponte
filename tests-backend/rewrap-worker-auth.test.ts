@@ -57,6 +57,19 @@ function generateEphemeralPassword(): string {
 }
 
 /**
+ * Renders a value as a safe SQL string literal for `ALTER ROLE ... PASSWORD`.
+ * PostgreSQL's grammar for `ALTER ROLE ... PASSWORD` requires a string
+ * constant (`sconst`) — bind parameters are NOT accepted in this position, so
+ * the value must be inlined. The value is escaped for single quotes; the
+ * generated ephemeral passwords are base64 and contain no quotes, but the
+ * escaping keeps the statement correct for any input. The password is never
+ * logged or included in assertion messages.
+ */
+function quoteSqlLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
  * Parses a connection string into a safe superuser Pool. The password in the
  * URL is passed to pg directly; it is never logged.
  */
@@ -100,11 +113,9 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
     // isolated cluster's operator role. This does NOT touch the shared CI
     // cluster's role password.
     const ephemeralPassword = generateEphemeralPassword();
-    const setPasswordResult = await superuserPool.query(
-      `ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD $1`,
-      [ephemeralPassword],
+    await superuserPool.query(
+      `ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD ${quoteSqlLiteral(ephemeralPassword)}`,
     );
-    assert.ok(setPasswordResult.rowCount !== null);
 
     // (4) Connect using a real PostgreSQL connection string with the
     // ephemeral password. SCRAM-SHA-256 authentication is negotiated by
@@ -163,8 +174,7 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
     // authentication (PG 28P01 invalid_password).
     const correctPassword = generateEphemeralPassword();
     await superuserPool.query(
-      `ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD $1`,
-      [correctPassword],
+      `ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD ${quoteSqlLiteral(correctPassword)}`,
     );
 
     const wrongPassword = generateEphemeralPassword();

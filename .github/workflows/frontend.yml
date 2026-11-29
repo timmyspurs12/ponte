@@ -277,7 +277,7 @@ jobs:
       - name: Run TLS integration tests
         env:
           PONTE_TLS_TEST_DATABASE_URL: postgres://ponte:ci-only-tls-password@localhost:5434/ponte_test?sslmode=verify-full
-          PONTE_TLS_TEST_CA_PATH: $PWD/ca.crt
+          PONTE_TLS_TEST_CA_PATH: ${{ github.workspace }}/ca.crt
         run: |
           # Run ONLY the TLS integration test file. `npm run test:backend`
           # enumerates every tests-backend/*.test.ts file, so passing the file
