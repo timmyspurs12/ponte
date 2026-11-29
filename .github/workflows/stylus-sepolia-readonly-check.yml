@@ -478,9 +478,10 @@ jobs:
           }
 
           # Embed HTTP status into the response JSON for the validator.
+          # Only include error key when the response actually has one.
           jq -n --argjson id 1 --arg status "$(cat "$preflight_dir/chain-id-http-status.txt")" \
             --slurpfile body "$chain_id_response" \
-            '{jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:($body[0].error // null), http_status:($status | tonumber)}' \
+            'if $body[0].error != null then {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:$body[0].error, http_status:($status | tonumber)} else {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, http_status:($status | tonumber)} end' \
             > "$chain_id_response.validated"
           mv "$chain_id_response.validated" "$chain_id_response"
 
@@ -516,9 +517,10 @@ jobs:
           }
 
           # Embed HTTP status into the response JSON for the validator.
+          # Only include error key when the response actually has one.
           jq -n --argjson id 2 --arg status "$(cat "$preflight_dir/activation-gas-http-status.txt")" \
             --slurpfile body "$call_response" \
-            '{jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:($body[0].error // null), http_status:($status | tonumber)}' \
+            'if $body[0].error != null then {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:$body[0].error, http_status:($status | tonumber)} else {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, http_status:($status | tonumber)} end' \
             > "$call_response.validated"
           mv "$call_response.validated" "$call_response"
 
