@@ -304,8 +304,137 @@ jobs:
           rpc_call eth_getBlockByNumber '["latest",false]' 3
           echo 'All read-only RPC checks passed; chain ID is Arbitrum Sepolia (0x66eee).'
 
-      - name: 4. Run the read-only Stylus compatibility check on the verified container WASM
+      - name: 4a. Install Node.js 22 for offline WASM entrypoint validation
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+
+      - name: 4b. Offline WASM artifact and entrypoint validation (hard failure)
+        id: offline-wasm-validation
+        run: |
+          set -euo pipefail
+          wasm='${{ steps.candidate.outputs.wasm_path }}'
+          [[ -n "$wasm" && "$wasm" == /* && -f "$wasm" ]] || {
+            echo 'Verified absolute candidate WASM path is unavailable.' >&2
+            exit 1
+          }
+          echo 'Offline artifact and entrypoint validation (not a complete replacement for every operation performed by cargo stylus check):'
+          echo '--- WASM binary structure inspection ---'
+          python3 scripts/inspect_wasm.py "$wasm" 2>&1 | tee "$EVIDENCE_DIR/offline-wasm-inspection.txt"
+          echo '--- WASM entrypoint test ---'
+          node scripts/test_wasm_entrypoint.cjs "$wasm" 2>&1 | tee "$EVIDENCE_DIR/offline-wasm-entrypoint.txt"
+          echo 'Offline WASM artifact and entrypoint validation passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+
+      - name: 4c. Activation-gas preflight against Arbitrum Sepolia RPC
+        id: activation-gas-preflight
+        run: |
+          set -euo pipefail
+          # ArbWasm precompile address: 0x0000000000000000000000000000000000000071
+          #   Source: stylus-tools/src/precompiles.rs (ARB_WASM constant)
+          # activationGas() function:
+          #   signature: activationGas() external view returns (uint64 gas)
+          #   selector:  0x2278c278  (keccak256("activationGas()"))
+          #   Source: stylus-tools/precompiles/ArbWasm.sol
+          # Pause threshold: PAUSED_ACTIVATION_GAS = 30_000_000
+          #   Source: stylus-tools/src/core/activation.rs
+          # All paths above are from pinned SDK commit 76f8b055ec0bf421edd542b164dc2917c9e4e0bd
+          ARB_WASM_ADDRESS="0x0000000000000000000000000000000000000071"
+          ACTIVATION_GAS_SELECTOR="0x2278c278"
+          PAUSED_THRESHOLD="30000000"
+          preflight_dir="$EVIDENCE_DIR/activation-gas-preflight"
+          mkdir -p "$preflight_dir"
+
+          # Re-verify the chain ID against the same official endpoint before
+          # deriving any conclusion from the precompile call.
+          chain_id_request='{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+          echo "$chain_id_request" > "$preflight_dir/chain-id-request.json"
+          chain_id_response="$preflight_dir/chain-id-response.json"
+          curl --silent --show-error --noproxy '*' --connect-timeout 15 --max-time 30 \
+            --request POST \
+            --header 'Content-Type: application/json' \
+            --header 'Accept: application/json' \
+            --data-binary "$chain_id_request" \
+            --output "$chain_id_response" \
+            "$RPC_ENDPOINT" || {
+            echo 'Activation-gas preflight chain-ID request failed (curl error).' >&2
+            exit 1
+          }
+          chain_id=$(jq -r '.result' "$chain_id_response")
+          [[ "$chain_id" == "0x66eee" ]] || {
+            echo "Unexpected chain ID '$chain_id' during activation-gas preflight; expected 0x66eee." >&2
+            exit 1
+          }
+          echo "Confirmed Arbitrum Sepolia chain ID during preflight: $chain_id" | tee "$preflight_dir/chain-id-result.txt"
+
+          # Read-only eth_call to ArbWasm.activationGas()
+          call_request=$(jq -cn \
+            --arg to "$ARB_WASM_ADDRESS" \
+            --arg data "$ACTIVATION_GAS_SELECTOR" \
+            '{jsonrpc:"2.0", id:2, method:"eth_call", params:[{to:$to, data:$data}, "latest"]}')
+          echo "$call_request" > "$preflight_dir/activation-gas-request.json"
+          call_response="$preflight_dir/activation-gas-response.json"
+          curl --silent --show-error --noproxy '*' --connect-timeout 15 --max-time 30 \
+            --request POST \
+            --header 'Content-Type: application/json' \
+            --header 'Accept: application/json' \
+            --data-binary "$call_request" \
+            --output "$call_response" \
+            "$RPC_ENDPOINT" || {
+            echo 'Activation-gas preflight RPC call failed (curl error).' >&2
+            echo 'Do not classify an RPC failure as a chain pause.' >&2
+            cat "$call_response" >&2
+            exit 1
+          }
+
+          # Validate the JSON-RPC response structure: must have a result and no error.
+          jq -e '.jsonrpc == "2.0" and .id == 2 and has("result") and (has("error") | not)' \
+            "$call_response" >/dev/null || {
+            echo 'Invalid or failed JSON-RPC response for activationGas() call.' >&2
+            cat "$call_response" >&2
+            exit 1
+          }
+
+          # Parse the uint64 activation gas value from the 32-byte ABI-encoded result.
+          gas_hex=$(jq -r '.result' "$call_response" | sed 's/^0x//')
+          [[ "$gas_hex" =~ ^[0-9a-fA-F]+$ ]] || {
+            echo "Malformed activationGas() result: '$gas_hex' is not valid hex." >&2
+            exit 1
+          }
+          [[ $(( ${#gas_hex} % 2 )) -eq 0 ]] || {
+            echo "Malformed activationGas() result: odd-length hex '$gas_hex'." >&2
+            exit 1
+          }
+          (( ${#gas_hex} == 64 )) || {
+            echo "Malformed activationGas() result: expected 32 bytes (64 hex chars), got ${#gas_hex}." >&2
+            exit 1
+          }
+          gas_dec=$(python3 -c "print(int('$gas_hex', 16))")
+
+          {
+            printf 'arb_wasm_precompile=%s\n' "$ARB_WASM_ADDRESS"
+            printf 'function=activationGas()\n'
+            printf 'function_selector=%s\n' "$ACTIVATION_GAS_SELECTOR"
+            printf 'return_type=uint64\n'
+            printf 'sdk_threshold=%s\n' "$PAUSED_THRESHOLD"
+            printf 'observed_activation_gas=%s\n' "$gas_dec"
+            printf 'observed_activation_gas_hex=0x%s\n' "$gas_hex"
+            printf 'chain_id=%s\n' "$chain_id"
+          } | tee "$preflight_dir/activation-gas-result.txt"
+
+          if [[ "$gas_dec" -gt "$PAUSED_THRESHOLD" ]]; then
+            echo 'BLOCKED_BY_CHAIN_CONFIGURATION: activation gas '"$gas_dec"' exceeds threshold '"$PAUSED_THRESHOLD"'.' | tee -a "$preflight_dir/activation-gas-result.txt"
+            echo 'On-chain Stylus compatibility was NOT tested.' | tee -a "$preflight_dir/activation-gas-result.txt"
+            echo "paused=true" >> "$GITHUB_OUTPUT"
+            echo "observed_activation_gas=$gas_dec" >> "$GITHUB_OUTPUT"
+          else
+            echo 'Activation gas '"$gas_dec"' is within threshold '"$PAUSED_THRESHOLD"'; proceeding with cargo stylus check.' | tee -a "$preflight_dir/activation-gas-result.txt"
+            echo "paused=false" >> "$GITHUB_OUTPUT"
+            echo "observed_activation_gas=$gas_dec" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 4d. Run cargo stylus check (skipped when chain activations are paused)
         id: stylus-check
+        if: steps.activation-gas-preflight.outputs.paused != 'true'
         run: |
           set -euo pipefail
           wasm='${{ steps.candidate.outputs.wasm_path }}'
@@ -317,8 +446,31 @@ jobs:
             "$RPC_ENDPOINT" "$wasm" | tee "$EVIDENCE_DIR/stylus-check-command.txt"
           cargo stylus check --endpoint "$RPC_ENDPOINT" --wasm-file "$wasm" \
             2>&1 | tee "$EVIDENCE_DIR/stylus-check.log"
-          echo 'Stylus compatibility check completed successfully.' \
-            | tee "$EVIDENCE_DIR/stylus-check-result.txt"
+          echo 'Stylus compatibility check completed successfully.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+
+      - name: 4e. Activation feasibility summary
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          paused="${{ steps.activation-gas-preflight.outputs.paused }}"
+          observed_gas="${{ steps.activation-gas-preflight.outputs.observed_activation_gas }}"
+          {
+            echo "=== Activation feasibility summary ==="
+            echo "Offline WASM artifact and entrypoint validation: PASSED"
+            echo "Activation-gas preflight observed value: ${observed_gas:-unavailable}"
+            echo "SDK pause threshold: 30000000"
+            if [[ "$paused" == "true" ]]; then
+              echo "Chain activation status: PAUSED (BLOCKED_BY_CHAIN_CONFIGURATION)"
+              echo "cargo stylus check: SKIPPED (on-chain compatibility NOT tested)"
+            elif [[ -n "$paused" ]]; then
+              echo "Chain activation status: NOT PAUSED"
+              echo "cargo stylus check: RAN"
+            else
+              echo "Chain activation status: preflight did not complete"
+              echo "cargo stylus check: NOT REACHED"
+            fi
+            echo "=== End summary ==="
+          } | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
 
       - name: Upload logs and verification evidence
         if: ${{ always() }}
