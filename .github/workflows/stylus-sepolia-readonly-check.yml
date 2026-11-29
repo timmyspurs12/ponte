@@ -444,6 +444,86 @@ jobs:
           
           python3 "$regression_script" 2>&1 | tee "$EVIDENCE_DIR/uint64-regression.txt"
           echo 'uint64 comparison and ABI encoding regression tests passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+      - name: 4c-bis. Validate RPC response normalization (regression tests)
+        id: rpc-normalization-regression
+        run: |
+          set -euo pipefail
+          # Regression validation for the JSON-RPC response normalization used in
+          # step 4d (activation-gas preflight). The normalization merges the
+          # entire original response object with HTTP status metadata using
+          # '$body[0] + {http_status: ($status | tonumber)}'. All original fields
+          # are preserved; an explicitly present error field (including null) is
+          # retained and must be rejected by rpc_validate.
+          
+          norm_script="$EVIDENCE_DIR/rpc-normalization.py"
+          cat > "$norm_script" <<'PYEOF'
+          import json, sys, subprocess, tempfile, os
+          
+          def normalize(response_json, http_status):
+              """Replicates the jq normalization: $body[0] + {http_status: n}"""
+              body = json.loads(response_json)
+              normalized = body.copy()
+              normalized['http_status'] = http_status
+              return normalized
+          
+          def rpc_validate_check(normalized, expected_id):
+              """Replicates rpc_validate: reject if error field present."""
+              if 'error' in normalized:
+                  return False, 'error field present'
+              if normalized.get('jsonrpc') != '2.0':
+                  return False, 'jsonrpc != 2.0'
+              if normalized.get('id') != expected_id:
+                  return False, 'id mismatch'
+              if 'result' not in normalized:
+                  return False, 'missing result'
+              return True, 'ok'
+          
+          # Test 1: Original JSON-RPC fields survive normalization.
+          resp = {'jsonrpc': '2.0', 'id': 1, 'result': '0x66eee'}
+          norm = normalize(json.dumps(resp), 200)
+          assert norm['jsonrpc'] == '2.0', 'jsonrpc field lost'
+          assert norm['id'] == 1, 'id field lost'
+          assert norm['result'] == '0x66eee', 'result field lost'
+          assert norm['http_status'] == 200, 'http_status not added'
+          ok, msg = rpc_validate_check(norm, 1)
+          assert ok, f'valid response should pass: {msg}'
+          print('OK: original fields survive normalization; valid response accepted')
+          
+          # Test 2: error: null survives normalization and is rejected.
+          resp_null = {'jsonrpc': '2.0', 'id': 1, 'result': '0x66eee', 'error': None}
+          norm_null = normalize(json.dumps(resp_null), 200)
+          assert norm_null['error'] is None, 'error: null not preserved'
+          assert norm_null['http_status'] == 200, 'http_status not added'
+          ok, msg = rpc_validate_check(norm_null, 1)
+          assert not ok, 'error: null should be rejected'
+          print('OK: error: null survives normalization and is rejected')
+          
+          # Test 3: error: {...} survives normalization and is rejected.
+          resp_err = {'jsonrpc': '2.0', 'id': 1, 'result': None,
+                      'error': {'code': -32601, 'message': 'Method not found'}}
+          norm_err = normalize(json.dumps(resp_err), 200)
+          assert norm_err['error']['code'] == -32601, 'error object not preserved'
+          assert norm_err['http_status'] == 200, 'http_status not added'
+          ok, msg = rpc_validate_check(norm_err, 1)
+          assert not ok, 'error: {...} should be rejected'
+          print('OK: error: {...} survives normalization and is rejected')
+          
+          # Test 4: Extra original fields survive normalization.
+          resp_extra = {'jsonrpc': '2.0', 'id': 2, 'result': '0x1234',
+                        'jsonrpc_extra': 'custom_field', 'nested': {'a': 1}}
+          norm_extra = normalize(json.dumps(resp_extra), 200)
+          assert norm_extra['jsonrpc_extra'] == 'custom_field', 'extra field lost'
+          assert norm_extra['nested']['a'] == 1, 'nested field lost'
+          assert norm_extra['http_status'] == 200, 'http_status not added'
+          ok, msg = rpc_validate_check(norm_extra, 2)
+          assert ok, f'valid response with extra fields should pass: {msg}'
+          print('OK: extra original fields survive normalization; valid response accepted')
+          
+          print('All RPC normalization regression tests passed.')
+          PYEOF
+          
+          python3 "$norm_script" 2>&1 | tee "$EVIDENCE_DIR/rpc-normalization.txt"
+          echo 'RPC response normalization regression tests passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
       - name: 4d. Activation-gas preflight against Arbitrum Sepolia RPC
         id: activation-gas-preflight
         run: |
@@ -514,12 +594,14 @@ jobs:
           }
 
           # Embed HTTP status into the response JSON for the validator.
-          # Preserve all original response fields including an explicitly
-          # present error field (including error: null); rpc_validate
-          # rejects any response containing that field.
+          # Merge the entire original JSON-RPC response object with the
+          # HTTP status metadata; all original fields (including an
+          # explicitly present error field, including error: null) are
+          # preserved. rpc_validate rejects any response containing
+          # an error field.
           jq -n --argjson id 1 --arg status "$(cat "$preflight_dir/chain-id-http-status.txt")" \
             --slurpfile body "$chain_id_response" \
-            'if $body[0] | has("error") then {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:$body[0].error, http_status:($status | tonumber)} else {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, http_status:($status | tonumber)} end' \
+            '$body[0] + {http_status: ($status | tonumber)}' \
             > "$chain_id_response.validated"
           mv "$chain_id_response.validated" "$chain_id_response"
 
@@ -555,12 +637,14 @@ jobs:
           }
 
           # Embed HTTP status into the response JSON for the validator.
-          # Preserve all original response fields including an explicitly
-          # present error field (including error: null); rpc_validate
-          # rejects any response containing that field.
+          # Merge the entire original JSON-RPC response object with the
+          # HTTP status metadata; all original fields (including an
+          # explicitly present error field, including error: null) are
+          # preserved. rpc_validate rejects any response containing
+          # an error field.
           jq -n --argjson id 2 --arg status "$(cat "$preflight_dir/activation-gas-http-status.txt")" \
             --slurpfile body "$call_response" \
-            'if $body[0] | has("error") then {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, error:$body[0].error, http_status:($status | tonumber)} else {jsonrpc:$body[0].jsonrpc, id:$body[0].id, result:$body[0].result, http_status:($status | tonumber)} end' \
+            '$body[0] + {http_status: ($status | tonumber)}' \
             > "$call_response.validated"
           mv "$call_response.validated" "$call_response"
 
