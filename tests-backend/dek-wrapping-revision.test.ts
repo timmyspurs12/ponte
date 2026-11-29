@@ -1020,34 +1020,76 @@ describe("Phase 2D.2.3 dek wrapping revisions", { skip: !provisioned }, () => {
       sha256WrappedDek(wrappedDek),
       randomBytes(48),
     );
-    const [a, b] = await Promise.allSettled([
-      superuser(APPEND_SQL, values),
-      superuser(APPEND_SQL, values),
-    ]);
-    // Exactly one append wins. The loser either observes the winner's commit
-    // (already_applied) or races it to the uniqueness constraint (a
-    // unique-violation), which the CAS still converts into a single applied
-    // row. Both are safe; neither double-applies.
-    const fulfilled = [a, b].filter(
-      (r) => r.status === "fulfilled",
-    ) as Array<PromiseFulfilledResult<{ rows: { outcome: string }[] }>>;
-    const rejected = [a, b].filter(
-      (r) => r.status === "rejected",
-    ) as Array<PromiseRejectedResult>;
-    const outcomes = fulfilled.map((r) => r.value.rows[0].outcome);
-    assert.ok(outcomes.includes("applied"));
-    assert.ok(
-      rejected.every((r) => (r.reason as { code?: string })?.code === "23505")
-        || outcomes.includes("already_applied"),
-      "loser is already_applied or a unique violation, never a second apply",
-    );
-    // The sidecar holds exactly one row for this operation key.
-    const count = await superuser(
-      `SELECT COUNT(*)::int AS n FROM dek_wrapping_revision
-       WHERE evidence_record_id=$1 AND operation_key=$2`,
-      [evidenceId, key],
-    );
-    assert.equal(count.rows[0].n, 1);
+    // Two independent connections so the appends run in genuinely
+    // concurrent sessions. The per-record transaction-scoped advisory lock
+    // (pg_advisory_xact_lock(5832042, hashtext(evidence_record_id)))
+    // serialises them: the first to commit inserts the new revision, and the
+    // second — upon acquiring the lock after the first commits — observes the
+    // existing operation key and returns already_applied. A unique violation
+    // (SQLSTATE 23505) would mean the advisory lock did NOT serialise the
+    // appends, which is a test failure — it is never treated as an acceptable
+    // result.
+    const clientA = await activePool!.connect();
+    const clientB = await activePool!.connect();
+    try {
+      // Promise.all (not allSettled): a rejection — including a 23505 unique
+      // violation — propagates and fails the test rather than being caught.
+      const [resultA, resultB] = await Promise.all([
+        clientA.query(APPEND_SQL, values as never[]),
+        clientB.query(APPEND_SQL, values as never[]),
+      ]);
+
+      const rowA = resultA.rows[0] as {
+        outcome: string;
+        operation_revision: number;
+        operation_key: Buffer;
+      };
+      const rowB = resultB.rows[0] as {
+        outcome: string;
+        operation_revision: number;
+        operation_key: Buffer;
+      };
+
+      const outcomes = [rowA.outcome, rowB.outcome];
+      const appliedCount = outcomes.filter((o) => o === "applied").length;
+      const alreadyAppliedCount = outcomes.filter(
+        (o) => o === "already_applied",
+      ).length;
+
+      assert.equal(
+        appliedCount,
+        1,
+        "exactly one concurrent call must return applied",
+      );
+      assert.equal(
+        alreadyAppliedCount,
+        1,
+        "exactly one concurrent call must return already_applied",
+      );
+
+      // Both results identify the same operation revision and operation key.
+      assert.equal(
+        rowA.operation_revision,
+        rowB.operation_revision,
+        "both concurrent results must identify the same operation revision",
+      );
+      assert.ok(
+        Buffer.from(rowA.operation_key).equals(Buffer.from(rowB.operation_key)),
+        "both concurrent results must identify the same operation key",
+      );
+
+      // The sidecar holds exactly one row for this evidence record and
+      // operation key.
+      const count = await superuser(
+        `SELECT COUNT(*)::int AS n FROM dek_wrapping_revision
+         WHERE evidence_record_id=$1 AND operation_key=$2`,
+        [evidenceId, key],
+      );
+      assert.equal(count.rows[0].n, 1);
+    } finally {
+      clientA.release();
+      clientB.release();
+    }
   });
 
   test("ambiguous commit recovery: a persisted operation key yields already_applied", async () => {
