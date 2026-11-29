@@ -530,7 +530,7 @@ describe("two-phase provisioning", { skip: !provisioned ? "PONTE_BOOTSTRAP_DATAB
     }
   });
 
-  test("PROVISIONING_VERSION is the Phase 2C.3 contract marker", () => {
-    assert.equal(PROVISIONING_VERSION, "phase2c3-routing-lock");
+  test("PROVISIONING_VERSION is the Phase 2D.2.3 contract marker", () => {
+    assert.equal(PROVISIONING_VERSION, "phase2d23-dek-rewrapping");
   });
 });

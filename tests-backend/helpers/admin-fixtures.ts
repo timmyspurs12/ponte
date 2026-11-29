@@ -35,6 +35,7 @@ export const FIXTURE_TABLES = [
   "payments",
   "invoices",
   "rate_limits",
+  "dek_wrapping_revision",
 ] as const;
 
 export type FixtureResetResult = {
