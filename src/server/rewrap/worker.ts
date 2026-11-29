@@ -26,11 +26,21 @@
 // `source_wrapped_dek_digest`; the database anchors the digest through byte
 // equality on the immutable source row and the append-time comparison. The
 // worker is the verifying party; the database is the anchoring party.
+//
+// Phase 2D.2.5A: the worker's database connection enforces a fail-closed TLS
+// policy (`resolveRewrapWorkerConnectionConfig`). The connection string must
+// use sslmode=verify-full (certificate chain + hostname verification),
+// rejectUnauthorized is always true, and the TLS config is passed as an
+// explicit Pool parameter — never via connectionString — so URL query
+// parameters cannot silently override the approved SSL configuration.
 
 import "server-only";
 
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { Pool, type PoolClient } from "pg";
+import { parse as parseConnectionString } from "pg-connection-string";
+import type { ConnectionOptions } from "node:tls";
 import {
   buildCanonicalPrivateEvidenceAad,
   buildKmsWrappingContext,
@@ -60,6 +70,8 @@ export type RewrapWorkerErrorCode =
   | "WORKER_URL_MISSING"
   | "IDENTITY_MISMATCH"
   | "CONFIG_MISSING"
+  | "TLS_REQUIRED"
+  | "TLS_CONFIG_INVALID"
   | "HISTORY_READ_FAILED"
   | "HISTORY_INVALID"
   | "DIGEST_MISMATCH"
@@ -76,6 +88,10 @@ const REWRAP_WORKER_ERROR_MESSAGES: Readonly<
   IDENTITY_MISMATCH:
     "the rewrap worker connection must present the ponte_rewrap_operator principal",
   CONFIG_MISSING: "approved KMS configuration is absent; the worker stays dormant",
+  TLS_REQUIRED:
+    "the rewrap worker database connection must use TLS with certificate and hostname verification (sslmode=verify-full)",
+  TLS_CONFIG_INVALID:
+    "the rewrap worker database connection SSL configuration is invalid or conflicting",
   HISTORY_READ_FAILED: "the persisted DEK wrapping history could not be read",
   HISTORY_INVALID: "the persisted DEK wrapping history is not a valid chain",
   DIGEST_MISMATCH:
@@ -146,6 +162,121 @@ export function resolveRewrapWorkerDatabaseUrl(): string {
   const url = process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
   if (!url) throw new RewrapWorkerError("WORKER_URL_MISSING");
   return url;
+}
+
+/** The SSL modes that permit plaintext or do not verify the server hostname. */
+const TLS_FORBIDDEN_SSLMODES = new Set([
+  "disable",
+  "allow",
+  "prefer",
+  "require",
+  "verify-ca",
+  "no-verify",
+]);
+
+/** The only SSL mode that enforces both certificate-chain and hostname verification. */
+const TLS_REQUIRED_SSLMODE = "verify-full";
+
+/**
+ * The complete, validated Pool configuration for the rewrap worker.
+ *
+ * The `ssl` field is an explicit, non-overridable TLS configuration. The
+ * individual connection parameters are returned separately from the connection
+ * string so the Pool is never constructed with `connectionString` — `pg`'s
+ * `ConnectionParameters` does `Object.assign({}, config, parse(config.connectionString))`,
+ * which would let URL query-string SSL parameters silently override the
+ * approved SSL configuration. Returning individual parameters instead ensures
+ * the TLS policy cannot be bypassed by connection-string query parameters.
+ */
+export type RewrapWorkerConnectionConfig = {
+  host: string;
+  port: number;
+  user: string;
+  password?: string;
+  database: string;
+  ssl: ConnectionOptions;
+};
+
+/**
+ * Fail-closed TLS policy for the rewrap worker database connection.
+ *
+ * Parses the connection string with the exact installed `pg-connection-string`
+ * dependency (no substring matching) and enforces:
+ *
+ * - `sslmode` must be `verify-full`: the only mode that verifies both the
+ *   certificate chain AND the server hostname. `require` does not verify the
+ *   hostname; `verify-ca` does not verify the hostname; `disable`/`prefer`/
+ *   `allow`/`no-verify` permit plaintext or disable validation.
+ * - Conflicting raw parameters (`ssl=0`, `ssl=false`) are rejected, because
+ *   they would disable TLS even when `sslmode=verify-full` is present.
+ * - `rejectUnauthorized` is always `true`. `rejectUnauthorized: false` is
+ *   never produced.
+ * - An explicitly configured trusted CA (`sslrootcert`) is loaded from disk
+ *   and passed as `ssl.ca` when the database provider requires one.
+ *
+ * Returns individual Pool parameters plus the explicit `ssl` config. The
+ * returned object is suitable for `new Pool(config)` — it never carries a
+ * `connectionString` key, so no URL query parameter can override the SSL
+ * configuration at the `pg` layer.
+ */
+export function resolveRewrapWorkerConnectionConfig(
+  connectionString: string,
+): RewrapWorkerConnectionConfig {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseConnectionString(connectionString) as Record<string, unknown>;
+  } catch {
+    throw new RewrapWorkerError("TLS_CONFIG_INVALID");
+  }
+
+  const sslmode = parsed.sslmode;
+  if (typeof sslmode !== "string" || sslmode.length === 0) {
+    throw new RewrapWorkerError("TLS_REQUIRED");
+  }
+  if (TLS_FORBIDDEN_SSLMODES.has(sslmode)) {
+    throw new RewrapWorkerError("TLS_REQUIRED");
+  }
+  if (sslmode !== TLS_REQUIRED_SSLMODE) {
+    throw new RewrapWorkerError("TLS_REQUIRED");
+  }
+
+  // Reject conflicting raw parameters that would disable TLS despite
+  // sslmode=verify-full. pg-connection-string processes ssl before sslmode,
+  // so ssl=0 would be overwritten by sslmode=verify-full in its output — but
+  // the raw intent is contradictory and must fail closed.
+  const rawLower = connectionString.toLowerCase();
+  if (
+    /[?&]ssl=0\b/.test(rawLower) ||
+    /[?&]ssl=false\b/.test(rawLower)
+  ) {
+    throw new RewrapWorkerError("TLS_CONFIG_INVALID");
+  }
+
+  const ssl: ConnectionOptions = {
+    rejectUnauthorized: true,
+  };
+
+  const sslrootcert = parsed.sslrootcert;
+  if (typeof sslrootcert === "string" && sslrootcert.length > 0) {
+    try {
+      ssl.ca = readFileSync(sslrootcert);
+    } catch {
+      throw new RewrapWorkerError("TLS_CONFIG_INVALID");
+    }
+  }
+
+  const host = typeof parsed.host === "string" ? parsed.host : "localhost";
+  const port =
+    typeof parsed.port === "string" || typeof parsed.port === "number"
+      ? Number(parsed.port)
+      : 5432;
+  const user = typeof parsed.user === "string" ? parsed.user : "";
+  const database =
+    typeof parsed.database === "string" ? parsed.database : user;
+  const password =
+    typeof parsed.password === "string" ? parsed.password : undefined;
+
+  return { host, port, user, password, database, ssl };
 }
 
 /**
