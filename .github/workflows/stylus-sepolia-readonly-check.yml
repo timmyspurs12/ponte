@@ -449,81 +449,116 @@ jobs:
         run: |
           set -euo pipefail
           # Regression validation for the JSON-RPC response normalization used in
-          # step 4d (activation-gas preflight). The normalization merges the
-          # entire original response object with HTTP status metadata using
-          # '$body[0] + {http_status: ($status | tonumber)}'. All original fields
-          # are preserved; an explicitly present error field (including null) is
-          # retained and must be rejected by rpc_validate.
-          
-          norm_script="$EVIDENCE_DIR/rpc-normalization.py"
-          cat > "$norm_script" <<'PYEOF'
-          import json, sys, subprocess, tempfile, os
-          
-          def normalize(response_json, http_status):
-              """Replicates the jq normalization: $body[0] + {http_status: n}"""
-              body = json.loads(response_json)
-              normalized = body.copy()
-              normalized['http_status'] = http_status
-              return normalized
-          
-          def rpc_validate_check(normalized, expected_id):
-              """Replicates rpc_validate: reject if error field present."""
-              if 'error' in normalized:
-                  return False, 'error field present'
-              if normalized.get('jsonrpc') != '2.0':
-                  return False, 'jsonrpc != 2.0'
-              if normalized.get('id') != expected_id:
-                  return False, 'id mismatch'
-              if 'result' not in normalized:
-                  return False, 'missing result'
-              return True, 'ok'
-          
-          # Test 1: Original JSON-RPC fields survive normalization.
-          resp = {'jsonrpc': '2.0', 'id': 1, 'result': '0x66eee'}
-          norm = normalize(json.dumps(resp), 200)
-          assert norm['jsonrpc'] == '2.0', 'jsonrpc field lost'
-          assert norm['id'] == 1, 'id field lost'
-          assert norm['result'] == '0x66eee', 'result field lost'
-          assert norm['http_status'] == 200, 'http_status not added'
-          ok, msg = rpc_validate_check(norm, 1)
-          assert ok, f'valid response should pass: {msg}'
-          print('OK: original fields survive normalization; valid response accepted')
-          
-          # Test 2: error: null survives normalization and is rejected.
-          resp_null = {'jsonrpc': '2.0', 'id': 1, 'result': '0x66eee', 'error': None}
-          norm_null = normalize(json.dumps(resp_null), 200)
-          assert norm_null['error'] is None, 'error: null not preserved'
-          assert norm_null['http_status'] == 200, 'http_status not added'
-          ok, msg = rpc_validate_check(norm_null, 1)
-          assert not ok, 'error: null should be rejected'
-          print('OK: error: null survives normalization and is rejected')
-          
-          # Test 3: error: {...} survives normalization and is rejected.
-          resp_err = {'jsonrpc': '2.0', 'id': 1, 'result': None,
-                      'error': {'code': -32601, 'message': 'Method not found'}}
-          norm_err = normalize(json.dumps(resp_err), 200)
-          assert norm_err['error']['code'] == -32601, 'error object not preserved'
-          assert norm_err['http_status'] == 200, 'http_status not added'
-          ok, msg = rpc_validate_check(norm_err, 1)
-          assert not ok, 'error: {...} should be rejected'
-          print('OK: error: {...} survives normalization and is rejected')
-          
-          # Test 4: Extra original fields survive normalization.
-          resp_extra = {'jsonrpc': '2.0', 'id': 2, 'result': '0x1234',
-                        'jsonrpc_extra': 'custom_field', 'nested': {'a': 1}}
-          norm_extra = normalize(json.dumps(resp_extra), 200)
-          assert norm_extra['jsonrpc_extra'] == 'custom_field', 'extra field lost'
-          assert norm_extra['nested']['a'] == 1, 'nested field lost'
-          assert norm_extra['http_status'] == 200, 'http_status not added'
-          ok, msg = rpc_validate_check(norm_extra, 2)
-          assert ok, f'valid response with extra fields should pass: {msg}'
-          print('OK: extra original fields survive normalization; valid response accepted')
-          
-          print('All RPC normalization regression tests passed.')
-          PYEOF
-          
-          python3 "$norm_script" 2>&1 | tee "$EVIDENCE_DIR/rpc-normalization.txt"
+          # step 4d. Tests execute the ACTUAL jq expressions from step 4d —
+          # no Python reinterpretation of jq semantics.
+          #
+          # Normalization expression: $body[0] + {http_status: ($status | tonumber)}
+          # Validation predicate:   .jsonrpc == "2.0" and .id == $id and has("result") and (has("error") | not)
+
+          norm_dir="$EVIDENCE_DIR/rpc-norm-tests"
+          mkdir -p "$norm_dir"
+
+          # normalize_response: run the exact normalization jq expression from step 4d.
+          # $1 = input JSON file, $2 = HTTP status string, $3 = output file
+          normalize_response() {
+            local input_file="$1" status="$2" output_file="$3"
+            jq -n --argjson id 1 --arg status "$status" \
+              --slurpfile body "$input_file" \
+              '$body[0] + {http_status: ($status | tonumber)}' \
+              > "$output_file"
+          }
+
+          # rpc_predicate: run the exact rpc_validate jq predicate from step 4d.
+          # Returns 0 (accept) or non-zero (reject).
+          # $1 = normalized file, $2 = expected id
+          rpc_predicate() {
+            local norm_file="$1" expected_id="$2"
+            jq -e --argjson id "$expected_id" \
+              '.jsonrpc == "2.0" and .id == $id and has("result") and (has("error") | not)' \
+              "$norm_file" >/dev/null 2>&1
+          }
+
+          # assert_field: assert a jq field equals an expected raw value.
+          # $1 = file, $2 = jq filter, $3 = expected raw output
+          assert_field() {
+            local file="$1" filter="$2" expected="$3"
+            local actual
+            actual=$(jq -r "$filter" "$file")
+            [[ "$actual" == "$expected" ]] || {
+              echo "FAIL: field $filter = $actual, expected $expected" >&2
+              return 1
+            }
+            echo "OK: $filter = $actual"
+          }
+
+          # --- Test 1: Valid JSON-RPC response ---
+          jq -n '{jsonrpc:"2.0", id:1, result:"0x66eee"}' > "$norm_dir/t1-valid.json"
+          normalize_response "$norm_dir/t1-valid.json" 200 "$norm_dir/t1-valid.normalized.json"
+          assert_field "$norm_dir/t1-valid.normalized.json" '.jsonrpc' '2.0'
+          assert_field "$norm_dir/t1-valid.normalized.json" '.id' '1'
+          assert_field "$norm_dir/t1-valid.normalized.json" '.result' '0x66eee'
+          assert_field "$norm_dir/t1-valid.normalized.json" '.http_status' '200'
+          if rpc_predicate "$norm_dir/t1-valid.normalized.json" 1; then
+            echo 'OK: valid response accepted by rpc_validate predicate'
+          else
+            echo 'FAIL: valid response rejected by rpc_validate predicate' >&2
+            exit 1
+          fi
+
+          # --- Test 2: Explicit error: null ---
+          jq -n '{jsonrpc:"2.0", id:1, result:"0x66eee", error:null}' > "$norm_dir/t2-null.json"
+          normalize_response "$norm_dir/t2-null.json" 200 "$norm_dir/t2-null.normalized.json"
+          if jq -e 'has("error")' "$norm_dir/t2-null.normalized.json" >/dev/null 2>&1; then
+            echo 'OK: error field survives normalization (error: null)'
+          else
+            echo 'FAIL: error: null lost during normalization' >&2
+            exit 1
+          fi
+          assert_field "$norm_dir/t2-null.normalized.json" '.http_status' '200'
+          if rpc_predicate "$norm_dir/t2-null.normalized.json" 1; then
+            echo 'FAIL: error: null should be rejected by rpc_validate predicate' >&2
+            exit 1
+          else
+            echo 'OK: error: null rejected by rpc_validate predicate'
+          fi
+
+          # --- Test 3: Non-null error object ---
+          jq -n '{jsonrpc:"2.0", id:1, result:null, error:{code:-32601, message:"Method not found"}}' > "$norm_dir/t3-error.json"
+          normalize_response "$norm_dir/t3-error.json" 200 "$norm_dir/t3-error.normalized.json"
+          assert_field "$norm_dir/t3-error.normalized.json" '.error.code' '-32601'
+          assert_field "$norm_dir/t3-error.normalized.json" '.error.message' 'Method not found'
+          if rpc_predicate "$norm_dir/t3-error.normalized.json" 1; then
+            echo 'FAIL: error object should be rejected by rpc_validate predicate' >&2
+            exit 1
+          else
+            echo 'OK: error object rejected by rpc_validate predicate'
+          fi
+
+          # --- Test 4: Additional nested fields survive normalization ---
+          jq -n '{jsonrpc:"2.0", id:2, result:"0x1234", extra_field:"custom_value", nested:{a:1, b:{c:2}}}' > "$norm_dir/t4-extra.json"
+          normalize_response "$norm_dir/t4-extra.json" 200 "$norm_dir/t4-extra.normalized.json"
+          assert_field "$norm_dir/t4-extra.normalized.json" '.extra_field' 'custom_value'
+          assert_field "$norm_dir/t4-extra.normalized.json" '.nested.a' '1'
+          assert_field "$norm_dir/t4-extra.normalized.json" '.nested.b.c' '2'
+          if rpc_predicate "$norm_dir/t4-extra.normalized.json" 2; then
+            echo 'OK: response with extra nested fields accepted by rpc_validate predicate'
+          else
+            echo 'FAIL: response with extra nested fields rejected' >&2
+            exit 1
+          fi
+
+          # --- Test 5: Malformed JSON — normalization must fail closed ---
+          printf '%s' '{"jsonrpc":"2.0","id":1,"result":' > "$norm_dir/t5-malformed.json"
+          if normalize_response "$norm_dir/t5-malformed.json" 200 "$norm_dir/t5-malformed.normalized.json" 2>"$norm_dir/t5-error.txt"; then
+            echo 'FAIL: malformed JSON should cause normalization to fail closed' >&2
+            exit 1
+          else
+            echo 'OK: malformed JSON causes normalization to fail closed'
+          fi
+
+          echo 'All RPC normalization regression tests passed.'
           echo 'RPC response normalization regression tests passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+
       - name: 4d. Activation-gas preflight against Arbitrum Sepolia RPC
         id: activation-gas-preflight
         run: |
