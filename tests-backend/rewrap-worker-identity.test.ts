@@ -16,6 +16,14 @@
  *   `isRewrapWorkerEnabled` is false and `createRewrapWorkerDekRewrapper`
  *   fails closed with `CONFIG_MISSING`, creating no provider.
  *
+ * Principal presentation uses session-level `SET ROLE` on a bootstrap
+ * superuser connection (see `principal-pool.ts`). No role password is ever
+ * read, set, or restored, so the cluster-wide credential state — including
+ * a NULL original password — is preserved by construction. The suite
+ * captures the operator and app-login password verifiers before the tests
+ * and verifies in teardown that neither was modified; the verifiers are
+ * compared for equality only and never printed.
+ *
  * The suite requires `PONTE_BOOTSTRAP_DATABASE_URL` and skips with an
  * explicit reason when it is absent.
  */
@@ -39,6 +47,10 @@ import {
   REWRAP_WORKER_DATABASE_URL_VARIABLE,
   resolveRewrapWorkerDatabaseUrl,
 } from "../src/server/rewrap/worker";
+import {
+  principalPool,
+  readRolePasswordVerifier,
+} from "./helpers/principal-pool";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 const provisioned = Boolean(bootstrapUrl);
@@ -46,24 +58,30 @@ const provisioned = Boolean(bootstrapUrl);
 let bootstrap: Pool;
 let savedWorkerUrl: string | undefined;
 let savedWebUrl: string | undefined;
-/** The app-login password before this suite changed it, for restoration. */
-let savedAppLoginPassword: string | undefined;
+/**
+ * The operator and app-login password verifiers before this suite ran.
+ * Captured so teardown can prove no test mutated either cluster-wide
+ * credential. Values are compared for equality only and never printed.
+ */
+let savedOperatorVerifier: string | null = null;
+let savedAppLoginVerifier: string | null = null;
 
-/** Extracts the password from a `postgres://user:password@...` URL. */
-function passwordFromUrl(url: string): string | undefined {
-  const match = url.match(/^postgres:\/\/[^:@/]+:([^@/]*)@/);
-  return match?.[1];
-}
-
-before(() => {
+before(async () => {
   if (!provisioned) return;
   bootstrap = new Pool({ connectionString: bootstrapUrl!, max: 2 });
   savedWorkerUrl = process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
   savedWebUrl = process.env.DATABASE_URL;
-  // The identity test temporarily changes the shared app-login password to
-  // present a non-operator principal. Save the original so teardown restores
-  // it and later suites (which authenticate as ponte_app_login) keep working.
-  savedAppLoginPassword = passwordFromUrl(savedWebUrl ?? "");
+  // Capture the cluster-wide credential state BEFORE any test runs. The
+  // tests present principals via SET ROLE and never mutate a password, so
+  // these captures are the postcondition baseline.
+  savedOperatorVerifier = await readRolePasswordVerifier(
+    bootstrap,
+    REWRAP_OPERATOR_ROLE,
+  );
+  savedAppLoginVerifier = await readRolePasswordVerifier(
+    bootstrap,
+    APP_LOGIN_ROLE,
+  );
 });
 
 after(async () => {
@@ -71,14 +89,26 @@ after(async () => {
   else process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE] = savedWorkerUrl;
   if (savedWebUrl === undefined) delete process.env.DATABASE_URL;
   else process.env.DATABASE_URL = savedWebUrl;
-  // Restore the app-login password this suite overwrote. `ALTER ROLE ...
-  // PASSWORD` requires a string literal (a bind parameter is a syntax error),
-  // so the password is escaped and inlined.
-  if (savedAppLoginPassword !== undefined) {
-    const escaped = savedAppLoginPassword.replace(/'/g, "''");
-    await superuser(
-      `ALTER ROLE ${APP_LOGIN_ROLE} PASSWORD '${escaped}'`,
-    ).catch(() => {});
+  // Prove no test left a mutated credential behind. The verifiers are
+  // compared for equality only; a mismatch fails with a message that does
+  // not expose either value.
+  if (provisioned) {
+    const operatorAfter = await readRolePasswordVerifier(
+      bootstrap,
+      REWRAP_OPERATOR_ROLE,
+    );
+    const appLoginAfter = await readRolePasswordVerifier(
+      bootstrap,
+      APP_LOGIN_ROLE,
+    );
+    assert.ok(
+      operatorAfter === savedOperatorVerifier,
+      "the operator credential state was modified by the suite and must be restored",
+    );
+    assert.ok(
+      appLoginAfter === savedAppLoginVerifier,
+      "the application-login credential state was modified by the suite and must be restored",
+    );
   }
   await bootstrap?.end().catch(() => {});
 });
@@ -106,14 +136,6 @@ async function dropDatabase(name: string): Promise<void> {
   } finally {
     client.release();
   }
-}
-
-/** Rewrites a bootstrap URL to present a different principal. */
-function asPrincipal(url: string, role: string, password: string): string {
-  return url.replace(
-    /^postgres:\/\/[^/@]+@/,
-    `postgres://${role}:${password}@`,
-  );
 }
 
 describe("rewrap worker credential and identity isolation", { skip: !provisioned }, () => {
@@ -159,10 +181,11 @@ describe("rewrap worker credential and identity isolation", { skip: !provisioned
       allowScratchSchemaCreates: true,
     });
 
-    // The real operator principal is accepted.
-    await superuser(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD 'test-only'`);
-    const operatorUrl = asPrincipal(fresh.url, REWRAP_OPERATOR_ROLE, "test-only");
-    const operatorPool = new Pool({ connectionString: operatorUrl, max: 1 });
+    // The real operator principal is accepted. The connection authenticates
+    // as the bootstrap superuser and presents `ponte_rewrap_operator` via
+    // session-level SET ROLE, so `current_user` is the actual operator
+    // principal — no password is read or mutated.
+    const operatorPool = principalPool(fresh.url, REWRAP_OPERATOR_ROLE);
     try {
       await assertRewrapWorkerIdentity(operatorPool); // resolves, no throw
     } finally {
@@ -172,9 +195,7 @@ describe("rewrap worker credential and identity isolation", { skip: !provisioned
     // The application login principal is rejected: the web process never
     // presents the operator credential. The web process authenticates as
     // `ponte_app_login` (ponte_app itself is NOLOGIN).
-    await superuser(`ALTER ROLE ${APP_LOGIN_ROLE} PASSWORD 'test-only'`);
-    const appUrl = asPrincipal(fresh.url, APP_LOGIN_ROLE, "test-only");
-    const appPool = new Pool({ connectionString: appUrl, max: 1 });
+    const appPool = principalPool(fresh.url, APP_LOGIN_ROLE);
     try {
       await assert.rejects(
         () => assertRewrapWorkerIdentity(appPool),

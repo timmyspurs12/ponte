@@ -407,7 +407,8 @@ END $fn$;
 --       current_active_kms_key_version the active KMS key version AFTER this
 --                                  operation
 --     Zero rows: the evidence record does not exist, or the supplied
---     business_id does not match the locked evidence row.
+--     business_id does not match the evidence row read under the advisory
+--     lock.
 --
 --     Appends for one evidence record are serialised by a transaction-scoped
 --     advisory lock in the dedicated namespace 5832042, keyed by

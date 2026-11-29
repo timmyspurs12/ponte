@@ -46,7 +46,7 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import { applyMigrations } from "../scripts/migrate";
 import {
   APP_ROLE,
@@ -60,6 +60,7 @@ import {
   provisionDatabasePhase2,
 } from "../src/server/database-provisioning";
 import {
+  appendRevisionInTransaction,
   buildDekRewrapOperationKey,
   loadWrappingHistory,
   recoverAppendOutcome,
@@ -67,8 +68,13 @@ import {
   RewrapWorkerError,
   sha256WrappedDek,
   verifyHistoryDigests,
+  type AppendRevisionInput,
   type WrappingHistoryRow,
 } from "../src/server/rewrap/worker";
+import {
+  principalPool,
+  readRolePasswordVerifier,
+} from "./helpers/principal-pool";
 import { buildCanonicalPrivateEvidenceAad } from "../src/server/evidence/aad";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
@@ -81,13 +87,36 @@ let activePool: Pool | undefined;
 let activeUrl: string | undefined;
 /** Every test-database pool created, so teardown can close them all. */
 const testPools: Pool[] = [];
+/**
+ * The operator password verifier before this suite ran. Captured so teardown
+ * can prove no test mutated the cluster-wide operator credential. Compared
+ * for equality only and never printed.
+ */
+let savedOperatorVerifier: string | null = null;
 
-before(() => {
+before(async () => {
   if (!provisioned) return;
   bootstrap = new Pool({ connectionString: bootstrapUrl, max: 2 });
+  savedOperatorVerifier = await readRolePasswordVerifier(
+    bootstrap,
+    REWRAP_OPERATOR_ROLE,
+  );
 });
 
 after(async () => {
+  if (provisioned) {
+    // Prove no test left a mutated operator credential behind. The verifier
+    // is compared for equality only; a mismatch fails with a message that
+    // does not expose either value.
+    const operatorAfter = await readRolePasswordVerifier(
+      bootstrap,
+      REWRAP_OPERATOR_ROLE,
+    );
+    assert.ok(
+      operatorAfter === savedOperatorVerifier,
+      "the operator credential state was modified by the suite and must be restored",
+    );
+  }
   await bootstrap?.end().catch(() => {});
 });
 
@@ -135,14 +164,77 @@ async function provisionedDatabase(prefix: string): Promise<{ name: string; pool
 }
 
 /** A connected pool presenting the rewrap-operator principal. */
-async function operatorPool(): Promise<Pool> {
-  await superuser(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD 'test-only-rewrap'`);
-  // Reuse the active test database's host/port; only the principal changes.
-  const connectionString = activeUrl!.replace(
-    /^postgres:\/\/[^/@]+@/,
-    `postgres://${REWRAP_OPERATOR_ROLE}:test-only-rewrap@`,
-  );
-  return new Pool({ connectionString, max: 2 });
+function operatorPool(): Pool {
+  // The connection authenticates as the bootstrap superuser on the active
+  // test database and presents `ponte_rewrap_operator` via session-level
+  // SET ROLE. No password is read, set, or restored; the cluster-wide
+  // credential state is preserved by construction.
+  return principalPool(activeUrl!, REWRAP_OPERATOR_ROLE);
+}
+
+/**
+ * Test-only: injects an ambiguous COMMIT acknowledgement failure into
+ * `appendRevisionInTransaction`.
+ *
+ * Wraps a real Pool. Every query is delegated to the real PostgreSQL
+ * connection — no SQL function, privilege, or table access is mocked. Only
+ * the COMMIT acknowledgement is intercepted:
+ *
+ * - `"committed"`: the COMMIT is allowed to reach PostgreSQL (so the
+ *   transaction really commits) and THEN an ambiguous connection error is
+ *   thrown, modelling a commit that won but whose acknowledgement was lost.
+ * - `"not-committed"`: the COMMIT acknowledgement fails before PostgreSQL
+ *   commits; the open transaction is destroyed with the client (the worker
+ *   destroys the client on an ambiguous COMMIT), so the server rolls it
+ *   back and the operation is never applied.
+ */
+class AckLossPool {
+  private readonly inner: Pool;
+
+  constructor(inner: Pool, private readonly mode: "committed" | "not-committed") {
+    this.inner = inner;
+  }
+
+  async connect(): Promise<PoolClient> {
+    const client = await this.inner.connect();
+    return new AckLossClient(client, this.mode) as unknown as PoolClient;
+  }
+
+  async end(): Promise<void> {
+    await this.inner.end();
+  }
+}
+
+class AckLossClient {
+  constructor(
+    private readonly inner: PoolClient,
+    private readonly mode: "committed" | "not-committed",
+  ) {}
+
+  async query(sql: string, values?: unknown[]): Promise<unknown> {
+    if (sql.trim().toUpperCase() === "COMMIT") {
+      if (this.mode === "committed") {
+        // Let PostgreSQL actually commit, then lose the acknowledgement.
+        await this.inner.query(sql, values as never[]);
+        throw Object.assign(
+          new Error("simulated connection failure after COMMIT"),
+          { code: "08006" },
+        );
+      }
+      // The acknowledgement fails before PostgreSQL commits; the open
+      // transaction is destroyed with the client, so the server rolls it
+      // back and the operation is never applied.
+      throw Object.assign(
+        new Error("simulated connection failure before COMMIT"),
+        { code: "08006" },
+      );
+    }
+    return this.inner.query(sql, values as never[]);
+  }
+
+  release(destroy?: boolean): void {
+    this.inner.release(destroy);
+  }
 }
 
 /** Minimal valid scaffolding for one evidence record. */
@@ -1044,6 +1136,111 @@ describe("Phase 2D.2.3 dek wrapping revisions", { skip: !provisioned }, () => {
         supersedesKmsKeyVersion: "local-test-only/fixture/v1",
       });
       assert.equal(absent, undefined);
+    } finally {
+      await op.end().catch(() => {});
+    }
+  });
+
+  test("end-to-end ambiguous COMMIT: the commit won but the acknowledgement was lost", async () => {
+    const { name, pool } = await provisionedDatabase("e2e_committed");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    // The append runs under the REAL ponte_rewrap_operator principal (SET
+    // ROLE on the operator pool). The AckLossPool lets the COMMIT reach
+    // PostgreSQL — so the revision is genuinely committed — and then throws
+    // an ambiguous connection error, modelling a lost acknowledgement.
+    const op = operatorPool();
+    try {
+      const input: AppendRevisionInput = {
+        evidenceRecordId: evidenceId,
+        businessId,
+        operationKey: randomBytes(32),
+        sourceRevision: 1,
+        sourceWrappedDekDigest: sha256WrappedDek(wrappedDek),
+        wrappedDek: randomBytes(48),
+        kmsProvider: "local-test-only",
+        kmsKeyReference: "local-test-only/fixture/v2",
+        kmsKeyVersion: "local-test-only/fixture/v2",
+        wrappedDekAlgorithm: "LOCAL_TEST_RANDOM_BYTES_V1",
+        wrappedDekFormat: "local-test-random-bytes-v1",
+        supersedesKmsKeyVersion: "local-test-only/fixture/v1",
+      };
+      const outcome = await appendRevisionInTransaction(
+        new AckLossPool(op, "committed") as unknown as Pool,
+        input,
+      );
+
+      // The actual recovery branch returned already_applied with the persisted
+      // operation's identity, recovered through the operator-authorized
+      // history function — no direct table read.
+      assert.equal(outcome.outcome, "already_applied");
+      assert.equal(outcome.operationRevision, 2);
+      assert.equal(outcome.sourceRevision, 1);
+      assert.equal(outcome.targetKmsKeyReference, "local-test-only/fixture/v2");
+      assert.equal(outcome.targetKmsKeyVersion, "local-test-only/fixture/v2");
+
+      // Exactly one revision was persisted: the commit really happened and
+      // the recovery did not append a second row.
+      const count = await superuser(
+        `SELECT COUNT(*)::int AS n FROM dek_wrapping_revision
+         WHERE evidence_record_id=$1`,
+        [evidenceId],
+      );
+      assert.equal(count.rows[0].n, 1);
+    } finally {
+      await op.end().catch(() => {});
+    }
+  });
+
+  test("end-to-end ambiguous COMMIT: the commit did not succeed, recovery fails closed", async () => {
+    const { name, pool } = await provisionedDatabase("e2e_notcommitted");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    // The COMMIT acknowledgement fails BEFORE PostgreSQL commits. The open
+    // transaction is destroyed with the client, so the server rolls it back
+    // and the operation is never applied.
+    const op = operatorPool();
+    try {
+      const input: AppendRevisionInput = {
+        evidenceRecordId: evidenceId,
+        businessId,
+        operationKey: randomBytes(32),
+        sourceRevision: 1,
+        sourceWrappedDekDigest: sha256WrappedDek(wrappedDek),
+        wrappedDek: randomBytes(48),
+        kmsProvider: "local-test-only",
+        kmsKeyReference: "local-test-only/fixture/v2",
+        kmsKeyVersion: "local-test-only/fixture/v2",
+        wrappedDekAlgorithm: "LOCAL_TEST_RANDOM_BYTES_V1",
+        wrappedDekFormat: "local-test-random-bytes-v1",
+        supersedesKmsKeyVersion: "local-test-only/fixture/v1",
+      };
+      await assert.rejects(
+        () =>
+          appendRevisionInTransaction(
+            new AckLossPool(op, "not-committed") as unknown as Pool,
+            input,
+          ),
+        (error: unknown) =>
+          error instanceof RewrapWorkerError &&
+          error.code === "COMMIT_OUTCOME_UNKNOWN",
+      );
+
+      // The failed transaction was rolled back: the recovery history
+      // contains no matching operation key and no revision was persisted.
+      const history = await superuser(
+        `SELECT operation_key FROM ponte_get_dek_wrapping_history($1::uuid)`,
+        [evidenceId],
+      );
+      const persisted = await superuser(
+        `SELECT COUNT(*)::int AS n FROM dek_wrapping_revision
+         WHERE evidence_record_id=$1`,
+        [evidenceId],
+      );
+      assert.equal(history.rows.length, 1); // only the implicit revision 1
+      assert.equal(persisted.rows[0].n, 0);
     } finally {
       await op.end().catch(() => {});
     }

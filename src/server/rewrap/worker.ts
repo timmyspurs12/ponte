@@ -17,7 +17,8 @@
 // evidence record IDs from its (out-of-band, separately authorized) input —
 // a queue, an operator command, or an approved batch. The database's
 // `business_id` binding is enforced separately by the append function, which
-// rejects an append whose business_id does not match the locked evidence row.
+// rejects an append whose business_id does not match the evidence row read
+// under the per-record advisory lock.
 // The two boundaries are distinct and both are tested.
 //
 // Digest trust boundary: SQL cannot hash. The worker computes SHA-256 over
