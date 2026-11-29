@@ -259,6 +259,10 @@ jobs:
       - name: Start TLS-enabled PostgreSQL
         run: |
           set -euo pipefail
+          # Diagnostic: on failure, capture the container logs into the job
+          # summary so the cause is visible even when the run log is
+          # unavailable.
+          trap 'echo "### TLS PostgreSQL container logs"; docker logs pg-tls 2>&1 | tail -60 >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true' EXIT
           # Pass the SSL configuration as command-line arguments to the
           # postgres entrypoint so it is applied on the first start — no
           # config-file append or restart is needed, which avoids the
