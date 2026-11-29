@@ -122,10 +122,13 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
     // the server. The connection string is constructed in-memory and never
     // logged.
     // Extract host, port, and database from the superuser URL to build the
-    // operator connection string on the same cluster.
+    // operator connection string on the same cluster. The ephemeral password
+    // is base64 and may contain characters (e.g. "/") that are illegal in a
+    // URL, so it MUST be URL-encoded before being placed in the connection
+    // string; otherwise `new URL` raises ERR_INVALID_URL.
     const operatorUrl = isolatedUrl!.replace(
       /^postgres:\/\/[^@]+@/,
-      `postgres://${REWRAP_OPERATOR_ROLE}:${ephemeralPassword}@`,
+      `postgres://${REWRAP_OPERATOR_ROLE}:${encodeURIComponent(ephemeralPassword)}@`,
     );
 
     operatorPool = new Pool({ connectionString: operatorUrl, max: 2 });
@@ -181,9 +184,11 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
     // Ensure the wrong password differs from the correct one.
     assert.notEqual(wrongPassword, correctPassword);
 
+    // URL-encode the password before placing it in the connection string
+    // (base64 may contain "/", which is illegal unencoded in a URL).
     const wrongUrl = isolatedUrl!.replace(
       /^postgres:\/\/[^@]+@/,
-      `postgres://${REWRAP_OPERATOR_ROLE}:${wrongPassword}@`,
+      `postgres://${REWRAP_OPERATOR_ROLE}:${encodeURIComponent(wrongPassword)}@`,
     );
 
     const wrongPool = new Pool({ connectionString: wrongUrl, max: 1 });
