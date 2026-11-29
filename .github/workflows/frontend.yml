@@ -240,15 +240,18 @@ jobs:
       - name: Generate TLS certificates
         run: |
           set -euo pipefail
-          # Generate a test CA and a server certificate signed by that CA,
-          # with localhost as the SAN so hostname verification succeeds.
+          # Generate a test CA and a server certificate signed by that CA.
+          # The SAN contains DNS:localhost only — deliberately NOT
+          # IP:127.0.0.1 — so the hostname-mismatch integration test can
+          # connect to the same server via 127.0.0.1 and get a genuine
+          # ERR_TLS_CERT_ALTNAME_INVALID (the IP is not in the SAN).
           openssl req -x509 -newkey rsa:2048 -keyout ca.key -out ca.crt \
             -days 1 -nodes -subj "/CN=Ponte Test CA"
           openssl req -newkey rsa:2048 -keyout server.key -out server.csr \
             -days 1 -nodes -subj "/CN=localhost"
           openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key \
             -CAcreateserial -out server.crt -days 1 \
-            -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1")
+            -extfile <(printf "subjectAltName=DNS:localhost")
           # The key must be owned by the postgres user (uid 999 in the
           # official image) and 0600 for PostgreSQL to load it with
           # ssl=on. Fix ownership/permissions on the host so the
