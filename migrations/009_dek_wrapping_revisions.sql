@@ -409,15 +409,24 @@ END $fn$;
 --     Zero rows: the evidence record does not exist, or the supplied
 --     business_id does not match the locked evidence row.
 --
---     The evidence row is locked FIRST (FOR UPDATE). Under that lock the
+--     Appends for one evidence record are serialised by a transaction-scoped
+--     advisory lock in the dedicated namespace 5832042, keyed by
+--     hashtext(p_evidence_record_id::text). No row-level `FOR UPDATE` is
+--     used: it would require UPDATE on route_decision_evidence, which the
+--     privilege boundary deliberately does not grant to ponte_dek_rewrap
+--     (it holds only the reviewed evidence-column SELECT and the sidecar
+--     SELECT/INSERT). The advisory lock needs no table privilege, is released
+--     automatically at COMMIT/ROLLBACK, and hash collisions between distinct
+--     evidence records only add serialisation — they cannot permit
+--     concurrent appends for the same evidence record. Under that lock the
 --     current active revision is read, the full chain is validated, the
---     operation key is resolved (an existing key with identical operation
---     inputs is an idempotent replay), and the source is checked against the
---     active state: a source revision behind the active revision, source
---     bytes that no longer match, or a supersedes-version mismatch fails
---     closed with an explicit exception. The new revision is exactly
---     active + 1 with the exact predecessor (NULL for revision 2), inserted
---     in a single statement.
+--     operation key is resolved (an existing key with identical semantic
+--     operation identity is an idempotent replay), and the source is
+--     checked against the active state: a source revision behind the active
+--     revision, source bytes that no longer match, or a supersedes-version
+--     mismatch fails closed with an explicit exception. The new revision is
+--     exactly active + 1 with the exact predecessor (NULL for revision 2),
+--     inserted in a single statement.
 CREATE FUNCTION ponte_append_dek_wrapping_revision(
     p_evidence_record_id uuid,
     p_business_id uuid,
@@ -504,10 +513,22 @@ BEGIN
   END IF;
 
   -- Resolve the operation key FIRST: an existing key is an idempotent
-  -- replay only when every operation-key input matches exactly.
+  -- replay only when the complete semantic operation identity matches
+  -- exactly. The identity comprises the evidence record, the source
+  -- revision, the source wrapped-DEK digest, the target KMS key reference,
+  -- the target current-write KMS key version, the superseded source KMS
+  -- key version, the KMS provider, and the wrapped-DEK algorithm and
+  -- format. The newly generated wrapped ciphertext is deliberately NOT
+  -- compared: KMS encryption may be nondeterministic, so a retry of the
+  -- same semantic operation can legitimately produce different ciphertext.
+  -- The first successfully persisted ciphertext remains authoritative; a
+  -- retry returns the existing result instead of treating the different
+  -- ciphertext as a conflicting operation.
   SELECT r.evidence_record_id, r.revision, r.source_revision,
-         r.source_wrapped_dek_digest, r.wrapped_dek,
-         r.kms_key_reference, r.kms_key_version
+         r.source_wrapped_dek_digest, r.kms_provider,
+         r.kms_key_reference, r.kms_key_version,
+         r.wrapped_dek_algorithm, r.wrapped_dek_format,
+         r.supersedes_kms_key_version
     INTO v_existing
     FROM public.dek_wrapping_revision r
    WHERE r.operation_key = p_operation_key;
@@ -516,9 +537,13 @@ BEGIN
        OR v_existing.source_revision IS DISTINCT FROM p_source_revision
        OR v_existing.source_wrapped_dek_digest
           IS DISTINCT FROM p_source_wrapped_dek_digest
-       OR v_existing.wrapped_dek IS DISTINCT FROM p_wrapped_dek
+       OR v_existing.kms_provider IS DISTINCT FROM p_kms_provider
        OR v_existing.kms_key_reference IS DISTINCT FROM p_kms_key_reference
-       OR v_existing.kms_key_version IS DISTINCT FROM p_kms_key_version THEN
+       OR v_existing.kms_key_version IS DISTINCT FROM p_kms_key_version
+       OR v_existing.wrapped_dek_algorithm IS DISTINCT FROM p_wrapped_dek_algorithm
+       OR v_existing.wrapped_dek_format IS DISTINCT FROM p_wrapped_dek_format
+       OR v_existing.supersedes_kms_key_version
+          IS DISTINCT FROM p_supersedes_kms_key_version THEN
       RAISE EXCEPTION
         'operation_key conflicts with an existing DEK wrapping revision';
     END IF;
@@ -551,8 +576,8 @@ BEGIN
     RETURN;
   END IF;
 
-  -- Read the current active state under the evidence-row lock and validate
-  -- the full chain before appending.
+  -- Read the current active state under the per-record advisory lock and
+  -- validate the full chain before appending.
   SELECT r.revision, r.wrapped_dek, r.kms_key_version
     INTO v_active
     FROM public.dek_wrapping_revision r

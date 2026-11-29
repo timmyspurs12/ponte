@@ -60,7 +60,9 @@ import {
   provisionDatabasePhase2,
 } from "../src/server/database-provisioning";
 import {
+  buildDekRewrapOperationKey,
   loadWrappingHistory,
+  recoverAppendOutcome,
   reconstructCanonicalAadForRecord,
   RewrapWorkerError,
   sha256WrappedDek,
@@ -858,12 +860,15 @@ describe("Phase 2D.2.3 dek wrapping revisions", { skip: !provisioned }, () => {
     assert.equal(replayRow.outcome, "already_applied");
     assert.equal(replayRow.operation_revision, 2);
 
-    // A conflicting operation (same key, different wrapped DEK) raises.
+    // A conflicting operation (same key, contradictory semantic identity —
+    // here a different source revision) raises. A different newly generated
+    // ciphertext alone is NOT a conflict (KMS encryption may be
+    // nondeterministic); the semantic identity fields are.
     const conflict = appendValues(
       evidenceId,
       businessId,
       key,
-      1,
+      2,
       sha256WrappedDek(wrappedDek),
       randomBytes(48),
     );
@@ -976,6 +981,316 @@ describe("Phase 2D.2.3 dek wrapping revisions", { skip: !provisioned }, () => {
       [evidenceId, key],
     );
     assert.equal(count.rows[0].n, 1);
+  });
+
+  test("ambiguous-commit recovery uses the history function under the operator principal", async () => {
+    const { name, pool } = await provisionedDatabase("recovery_op");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    // Model a commit that won but whose acknowledgement was lost: the
+    // operation was persisted, and the worker — authenticated as the REAL
+    // ponte_rewrap_operator principal — recovers the outcome by reading the
+    // history through the only function the operator may EXECUTE.
+    const key = randomBytes(32);
+    const values = appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    );
+    const first = await superuser(APPEND_SQL, values);
+    assert.equal((first.rows[0] as { outcome: string }).outcome, "applied");
+
+    const op = await operatorPool();
+    try {
+      const recovered = await recoverAppendOutcome(op, {
+        evidenceRecordId: evidenceId,
+        businessId,
+        operationKey: key,
+        sourceRevision: 1,
+        sourceWrappedDekDigest: sha256WrappedDek(wrappedDek),
+        wrappedDek: randomBytes(48),
+        kmsProvider: "local-test-only",
+        kmsKeyReference: "local-test-only/fixture/v2",
+        kmsKeyVersion: "local-test-only/fixture/v2",
+        wrappedDekAlgorithm: "LOCAL_TEST_RANDOM_BYTES_V1",
+        wrappedDekFormat: "local-test-random-bytes-v1",
+        supersedesKmsKeyVersion: "local-test-only/fixture/v1",
+      });
+      assert.ok(recovered, "a persisted key is recovered, not lost");
+      assert.equal(recovered.outcome, "already_applied");
+      assert.equal(recovered.operationRevision, 2);
+      assert.equal(recovered.sourceRevision, 1);
+      assert.equal(recovered.targetKmsKeyReference, "local-test-only/fixture/v2");
+      assert.equal(recovered.targetKmsKeyVersion, "local-test-only/fixture/v2");
+
+      // A genuinely absent operation is NOT falsely reported as applied:
+      // recovery returns undefined and the caller fails closed.
+      const absent = await recoverAppendOutcome(op, {
+        evidenceRecordId: evidenceId,
+        businessId,
+        operationKey: randomBytes(32),
+        sourceRevision: 1,
+        sourceWrappedDekDigest: sha256WrappedDek(wrappedDek),
+        wrappedDek: randomBytes(48),
+        kmsProvider: "local-test-only",
+        kmsKeyReference: "local-test-only/fixture/v2",
+        kmsKeyVersion: "local-test-only/fixture/v2",
+        wrappedDekAlgorithm: "LOCAL_TEST_RANDOM_BYTES_V1",
+        wrappedDekFormat: "local-test-random-bytes-v1",
+        supersedesKmsKeyVersion: "local-test-only/fixture/v1",
+      });
+      assert.equal(absent, undefined);
+    } finally {
+      await op.end().catch(() => {});
+    }
+  });
+
+  test("the deterministic operation key is stable for identical semantic inputs", () => {
+    const evidenceId = randomUUID();
+    const digest = randomBytes(32);
+    const identity = {
+      evidenceRecordId: evidenceId,
+      sourceRevision: 1,
+      sourceWrappedDekDigest: digest,
+      targetKmsKeyReference: "local-test-only/fixture/v2",
+      targetKmsKeyVersion: "local-test-only/fixture/v2",
+    };
+    const first = buildDekRewrapOperationKey(identity);
+    const second = buildDekRewrapOperationKey({ ...identity });
+    assert.equal(first.length, 32);
+    assert.ok(first.equals(second), "same semantic inputs, same key");
+  });
+
+  test("the deterministic operation key distinguishes every semantic input", () => {
+    const evidenceId = randomUUID();
+    const digest = randomBytes(32);
+    const base = {
+      evidenceRecordId: evidenceId,
+      sourceRevision: 1,
+      sourceWrappedDekDigest: digest,
+      targetKmsKeyReference: "local-test-only/fixture/v2",
+      targetKmsKeyVersion: "local-test-only/fixture/v2",
+    };
+    const baseKey = buildDekRewrapOperationKey(base);
+    assert.ok(
+      !baseKey.equals(
+        buildDekRewrapOperationKey({ ...base, sourceRevision: 2 }),
+      ),
+      "a different source revision produces a different key",
+    );
+    assert.ok(
+      !baseKey.equals(
+        buildDekRewrapOperationKey({
+          ...base,
+          sourceWrappedDekDigest: randomBytes(32),
+        }),
+      ),
+      "a different source digest produces a different key",
+    );
+    assert.ok(
+      !baseKey.equals(
+        buildDekRewrapOperationKey({
+          ...base,
+          targetKmsKeyReference: "local-test-only/fixture/v3",
+        }),
+      ),
+      "a different target key reference produces a different key",
+    );
+    assert.ok(
+      !baseKey.equals(
+        buildDekRewrapOperationKey({
+          ...base,
+          targetKmsKeyVersion: "local-test-only/fixture/v3",
+        }),
+      ),
+      "a different target key version produces a different key",
+    );
+    assert.ok(
+      !baseKey.equals(
+        buildDekRewrapOperationKey({ ...base, evidenceRecordId: randomUUID() }),
+      ),
+      "a different evidence record produces a different key",
+    );
+  });
+
+  test("a retry with identical operation identity but a new ciphertext returns already_applied and preserves the first ciphertext", async () => {
+    const { name, pool } = await provisionedDatabase("ciphertext_retry");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const key = randomBytes(32);
+    const firstCiphertext = randomBytes(48);
+    const first = await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      firstCiphertext,
+    ));
+    assert.equal((first.rows[0] as { outcome: string }).outcome, "applied");
+
+    // The retry carries the SAME semantic operation identity but a
+    // DIFFERENT newly generated ciphertext (KMS encryption may be
+    // nondeterministic). It must be an idempotent replay, not a conflict,
+    // and the first persisted ciphertext must remain authoritative.
+    const retry = await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+    const retryRow = retry.rows[0] as {
+      outcome: string;
+      operation_revision: number;
+      current_active_wrapped_dek: Buffer;
+    };
+    assert.equal(retryRow.outcome, "already_applied");
+    assert.equal(retryRow.operation_revision, 2);
+    assert.ok(
+      retryRow.current_active_wrapped_dek.equals(firstCiphertext),
+      "the retry reports the first persisted ciphertext as the active state",
+    );
+
+    // The sidecar still holds exactly the first ciphertext.
+    const persisted = await superuser(
+      `SELECT wrapped_dek FROM dek_wrapping_revision
+       WHERE evidence_record_id=$1 AND operation_key=$2`,
+      [evidenceId, key],
+    );
+    assert.equal(persisted.rows.length, 1);
+    assert.ok(
+      (persisted.rows[0] as { wrapped_dek: Buffer }).wrapped_dek.equals(
+        firstCiphertext,
+      ),
+      "the first persisted ciphertext is preserved",
+    );
+  });
+
+  test("a replay with a changed supersedes version fails closed", async () => {
+    const { name, pool } = await provisionedDatabase("supersedes_replay");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const key = randomBytes(32);
+    await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+    // Same key, same everything, but a contradictory supersedes version.
+    await assert.rejects(
+      () => superuser(APPEND_SQL, appendValues(
+        evidenceId,
+        businessId,
+        key,
+        1,
+        sha256WrappedDek(wrappedDek),
+        randomBytes(48),
+        "local-test-only/fixture/v2",
+        "local-test-only/fixture/OTHER",
+      )),
+      /operation_key conflicts/i,
+    );
+  });
+
+  test("a replay with changed provider, algorithm or format fails closed", async () => {
+    const { name, pool } = await provisionedDatabase("metadata_replay");
+    databases.push(name);
+    const { evidenceId, businessId, wrappedDek } = await seedEvidence(pool);
+
+    const key = randomBytes(32);
+    await superuser(APPEND_SQL, appendValues(
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ));
+    // The appendValues helper fixes provider/algorithm/format; build the
+    // contradictory variants by overriding those columns directly.
+    const base = [
+      evidenceId,
+      businessId,
+      key,
+      1,
+      sha256WrappedDek(wrappedDek),
+      randomBytes(48),
+    ];
+    const changedProvider = [
+      ...base,
+      "other-provider",
+      "local-test-only/fixture/v2",
+      "local-test-only/fixture/v2",
+      "LOCAL_TEST_RANDOM_BYTES_V1",
+      "local-test-random-bytes-v1",
+      "local-test-only/fixture/v1",
+    ];
+    await assert.rejects(
+      () => superuser(APPEND_SQL, changedProvider),
+      /operation_key conflicts/i,
+    );
+    const changedAlgorithm = [
+      ...base,
+      "local-test-only",
+      "local-test-only/fixture/v2",
+      "local-test-only/fixture/v2",
+      "OTHER_ALGORITHM_V1",
+      "local-test-random-bytes-v1",
+      "local-test-only/fixture/v1",
+    ];
+    await assert.rejects(
+      () => superuser(APPEND_SQL, changedAlgorithm),
+      /operation_key conflicts/i,
+    );
+    const changedFormat = [
+      ...base,
+      "local-test-only",
+      "local-test-only/fixture/v2",
+      "local-test-only/fixture/v2",
+      "LOCAL_TEST_RANDOM_BYTES_V1",
+      "other-format-v1",
+      "local-test-only/fixture/v1",
+    ];
+    await assert.rejects(
+      () => superuser(APPEND_SQL, changedFormat),
+      /operation_key conflicts/i,
+    );
+  });
+
+  test("the operator still cannot directly SELECT from dek_wrapping_revision", async () => {
+    const { name, pool } = await provisionedDatabase("operator_noselect");
+    databases.push(name);
+    const { evidenceId } = await seedEvidence(pool);
+
+    const op = await operatorPool();
+    try {
+      // The operator holds EXECUTE on exactly the three public functions and
+      // no direct sidecar-table privilege; recovery goes through the
+      // history function, never a direct table read.
+      await assert.rejects(
+        () => op.query(`SELECT operation_key FROM dek_wrapping_revision`),
+        /42501|permission denied/i,
+      );
+      // The permitted path works: the history function is callable.
+      const history = await op.query(
+        `SELECT * FROM public.ponte_get_dek_wrapping_history($1::uuid)`,
+        [evidenceId],
+      );
+      assert.equal(history.rows.length, 1);
+    } finally {
+      await op.end().catch(() => {});
+    }
   });
 
   test("the operator can EXECUTE the three public functions; the application cannot", async () => {

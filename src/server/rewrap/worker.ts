@@ -28,7 +28,7 @@
 
 import "server-only";
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import {
   buildCanonicalPrivateEvidenceAad,
@@ -215,6 +215,79 @@ export function sha256WrappedDek(wrappedDek: Buffer): Buffer {
   return createHash("sha256").update(wrappedDek).digest();
 }
 
+/** The domain separator fixed for every Phase 2D.2.3 rewrap operation key. */
+export const DEK_REWRAP_OPERATION_DOMAIN = "PONTE_DEK_REWRAP_OPERATION_V1";
+
+/**
+ * The semantic identity of one rewrap operation. The operation key is a pure
+ * function of these inputs, so the same semantic operation always produces
+ * the same key across process restarts and retries. The newly generated
+ * wrapped ciphertext is deliberately NOT an input: KMS encryption may be
+ * nondeterministic, and the operation identity must not depend on it.
+ */
+export type DekRewrapOperationIdentity = {
+  /** The evidence record the operation applies to (canonical UUID). */
+  evidenceRecordId: string;
+  /** The revision this operation supersedes. */
+  sourceRevision: number;
+  /** SHA-256 over the exact source wrapped-DEK bytes. */
+  sourceWrappedDekDigest: Buffer;
+  /** The target KMS key reference. */
+  targetKmsKeyReference: string;
+  /** The target current-write KMS key version. */
+  targetKmsKeyVersion: string;
+};
+
+/**
+ * Parses a canonical UUID string into its 16 raw bytes. Throws on any
+ * non-canonical input so a malformed identifier can never silently fold into
+ * a different operation key.
+ */
+function uuidToBytes(uuid: string): Buffer {
+  const hex = uuid.replace(/-/g, "");
+  if (hex.length !== 32 || !/^[0-9a-fA-F]{32}$/.test(hex))
+    throw new RewrapWorkerError("AAD_INVALID");
+  return Buffer.from(hex, "hex");
+}
+
+/**
+ * Builds the deterministic 32-byte operation key for one rewrap operation:
+ * SHA-256 over a canonical, unambiguous byte encoding of
+ *
+ *   1. the domain separator `PONTE_DEK_REWRAP_OPERATION_V1`,
+ *   2. the evidence record UUID bytes (16 bytes),
+ *   3. the source revision (big-endian int32),
+ *   4. the SHA-256 digest of the exact source wrapped-DEK bytes (32 bytes),
+ *   5. the target KMS key reference (UTF-8),
+ *   6. the target current-write KMS key version (UTF-8).
+ *
+ * Encoding: every field is length-prefixed with a big-endian uint32 length
+ * followed by its raw bytes. Length prefixing makes the field boundaries
+ * unambiguous, so no field value can be misparsed as part of another field
+ * and no delimiter-collision ambiguity exists. The domain separator is
+ * length-prefixed like every other field. The key never includes the newly
+ * generated wrapped ciphertext.
+ */
+export function buildDekRewrapOperationKey(
+  identity: DekRewrapOperationIdentity,
+): Buffer {
+  const parts: Buffer[] = [];
+  const pushField = (payload: Buffer): void => {
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(payload.length, 0);
+    parts.push(header, payload);
+  };
+  pushField(Buffer.from(DEK_REWRAP_OPERATION_DOMAIN, "utf8"));
+  pushField(uuidToBytes(identity.evidenceRecordId));
+  const revisionBytes = Buffer.alloc(4);
+  revisionBytes.writeInt32BE(identity.sourceRevision, 0);
+  pushField(revisionBytes);
+  pushField(identity.sourceWrappedDekDigest);
+  pushField(Buffer.from(identity.targetKmsKeyReference, "utf8"));
+  pushField(Buffer.from(identity.targetKmsKeyVersion, "utf8"));
+  return createHash("sha256").update(Buffer.concat(parts)).digest();
+}
+
 /**
  * Verifies every persisted historical digest. For each revision r >= 2 the
  * stored `source_wrapped_dek_digest` must equal SHA-256 over the wrapped DEK
@@ -354,8 +427,15 @@ type AppendResultRow = {
 
 /**
  * Runs the final append inside ONE transaction. The SECURITY DEFINER append
- * function takes the evidence-row lock and performs the compare-and-swap
- * itself; the worker only supplies the operation inputs.
+ * function serialises the append on a transaction-scoped advisory lock in
+ * the dedicated namespace 5832042 (keyed by hashtext of the evidence record
+ * UUID) and performs the compare-and-swap itself; the worker only supplies
+ * the operation inputs. The advisory lock is the ONLY serialisation point:
+ * every append path — first append, replay, and recovery — goes through the
+ * same function and therefore the same lock convention. Hash collisions
+ * between distinct evidence records only add serialisation; they cannot
+ * permit concurrent appends for the same evidence record, because the lock
+ * key is derived from that exact record.
  *
  * Ambiguous-commit handling: if the COMMIT acknowledgement cannot establish
  * whether PostgreSQL committed, the worker re-reads the history and checks
@@ -441,12 +521,18 @@ export async function appendRevisionInTransaction(
 }
 
 /**
- * Re-reads the history after an ambiguous COMMIT to determine whether the
- * operation key was persisted. A persisted key means the operation was
- * applied; the append function's ALREADY_APPLIED path makes the replay
- * idempotent, so the recovered outcome is a successful `already_applied`.
+ * Re-reads the persisted history after an ambiguous COMMIT to determine
+ * whether the operation key was persisted. Recovery goes through the
+ * operator-authorized `ponte_get_dek_wrapping_history` function — the worker
+ * holds no direct `dek_wrapping_revision` table privilege, so the recovery
+ * locates the operation key among the rows that function returns. A persisted
+ * key means the operation was applied; the append function's ALREADY_APPLIED
+ * path makes the replay idempotent, so the recovered outcome is a successful
+ * `already_applied`. A genuinely absent key yields `undefined`, which the
+ * caller turns into a fail-closed `COMMIT_OUTCOME_UNKNOWN` — an absent
+ * operation is never falsely reported as applied.
  */
-async function recoverAppendOutcome(
+export async function recoverAppendOutcome(
   pool: Pool,
   input: AppendRevisionInput,
 ): Promise<RewrapOutcome | undefined> {
@@ -454,20 +540,27 @@ async function recoverAppendOutcome(
     const db = await pool.connect();
     try {
       const result = (await db.query(
-        `SELECT revision, source_revision, kms_key_reference, kms_key_version
-           FROM public.dek_wrapping_revision
-          WHERE operation_key = $1`,
-        [input.operationKey],
+        `SELECT revision, source_revision, operation_key, kms_key_reference, kms_key_version
+           FROM public.ponte_get_dek_wrapping_history($1::uuid)`,
+        [input.evidenceRecordId],
       )) as {
         rows: {
           revision: number;
           source_revision: number;
+          operation_key: Buffer | null;
           kms_key_reference: string;
           kms_key_version: string;
         }[];
       };
-      if (result.rows.length === 1) {
-        const row = result.rows[0];
+      // The history rows carry the operation keys of every persisted
+      // revision (revision 1 is synthesised and carries NULL). Locate the
+      // exact operation key by byte equality.
+      const row = result.rows.find(
+        (historyRow) =>
+          historyRow.operation_key !== null &&
+          historyRow.operation_key.equals(input.operationKey),
+      );
+      if (row) {
         return {
           outcome: "already_applied",
           operationRevision: row.revision,
@@ -499,8 +592,9 @@ export type RewrapWorkerDependencies = {
  *   2. reconstruct the canonical AAD from the persisted identity fields,
  *   3. rewrap the active DEK through the provider (KMS work OUTSIDE the
  *      final transaction),
- *   4. append the new revision in one transaction (parent-row lock + CAS
- *      inside the SECURITY DEFINER function).
+ *   4. append the new revision in one transaction (per-record advisory lock
+ *      in namespace 5832042 + compare-and-swap inside the SECURITY DEFINER
+ *      function).
  *
  * The caller supplies the evidence record id from its authorized input; the
  * worker does not decide business eligibility. The database enforces the
@@ -518,7 +612,21 @@ export async function rewrapEvidenceRecord(
     history,
     evidenceRecordId,
   );
-  const operationKey = randomBytes(32);
+  // The operation key is a deterministic function of the semantic operation
+  // identity (evidence record, source revision, source digest, target key
+  // reference and version). The same semantic operation therefore produces
+  // the same key across process restarts and retries, which is what makes
+  // the ALREADY_APPLIED replay path reachable. The newly generated wrapped
+  // ciphertext is deliberately not an input: KMS encryption may be
+  // nondeterministic, so a retry can legitimately produce different bytes
+  // for the same operation.
+  const operationKey = buildDekRewrapOperationKey({
+    evidenceRecordId,
+    sourceRevision: active.revision,
+    sourceWrappedDekDigest: sha256WrappedDek(active.wrapped_dek),
+    targetKmsKeyReference: rewrapped.kmsKeyReference,
+    targetKmsKeyVersion: rewrapped.kmsKeyVersion,
+  });
   return appendRevisionInTransaction(deps.pool, {
     evidenceRecordId,
     businessId: active.business_id,
