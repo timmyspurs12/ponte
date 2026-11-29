@@ -17,12 +17,18 @@
  *   fails closed with `CONFIG_MISSING`, creating no provider.
  *
  * Principal presentation uses session-level `SET ROLE` on a bootstrap
- * superuser connection (see `principal-pool.ts`). No role password is ever
- * read, set, or restored, so the cluster-wide credential state — including
- * a NULL original password — is preserved by construction. The suite
- * captures the operator and app-login password verifiers before the tests
- * and verifies in teardown that neither was modified; the verifiers are
- * compared for equality only and never printed.
+ * superuser connection (see `principal-pool.ts`). `SET ROLE` changes the
+ * effective `current_user` for privilege checking; the bootstrap-authenticated
+ * `session_user` remains unchanged. No plaintext password is read or changed
+ * and no `ALTER ROLE ... PASSWORD` is ever issued, so the cluster-wide
+ * credential state — including a NULL original password — is preserved by
+ * construction. The suite captures the stored password verifiers
+ * (pg_authid.rolpassword) of the operator and app-login roles before the
+ * tests and verifies in teardown that neither was modified; the verifiers
+ * are read for equality comparison only — never a plaintext password — and
+ * are never logged or printed. These tests verify operator permission
+ * behavior, not the production operator credential's login/authentication
+ * handshake.
  *
  * The suite requires `PONTE_BOOTSTRAP_DATABASE_URL` and skips with an
  * explicit reason when it is absent.
@@ -59,9 +65,11 @@ let bootstrap: Pool;
 let savedWorkerUrl: string | undefined;
 let savedWebUrl: string | undefined;
 /**
- * The operator and app-login password verifiers before this suite ran.
- * Captured so teardown can prove no test mutated either cluster-wide
- * credential. Values are compared for equality only and never printed.
+ * The operator and app-login password verifiers (pg_authid.rolpassword)
+ * before this suite ran. Captured so teardown can prove no test mutated
+ * either cluster-wide credential. The stored verifiers are read for
+ * equality comparison only — never plaintext passwords — and are never
+ * logged or printed.
  */
 let savedOperatorVerifier: string | null = null;
 let savedAppLoginVerifier: string | null = null;
@@ -72,8 +80,8 @@ before(async () => {
   savedWorkerUrl = process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
   savedWebUrl = process.env.DATABASE_URL;
   // Capture the cluster-wide credential state BEFORE any test runs. The
-  // tests present principals via SET ROLE and never mutate a password, so
-  // these captures are the postcondition baseline.
+  // tests present principals via SET ROLE and issue no ALTER ROLE ...
+  // PASSWORD, so these captures are the postcondition baseline.
   savedOperatorVerifier = await readRolePasswordVerifier(
     bootstrap,
     REWRAP_OPERATOR_ROLE,
@@ -89,28 +97,34 @@ after(async () => {
   else process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE] = savedWorkerUrl;
   if (savedWebUrl === undefined) delete process.env.DATABASE_URL;
   else process.env.DATABASE_URL = savedWebUrl;
-  // Prove no test left a mutated credential behind. The verifiers are
-  // compared for equality only; a mismatch fails with a message that does
-  // not expose either value.
-  if (provisioned) {
-    const operatorAfter = await readRolePasswordVerifier(
-      bootstrap,
-      REWRAP_OPERATOR_ROLE,
-    );
-    const appLoginAfter = await readRolePasswordVerifier(
-      bootstrap,
-      APP_LOGIN_ROLE,
-    );
-    assert.ok(
-      operatorAfter === savedOperatorVerifier,
-      "the operator credential state was modified by the suite and must be restored",
-    );
-    assert.ok(
-      appLoginAfter === savedAppLoginVerifier,
-      "the application-login credential state was modified by the suite and must be restored",
-    );
+  try {
+    // Prove no test left a mutated credential behind. The stored verifiers
+    // are read for equality comparison only; a mismatch fails with a
+    // message that does not expose either value.
+    if (provisioned) {
+      const operatorAfter = await readRolePasswordVerifier(
+        bootstrap,
+        REWRAP_OPERATOR_ROLE,
+      );
+      const appLoginAfter = await readRolePasswordVerifier(
+        bootstrap,
+        APP_LOGIN_ROLE,
+      );
+      assert.ok(
+        operatorAfter === savedOperatorVerifier,
+        "the operator credential state was modified by the suite and must be restored",
+      );
+      assert.ok(
+        appLoginAfter === savedAppLoginVerifier,
+        "the application-login credential state was modified by the suite and must be restored",
+      );
+    }
+  } finally {
+    // Always close the bootstrap pool, even if an equality assertion above
+    // throws — a credential mismatch must surface as a test failure, not as
+    // a leaked connection.
+    await bootstrap?.end().catch(() => {});
   }
-  await bootstrap?.end().catch(() => {});
 });
 
 async function superuser(sql: string, values: unknown[] = []) {
@@ -184,7 +198,7 @@ describe("rewrap worker credential and identity isolation", { skip: !provisioned
     // The real operator principal is accepted. The connection authenticates
     // as the bootstrap superuser and presents `ponte_rewrap_operator` via
     // session-level SET ROLE, so `current_user` is the actual operator
-    // principal — no password is read or mutated.
+    // principal. No plaintext password is read or changed.
     const operatorPool = principalPool(fresh.url, REWRAP_OPERATOR_ROLE);
     try {
       await assertRewrapWorkerIdentity(operatorPool); // resolves, no throw

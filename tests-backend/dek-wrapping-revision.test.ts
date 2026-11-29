@@ -88,9 +88,10 @@ let activeUrl: string | undefined;
 /** Every test-database pool created, so teardown can close them all. */
 const testPools: Pool[] = [];
 /**
- * The operator password verifier before this suite ran. Captured so teardown
- * can prove no test mutated the cluster-wide operator credential. Compared
- * for equality only and never printed.
+ * The operator password verifier (pg_authid.rolpassword) before this suite
+ * ran. Captured so teardown can prove no test mutated the cluster-wide
+ * operator credential. The stored verifier is read for equality comparison
+ * only — never a plaintext password — and is never logged or printed.
  */
 let savedOperatorVerifier: string | null = null;
 
@@ -104,20 +105,26 @@ before(async () => {
 });
 
 after(async () => {
-  if (provisioned) {
-    // Prove no test left a mutated operator credential behind. The verifier
-    // is compared for equality only; a mismatch fails with a message that
-    // does not expose either value.
-    const operatorAfter = await readRolePasswordVerifier(
-      bootstrap,
-      REWRAP_OPERATOR_ROLE,
-    );
-    assert.ok(
-      operatorAfter === savedOperatorVerifier,
-      "the operator credential state was modified by the suite and must be restored",
-    );
+  try {
+    if (provisioned) {
+      // Prove no test left a mutated operator credential behind. The
+      // stored verifier is read for equality comparison only; a mismatch
+      // fails with a message that does not expose either value.
+      const operatorAfter = await readRolePasswordVerifier(
+        bootstrap,
+        REWRAP_OPERATOR_ROLE,
+      );
+      assert.ok(
+        operatorAfter === savedOperatorVerifier,
+        "the operator credential state was modified by the suite and must be restored",
+      );
+    }
+  } finally {
+    // Always close the bootstrap pool, even if the equality assertion
+    // above throws — a credential mismatch must surface as a test failure,
+    // not as a leaked connection.
+    await bootstrap?.end().catch(() => {});
   }
-  await bootstrap?.end().catch(() => {});
 });
 
 /** Runs a statement as the superuser against the active test database. */
@@ -167,8 +174,10 @@ async function provisionedDatabase(prefix: string): Promise<{ name: string; pool
 function operatorPool(): Pool {
   // The connection authenticates as the bootstrap superuser on the active
   // test database and presents `ponte_rewrap_operator` via session-level
-  // SET ROLE. No password is read, set, or restored; the cluster-wide
-  // credential state is preserved by construction.
+  // SET ROLE. No plaintext password is read or changed and no ALTER ROLE
+  // PASSWORD is issued; the cluster-wide credential state is preserved by
+  // construction. The stored verifier is read only for before/after
+  // equality comparison.
   return principalPool(activeUrl!, REWRAP_OPERATOR_ROLE);
 }
 

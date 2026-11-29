@@ -10,9 +10,16 @@
  * as the bootstrap superuser instead: `SET ROLE <role>` makes `current_user`
  * report the target role, so every privilege check, every SECURITY DEFINER
  * EXECUTE check, every `has_function_privilege` evaluation, and every
- * function call runs as that exact role. No password is ever read, set,
- * logged, or restored, so the original credential state — including a NULL
- * password — is preserved by construction.
+ * function call runs as that exact role. `SET ROLE` changes the effective
+ * `current_user` for privilege checking; the bootstrap-authenticated
+ * `session_user` remains unchanged. No plaintext password is read or
+ * changed, and no `ALTER ROLE ... PASSWORD` is ever issued, so the original
+ * credential state — including a NULL password — is preserved by
+ * construction. The stored verifier is read only by `readRolePasswordVerifier`
+ * for before/after equality comparison; it is never logged, printed, or
+ * included in assertion output. These tests verify operator permission
+ * behavior, not the production operator credential's login/authentication
+ * handshake.
  *
  * The role is applied through pg-pool's `onConnect` hook, which runs
  * `SET ROLE` on every NEW connection before the client is handed out. The
@@ -62,9 +69,10 @@ export function principalPool(url: string, role: string): Pool {
 
 /**
  * Reads a role's stored password verifier (or NULL) through a privileged
- * connection. The returned value is for equality comparison only and must
- * never be logged, printed, or included in an assertion message that
- * exposes its contents.
+ * connection. This reads the `pg_authid.rolpassword` value — the stored
+ * verifier, not a plaintext password — solely for before/after equality
+ * comparison. The returned value must never be logged, printed, or included
+ * in an assertion message that exposes its contents.
  */
 export async function readRolePasswordVerifier(
   pool: {
