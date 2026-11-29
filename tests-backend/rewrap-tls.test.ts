@@ -188,6 +188,7 @@ describe("rewrap worker TLS policy", () => {
 
   test("the worker URL resolver still only reads PONTE_REWRAP_DATABASE_URL", () => {
     delete process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
+    const savedWebUrl = process.env.DATABASE_URL;
     process.env.DATABASE_URL = "postgres://some-web@localhost:5432/db";
     assert.throws(
       () => resolveRewrapWorkerDatabaseUrl(),
@@ -200,7 +201,8 @@ describe("rewrap worker TLS policy", () => {
       process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE],
       undefined,
     );
-    delete process.env.DATABASE_URL;
+    if (savedWebUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = savedWebUrl;
   });
 
   test("teardown: restore worker URL env", () => {
