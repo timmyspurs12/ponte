@@ -6,6 +6,7 @@ on:
   push:
     branches:
       - arena/40fa34c0-ponte
+      - arena/stylus-sepolia-activation-preflight
 
 permissions:
   contents: read
@@ -304,8 +305,456 @@ jobs:
           rpc_call eth_getBlockByNumber '["latest",false]' 3
           echo 'All read-only RPC checks passed; chain ID is Arbitrum Sepolia (0x66eee).'
 
-      - name: 4. Run the read-only Stylus compatibility check on the verified container WASM
+      - name: 4a. Install Node.js 22 for offline WASM entrypoint validation
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+
+      - name: 4b. Offline WASM artifact and entrypoint validation (hard failure)
+        id: offline-wasm-validation
+        run: |
+          set -euo pipefail
+          wasm='${{ steps.candidate.outputs.wasm_path }}'
+          [[ -n "$wasm" && "$wasm" == /* && -f "$wasm" ]] || {
+            echo 'Verified absolute candidate WASM path is unavailable.' >&2
+            exit 1
+          }
+          echo 'Offline artifact and entrypoint validation (not a complete replacement for every operation performed by cargo stylus check):'
+          echo '--- WASM binary structure inspection ---'
+          python3 scripts/inspect_wasm.py "$wasm" 2>&1 | tee "$EVIDENCE_DIR/offline-wasm-inspection.txt"
+          echo '--- WASM entrypoint test ---'
+          node scripts/test_wasm_entrypoint.cjs "$wasm" 2>&1 | tee "$EVIDENCE_DIR/offline-wasm-entrypoint.txt"
+          echo 'Offline WASM artifact and entrypoint validation passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+
+      - name: 4c. Validate uint64 comparison and ABI encoding (regression tests)
+        id: uint64-regression
+        run: |
+          set -euo pipefail
+          # Regression validation for the unsigned uint64 comparison and
+          # canonical ABI encoding check used in step 4d (activation-gas
+          # preflight). Bash arithmetic cannot safely compare values in the
+          # full uint64 range, so all comparison uses Python arbitrary-
+          # precision integers.
+          
+          # Canonical uint64 ABI encoding: 32 bytes total.
+          #   First 24 bytes (48 hex chars) must be zero.
+          #   Last 8 bytes (16 hex chars) contain the uint64 value.
+          # Any nonzero upper 192 bits are a noncanonical encoding and are
+          # rejected as malformed RPC data.
+          
+          regression_script="$EVIDENCE_DIR/uint64-regression.py"
+          cat > "$regression_script" <<'PYEOF'
+          import sys
+          
+          THRESHOLD = 30_000_000
+          
+          def canonical_uint64_hex(value):
+              if not (0 <= value <= 0xFFFFFFFFFFFFFFFF):
+                  raise ValueError('value out of uint64 range')
+              return '{:064x}'.format(value)
+          
+          def is_paused(gas_hex, threshold=THRESHOLD):
+              return int(gas_hex, 16) > threshold
+          
+          def validate_canonical_uint64(gas_hex):
+              if len(gas_hex) != 64:
+                  raise ValueError('expected 64 hex chars, got {}'.format(len(gas_hex)))
+              if not all(c in '0123456789abcdefABCDEF' for c in gas_hex):
+                  raise ValueError('invalid hex characters')
+              upper = gas_hex[:48]
+              if any(c != '0' for c in upper):
+                  raise ValueError('noncanonical: upper 192 bits not zero')
+              return int(gas_hex, 16)
+
+          def validate_result_format(result_str):
+              # The activationGas() result must match exactly
+              # ^0x[0-9a-fA-F]{64}$ before the prefix is removed.
+              if not result_str.startswith('0x'):
+                  raise ValueError('missing 0x prefix')
+              hex_part = result_str[2:]
+              if len(hex_part) != 64:
+                  raise ValueError('expected 64 hex chars after 0x, got {}'.format(len(hex_part)))
+              if not all(c in '0123456789abcdefABCDEF' for c in hex_part):
+                  raise ValueError('invalid hex characters after 0x prefix')
+              return hex_part
+          
+          cases = [
+              (canonical_uint64_hex(0), False, 'zero'),
+              (canonical_uint64_hex(30_000_000), False, 'threshold - not paused (strictly greater than)'),
+              (canonical_uint64_hex(30_000_001), True, 'threshold + 1 - paused'),
+              (canonical_uint64_hex(9_223_372_036_854_775_808), True, 'above signed int64 max'),
+              (canonical_uint64_hex(18_446_744_073_709_551_615), True, 'u64::MAX - paused'),
+          ]
+          
+          for hex_val, expected, desc in cases:
+              actual = is_paused(hex_val)
+              if actual != expected:
+                  print('FAIL: {}: expected paused={}, got {}'.format(desc, expected, actual))
+                  sys.exit(1)
+              print('OK: {}: paused={}'.format(desc, actual))
+          
+          noncanonical = [
+              ('0' * 47 + '1' + '0' * 16, 'nonzero bit in upper 192'),
+              ('f' * 48 + '0' * 16, 'all-ones upper 192 bits, zero lower'),
+              ('0' * 63, 'wrong length (63 hex chars)'),
+              ('0' * 65, 'wrong length (65 hex chars)'),
+              ('0' * 62 + 'zz', 'invalid hex characters'),
+          ]
+
+          for bad_hex, desc in noncanonical:
+              try:
+                  validate_canonical_uint64(bad_hex)
+                  print('FAIL: {}: expected rejection but was accepted'.format(desc))
+                  sys.exit(1)
+              except ValueError as e:
+                  print('OK: {}: correctly rejected ({})'.format(desc, e))
+
+          # Format validation: activationGas() result must match ^0x[0-9a-fA-F]{64}$.
+          malformed_results = [
+              ('0' * 64, 'missing 0x prefix'),
+              ('0x' + '0' * 62, 'wrong length after prefix (62 hex chars)'),
+              ('0x' + '0' * 64 + '00', 'wrong length after prefix (66 hex chars)'),
+              ('0x' + '0' * 62 + 'zz', 'invalid hex characters after prefix'),
+              ('0X' + '0' * 64, 'uppercase 0X prefix rejected'),
+              ('0x', 'empty hex after prefix'),
+          ]
+
+          for bad_result, desc in malformed_results:
+              try:
+                  validate_result_format(bad_result)
+                  print('FAIL: {}: expected rejection but was accepted'.format(desc))
+                  sys.exit(1)
+              except ValueError as e:
+                  print('OK: {}: correctly rejected ({})'.format(desc, e))
+
+          # Valid format results pass through
+          for hex_val, expected, desc in cases:
+              valid_result = '0x' + hex_val
+              parsed = validate_result_format(valid_result)
+              assert parsed == hex_val
+              print('OK: format validation accepted {} (result={})'.format(desc, valid_result))
+          
+          for hex_val, expected, desc in cases:
+              val = validate_canonical_uint64(hex_val)
+              assert val == int(hex_val, 16)
+              print('OK: canonical validation accepted {} (value={})'.format(desc, val))
+          
+          print('All uint64 regression tests passed.')
+          PYEOF
+          
+          python3 "$regression_script" 2>&1 | tee "$EVIDENCE_DIR/uint64-regression.txt"
+          echo 'uint64 comparison and ABI encoding regression tests passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+      - name: 4c-bis. Validate RPC response normalization (regression tests)
+        id: rpc-normalization-regression
+        run: |
+          set -euo pipefail
+          # Regression validation for the JSON-RPC response normalization used in
+          # step 4d. Tests execute the ACTUAL jq expressions from step 4d —
+          # no Python reinterpretation of jq semantics.
+          #
+          # Normalization expression: $body[0] + {http_status: ($status | tonumber)}
+          # Validation predicate:   .jsonrpc == "2.0" and .id == $id and has("result") and (has("error") | not)
+
+          norm_dir="$EVIDENCE_DIR/rpc-norm-tests"
+          mkdir -p "$norm_dir"
+
+          # normalize_response: run the exact normalization jq expression from step 4d.
+          # $1 = input JSON file, $2 = HTTP status string, $3 = output file
+          normalize_response() {
+            local input_file="$1" status="$2" output_file="$3"
+            jq -n --argjson id 1 --arg status "$status" \
+              --slurpfile body "$input_file" \
+              '$body[0] + {http_status: ($status | tonumber)}' \
+              > "$output_file"
+          }
+
+          # rpc_predicate: run the exact rpc_validate jq predicate from step 4d.
+          # Returns 0 (accept) or non-zero (reject).
+          # $1 = normalized file, $2 = expected id
+          rpc_predicate() {
+            local norm_file="$1" expected_id="$2"
+            jq -e --argjson id "$expected_id" \
+              '.jsonrpc == "2.0" and .id == $id and has("result") and (has("error") | not)' \
+              "$norm_file" >/dev/null 2>&1
+          }
+
+          # assert_field: assert a jq field equals an expected raw value.
+          # $1 = file, $2 = jq filter, $3 = expected raw output
+          assert_field() {
+            local file="$1" filter="$2" expected="$3"
+            local actual
+            actual=$(jq -r "$filter" "$file")
+            [[ "$actual" == "$expected" ]] || {
+              echo "FAIL: field $filter = $actual, expected $expected" >&2
+              return 1
+            }
+            echo "OK: $filter = $actual"
+          }
+
+          # --- Test 1: Valid JSON-RPC response ---
+          jq -n '{jsonrpc:"2.0", id:1, result:"0x66eee"}' > "$norm_dir/t1-valid.json"
+          normalize_response "$norm_dir/t1-valid.json" 200 "$norm_dir/t1-valid.normalized.json"
+          assert_field "$norm_dir/t1-valid.normalized.json" '.jsonrpc' '2.0'
+          assert_field "$norm_dir/t1-valid.normalized.json" '.id' '1'
+          assert_field "$norm_dir/t1-valid.normalized.json" '.result' '0x66eee'
+          assert_field "$norm_dir/t1-valid.normalized.json" '.http_status' '200'
+          if rpc_predicate "$norm_dir/t1-valid.normalized.json" 1; then
+            echo 'OK: valid response accepted by rpc_validate predicate'
+          else
+            echo 'FAIL: valid response rejected by rpc_validate predicate' >&2
+            exit 1
+          fi
+
+          # --- Test 2: Explicit error: null ---
+          jq -n '{jsonrpc:"2.0", id:1, result:"0x66eee", error:null}' > "$norm_dir/t2-null.json"
+          normalize_response "$norm_dir/t2-null.json" 200 "$norm_dir/t2-null.normalized.json"
+          if jq -e 'has("error")' "$norm_dir/t2-null.normalized.json" >/dev/null 2>&1; then
+            echo 'OK: error field survives normalization (error: null)'
+          else
+            echo 'FAIL: error: null lost during normalization' >&2
+            exit 1
+          fi
+          assert_field "$norm_dir/t2-null.normalized.json" '.http_status' '200'
+          if rpc_predicate "$norm_dir/t2-null.normalized.json" 1; then
+            echo 'FAIL: error: null should be rejected by rpc_validate predicate' >&2
+            exit 1
+          else
+            echo 'OK: error: null rejected by rpc_validate predicate'
+          fi
+
+          # --- Test 3: Non-null error object ---
+          jq -n '{jsonrpc:"2.0", id:1, result:null, error:{code:-32601, message:"Method not found"}}' > "$norm_dir/t3-error.json"
+          normalize_response "$norm_dir/t3-error.json" 200 "$norm_dir/t3-error.normalized.json"
+          assert_field "$norm_dir/t3-error.normalized.json" '.error.code' '-32601'
+          assert_field "$norm_dir/t3-error.normalized.json" '.error.message' 'Method not found'
+          if rpc_predicate "$norm_dir/t3-error.normalized.json" 1; then
+            echo 'FAIL: error object should be rejected by rpc_validate predicate' >&2
+            exit 1
+          else
+            echo 'OK: error object rejected by rpc_validate predicate'
+          fi
+
+          # --- Test 4: Additional nested fields survive normalization ---
+          jq -n '{jsonrpc:"2.0", id:2, result:"0x1234", extra_field:"custom_value", nested:{a:1, b:{c:2}}}' > "$norm_dir/t4-extra.json"
+          normalize_response "$norm_dir/t4-extra.json" 200 "$norm_dir/t4-extra.normalized.json"
+          assert_field "$norm_dir/t4-extra.normalized.json" '.extra_field' 'custom_value'
+          assert_field "$norm_dir/t4-extra.normalized.json" '.nested.a' '1'
+          assert_field "$norm_dir/t4-extra.normalized.json" '.nested.b.c' '2'
+          if rpc_predicate "$norm_dir/t4-extra.normalized.json" 2; then
+            echo 'OK: response with extra nested fields accepted by rpc_validate predicate'
+          else
+            echo 'FAIL: response with extra nested fields rejected' >&2
+            exit 1
+          fi
+
+          # --- Test 5: Malformed JSON — normalization must fail closed ---
+          printf '%s' '{"jsonrpc":"2.0","id":1,"result":' > "$norm_dir/t5-malformed.json"
+          if normalize_response "$norm_dir/t5-malformed.json" 200 "$norm_dir/t5-malformed.normalized.json" 2>"$norm_dir/t5-error.txt"; then
+            echo 'FAIL: malformed JSON should cause normalization to fail closed' >&2
+            exit 1
+          else
+            echo 'OK: malformed JSON causes normalization to fail closed'
+          fi
+
+          echo 'All RPC normalization regression tests passed.'
+          echo 'RPC response normalization regression tests passed.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+
+      - name: 4d. Activation-gas preflight against Arbitrum Sepolia RPC
+        id: activation-gas-preflight
+        run: |
+          set -euo pipefail
+          # ArbWasm precompile address: 0x0000000000000000000000000000000000000071
+          #   Source: stylus-tools/src/precompiles.rs (ARB_WASM constant)
+          # activationGas() function:
+          #   signature: activationGas() external view returns (uint64 gas)
+          #   selector:  0x2278c278  (keccak256("activationGas()"))
+          #   Source: stylus-tools/precompiles/ArbWasm.sol
+          # Pause threshold: PAUSED_ACTIVATION_GAS = 30_000_000
+          #   Source: stylus-tools/src/core/activation.rs
+          # All paths above are from pinned SDK commit 76f8b055ec0bf421edd542b164dc2917c9e4e0bd
+          ARB_WASM_ADDRESS="0x0000000000000000000000000000000000000071"
+          ACTIVATION_GAS_SELECTOR="0x2278c278"
+          PAUSED_THRESHOLD="30000000"
+          preflight_dir="$EVIDENCE_DIR/activation-gas-preflight"
+          mkdir -p "$preflight_dir"
+
+          # Hardened JSON-RPC helper: validates HTTP status, jsonrpc version,
+          # exact request ID, typed result, and rejects any error field.
+          # Transport errors, malformed JSON, and unexpected responses are
+          # hard failures — never classified as a chain pause.
+          rpc_validate() {
+            local response_file="$1" expected_id="$2" expected_type="$3" label="$4"
+
+            local http_status
+            http_status=$(jq -r '.http_status // "missing"' "$response_file" 2>/dev/null || echo "invalid")
+            if [[ ! "$http_status" =~ ^2[0-9][0-9]$ ]]; then
+              echo "$label: HTTP status is not 2xx ($http_status); see retained response." >&2
+              return 1
+            fi
+
+            if ! jq -e --argjson id "$expected_id" \
+              '.jsonrpc == "2.0" and .id == $id and has("result") and (has("error") | not)' \
+              "$response_file" >/dev/null 2>&1; then
+              echo "$label: Invalid or failed JSON-RPC response." >&2
+              cat "$response_file" >&2
+              return 1
+            fi
+
+            if ! jq -e ".result | type == \"$expected_type\"" "$response_file" >/dev/null 2>&1; then
+              echo "$label: result is not of expected type $expected_type." >&2
+              return 1
+            fi
+
+            return 0
+          }
+
+          # --- Chain-ID re-verification (same official endpoint) ---
+          chain_id_request='{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
+          echo "$chain_id_request" > "$preflight_dir/chain-id-request.json"
+          chain_id_response="$preflight_dir/chain-id-response.json"
+
+          curl --silent --show-error --noproxy '*' --connect-timeout 15 --max-time 30 \
+            --request POST \
+            --header 'Content-Type: application/json' \
+            --header 'Accept: application/json' \
+            --data-binary "$chain_id_request" \
+            --dump-header "$preflight_dir/chain-id-headers.txt" \
+            --output "$chain_id_response" \
+            --write-out '%{http_code}' \
+            "$RPC_ENDPOINT" > "$preflight_dir/chain-id-http-status.txt" 2> "$preflight_dir/chain-id-curl-error.txt" || {
+            echo 'Activation-gas preflight chain-ID request failed (curl error).' >&2
+            echo 'Do not classify an RPC failure as a chain pause.' >&2
+            cat "$preflight_dir/chain-id-curl-error.txt" >&2
+            exit 1
+          }
+
+          # Embed HTTP status into the response JSON for the validator.
+          # Merge the entire original JSON-RPC response object with the
+          # HTTP status metadata; all original fields (including an
+          # explicitly present error field, including error: null) are
+          # preserved. rpc_validate rejects any response containing
+          # an error field.
+          jq -n --argjson id 1 --arg status "$(cat "$preflight_dir/chain-id-http-status.txt")" \
+            --slurpfile body "$chain_id_response" \
+            '$body[0] + {http_status: ($status | tonumber)}' \
+            > "$chain_id_response.validated"
+          mv "$chain_id_response.validated" "$chain_id_response"
+
+          rpc_validate "$chain_id_response" 1 "string" "chain-ID"
+          chain_id=$(jq -r '.result' "$chain_id_response")
+          [[ "$chain_id" == "0x66eee" ]] || {
+            echo "Unexpected chain ID '$chain_id' during activation-gas preflight; expected 0x66eee." >&2
+            exit 1
+          }
+          echo "Confirmed Arbitrum Sepolia chain ID during preflight: $chain_id" | tee "$preflight_dir/chain-id-result.txt"
+
+          # --- Read-only eth_call to ArbWasm.activationGas() ---
+          call_request=$(jq -cn \
+            --arg to "$ARB_WASM_ADDRESS" \
+            --arg data "$ACTIVATION_GAS_SELECTOR" \
+            '{jsonrpc:"2.0", id:2, method:"eth_call", params:[{to:$to, data:$data}, "latest"]}')
+          echo "$call_request" > "$preflight_dir/activation-gas-request.json"
+          call_response="$preflight_dir/activation-gas-response.json"
+
+          curl --silent --show-error --noproxy '*' --connect-timeout 15 --max-time 30 \
+            --request POST \
+            --header 'Content-Type: application/json' \
+            --header 'Accept: application/json' \
+            --data-binary "$call_request" \
+            --dump-header "$preflight_dir/activation-gas-headers.txt" \
+            --output "$call_response" \
+            --write-out '%{http_code}' \
+            "$RPC_ENDPOINT" > "$preflight_dir/activation-gas-http-status.txt" 2> "$preflight_dir/activation-gas-curl-error.txt" || {
+            echo 'Activation-gas preflight RPC call failed (curl error).' >&2
+            echo 'Do not classify an RPC failure as a chain pause.' >&2
+            cat "$preflight_dir/activation-gas-curl-error.txt" >&2
+            exit 1
+          }
+
+          # Embed HTTP status into the response JSON for the validator.
+          # Merge the entire original JSON-RPC response object with the
+          # HTTP status metadata; all original fields (including an
+          # explicitly present error field, including error: null) are
+          # preserved. rpc_validate rejects any response containing
+          # an error field.
+          jq -n --argjson id 2 --arg status "$(cat "$preflight_dir/activation-gas-http-status.txt")" \
+            --slurpfile body "$call_response" \
+            '$body[0] + {http_status: ($status | tonumber)}' \
+            > "$call_response.validated"
+          mv "$call_response.validated" "$call_response"
+
+          rpc_validate "$call_response" 2 "string" "activationGas"
+
+          # Validate the activationGas() result format before stripping the
+          # 0x prefix. The result must match exactly ^0x[0-9a-fA-F]{64}$;
+          # missing prefix, wrong length, or invalid characters fail closed.
+          gas_result=$(jq -r '.result' "$call_response")
+          [[ "$gas_result" =~ ^0x[0-9a-fA-F]{64}$ ]] || {
+            echo "Malformed activationGas() result: '$gas_result' does not match ^0x[0-9a-fA-F]{64}$." >&2
+            cat "$call_response" >&2
+            exit 1
+          }
+
+          # Validate canonical uint64 ABI encoding using Python arbitrary-precision.
+          # The eth_call result is a 32-byte hex string. The first 24 bytes
+          # (48 hex chars) must be zero; the final 8 bytes (16 hex chars)
+          # contain the uint64 value. Noncanonical encodings are rejected.
+          gas_hex="${gas_result#0x}"
+          python_script="$preflight_dir/uint64-validate.py"
+          cat > "$python_script" <<'PYEOF'
+          import sys
+          
+          THRESHOLD = 30_000_000
+          gas_hex = sys.argv[1]
+          
+          if len(gas_hex) != 64:
+              print(f'FAIL: expected 64 hex chars (32 bytes), got {len(gas_hex)}', file=sys.stderr)
+              sys.exit(1)
+          if not all(c in '0123456789abcdefABCDEF' for c in gas_hex):
+              print(f'FAIL: invalid hex characters in \'{gas_hex}\'', file=sys.stderr)
+              sys.exit(1)
+          upper = gas_hex[:48]
+          if any(c != '0' for c in upper):
+              print(f'FAIL: noncanonical uint64 ABI encoding: upper 192 bits not zero', file=sys.stderr)
+              sys.exit(1)
+          gas_dec = int(gas_hex, 16)
+          paused = gas_dec > THRESHOLD
+          print(f'{gas_dec}|{paused}')
+          PYEOF
+          
+          gas_dec_and_paused=$(python3 "$python_script" "$gas_hex") || {
+            echo 'Malformed activationGas() result: canonical uint64 ABI encoding validation failed.' >&2
+            cat "$call_response" >&2
+            exit 1
+          }
+          gas_dec="${gas_dec_and_paused%%|*}"
+          paused="${gas_dec_and_paused##*|}"
+          {
+            printf 'arb_wasm_precompile=%s\n' "$ARB_WASM_ADDRESS"
+            printf 'function=activationGas()\n'
+            printf 'function_selector=%s\n' "$ACTIVATION_GAS_SELECTOR"
+            printf 'return_type=uint64\n'
+            printf 'sdk_threshold=%s\n' "$PAUSED_THRESHOLD"
+            printf 'observed_activation_gas=%s\n' "$gas_dec"
+            printf 'observed_activation_gas_hex=0x%s\n' "$gas_hex"
+            printf 'chain_id=%s\n' "$chain_id"
+            printf 'paused=%s\n' "$paused"
+          } | tee "$preflight_dir/activation-gas-result.txt"
+
+          if [[ "$paused" == "True" ]]; then
+            echo 'BLOCKED_BY_CHAIN_CONFIGURATION: activation gas '"$gas_dec"' exceeds threshold '"$PAUSED_THRESHOLD"'.' | tee -a "$preflight_dir/activation-gas-result.txt"
+            echo 'On-chain Stylus compatibility was NOT tested.' | tee -a "$preflight_dir/activation-gas-result.txt"
+            echo "paused=true" >> "$GITHUB_OUTPUT"
+            echo "observed_activation_gas=$gas_dec" >> "$GITHUB_OUTPUT"
+          else
+            echo 'Activation gas '"$gas_dec"' is within threshold '"$PAUSED_THRESHOLD"'; proceeding with cargo stylus check.' | tee -a "$preflight_dir/activation-gas-result.txt"
+            echo "paused=false" >> "$GITHUB_OUTPUT"
+            echo "observed_activation_gas=$gas_dec" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 4e. Run cargo stylus check (skipped when chain activations are paused)
         id: stylus-check
+        if: steps.activation-gas-preflight.outputs.paused != 'true'
         run: |
           set -euo pipefail
           wasm='${{ steps.candidate.outputs.wasm_path }}'
@@ -317,8 +766,58 @@ jobs:
             "$RPC_ENDPOINT" "$wasm" | tee "$EVIDENCE_DIR/stylus-check-command.txt"
           cargo stylus check --endpoint "$RPC_ENDPOINT" --wasm-file "$wasm" \
             2>&1 | tee "$EVIDENCE_DIR/stylus-check.log"
-          echo 'Stylus compatibility check completed successfully.' \
-            | tee "$EVIDENCE_DIR/stylus-check-result.txt"
+          echo 'Stylus compatibility check completed successfully.' | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
+
+      - name: 4f. Activation feasibility summary
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+
+          # Map GitHub Actions step outcomes to human-readable labels.
+          offline_outcome="${{ steps.offline-wasm-validation.outcome }}"
+          preflight_outcome="${{ steps.activation-gas-preflight.outcome }}"
+          stylus_outcome="${{ steps.stylus-check.outcome }}"
+
+          paused="${{ steps.activation-gas-preflight.outputs.paused }}"
+          observed_gas="${{ steps.activation-gas-preflight.outputs.observed_activation_gas }}"
+
+          map_outcome() {
+            local outcome="$1"
+            case "$outcome" in
+              success) echo "PASSED" ;;
+              failure) echo "FAILED" ;;
+              skipped) echo "SKIPPED" ;;
+              *) echo "NOT REACHED" ;;
+            esac
+          }
+
+          offline_status=$(map_outcome "$offline_outcome")
+          preflight_status=$(map_outcome "$preflight_outcome")
+          stylus_status=$(map_outcome "$stylus_outcome")
+
+          {
+            echo "=== Activation feasibility summary ==="
+            echo "Offline WASM artifact and entrypoint validation: ${offline_status}"
+            echo "Activation-gas preflight: ${preflight_status}"
+            if [[ -n "$observed_gas" ]]; then
+              echo "Activation-gas preflight observed value: $observed_gas"
+            else
+              echo "Activation-gas preflight observed value: unavailable"
+            fi
+            echo "SDK pause threshold: 30000000"
+            if [[ "$paused" == "true" ]]; then
+              echo "Chain activation status: PAUSED (BLOCKED_BY_CHAIN_CONFIGURATION)"
+              echo "cargo stylus check: ${stylus_status}"
+              echo "On-chain compatibility was NOT tested."
+            elif [[ -n "$paused" ]]; then
+              echo "Chain activation status: NOT PAUSED"
+              echo "cargo stylus check: ${stylus_status}"
+            else
+              echo "Chain activation status: preflight did not complete"
+              echo "cargo stylus check: ${stylus_status}"
+            fi
+            echo "=== End summary ==="
+          } | tee -a "$EVIDENCE_DIR/stylus-check-result.txt"
 
       - name: Upload logs and verification evidence
         if: ${{ always() }}
