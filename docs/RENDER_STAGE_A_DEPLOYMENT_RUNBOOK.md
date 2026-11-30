@@ -888,27 +888,82 @@ What each run does:
 
 Phase 1 creates `ponte_app_login` with the `LOGIN` attribute but **no
 password** — role creation never embeds a password in SQL, a log, a workflow
-argument, or a commit. The password is an owner-operated step that runs
-**after** `provision-roles-phase-1` and **before** the service first starts
-with the pooled URL:
+argument, or a commit.
 
-1. In the **Neon Console → Roles** page for the project's branch, select
-   `ponte_app_login` and choose **Reset password**. Neon generates a new
-   password and shows it in a confirmation modal — this is the supported
-   password-reset mechanism and takes effect immediately (the previous value,
-   including "none", stops working on the next connection attempt). The reset
-   is **branch-scoped**: run it on the exact branch the workflow operates on.
-   The same reset is available from the Neon CLI/API if the console is not the
-   approved channel.
-2. Copy the generated password **only** into the approved secret manager, and
-   from there into the Render `DATABASE_URL` secret (the pooled connection
-   string). Never paste it into a workflow argument, a repository variable, a
-   log, a shell history, a SQL literal, or a commit.
-3. If a policy-mandated custom value is required instead of a generated one,
-   the supported SQL route is a one-time
-   `ALTER ROLE ponte_app_login WITH PASSWORD '<new-value>'` executed as
-   `neondb_owner` on the direct connection — still never committed or echoed
-   into workflow logs.
+**Verified blocker (Phase 1.3.13).** The Console/CLI/API password-reset
+operation does **not** support a SQL-created role whose password is NULL:
+
+- Neon's first-party SDK states it directly — "The API refuses to reset the
+  password of a role that has none" — in
+  `neondatabase/neon-pkgs`, `packages/sdk/src/neon/resources/role-access.ts`.
+- The failure is reproduced in the open provider issues
+  [neondatabase/neon#12984](https://github.com/neondatabase/neon/issues/12984)
+  and [neondatabase/neon#12986](https://github.com/neondatabase/neon/issues/12986):
+  Console **Reset password** returns `cannot update password for role without
+  password`, and a plaintext `ALTER ROLE ... WITH PASSWORD` executed on the
+  existing role fails at `COMMIT` with SQLSTATE `XX000` (the DDL forwarding to
+  the control plane rejects it; the password stays NULL). Neither issue has a
+  provider resolution as of this writing.
+
+The previous version of this section assumed Console reset would work for the
+SQL-created role. **That assumption is incorrect** and is corrected here; no
+supported method initializes the first password of the existing passwordless
+role in place.
+
+**The supported pattern.** For a least-privilege login role, Neon's own SDK
+documents and implements this sequence (first-party, `roles.ts` /
+`role-access.ts` in the same repository):
+
+1. Create the role **NOLOGIN** with a one-time bootstrap password in SQL:
+   `CREATE ROLE <name> NOLOGIN PASSWORD '<bootstrap>'`. The bootstrap value
+   is a random alphanumeric string (the SDK uses 32 random bytes as hex);
+   `CREATE ROLE` cannot take a bind parameter.
+2. Reset the password through the API/Console. Because the role now has a
+   password, the reset succeeds; Neon generates and stores its own value and
+   shows it once.
+3. Enable login **only after** the reset: `ALTER ROLE <name> LOGIN`. Per the
+   SDK, login is enabled only once the compute has applied Neon's password,
+   so **the bootstrap value never works as a credential, even while the
+   reset is in flight**.
+
+**Secret-handling boundary (documented by the SDK, not invented here).** The
+bootstrap value is temporary, is never a functional credential while the role
+is NOLOGIN, and **may be recorded by Neon statement logging**. The final
+credential is the Neon-generated value from the reset; store it **only** in
+the approved secret manager, and from there into the Render `DATABASE_URL`
+secret (the pooled connection string). Never commit, echo, or paste any
+password into a workflow argument, a repository variable, a log, a shell
+history, or a SQL literal beyond the documented bootstrap step.
+
+**Applying this to `ponte_app_login`.** The role already exists passwordless,
+and no supported method initializes its first password in place. The safe
+supported route is therefore to provision it through the SDK pattern above:
+create the role with the same name `ponte_app_login` (NOLOGIN + bootstrap
+password), reset through the API/Console, then
+`ALTER ROLE ponte_app_login LOGIN`, and let `provision-roles-phase-2` re-apply
+the exact application privileges. This changes the role's OID but preserves
+the name, the `LOGIN` attribute, the hardened attribute set
+(NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS), the
+absence of `neon_superuser` membership, and the Phase 2 grant matrix. The
+alternative — leaving the role passwordless until the provider resolves
+neondatabase/neon#12984 — is safe but leaves the application unable to
+connect, so it is only acceptable if the deployment can wait.
+
+Do **not** substitute a Console/API-created role: those roles join
+`neon_superuser` (CREATEDB, CREATEROLE, BYPASSRLS, REPLICATION) and there is
+no provider-documented guarantee that the membership stays revoked after
+demotion.
+
+**Read-only verification after the sequence** (as `neondb_owner`, direct
+connection, `sslmode=verify-full`):
+
+1. `SELECT rolname, rolcanlogin, rolpassword IS NOT NULL AS has_password
+   FROM pg_authid WHERE rolname = 'ponte_app_login';` — expect
+   `ponte_app_login | true | true`.
+2. Confirm the hardened attributes and the absence of memberships: no
+   `neon_superuser` parent, and exactly the Phase 2 grant set.
+3. Remember the reset is **branch-scoped**: it applies only to the branch it
+   ran on; child branches keep the previous value until reset on each.
 
 Roles created through the Neon console/CLI/API are granted `neon_superuser`
 membership; roles created with **SQL** (which is how Phase 1 creates them)
@@ -1033,7 +1088,7 @@ provider performance claim is made.**
 | `npx eslint .` | clean |
 | Prettier (`src`, `tests`, `playwright.config.ts`) | clean |
 | Production build | exit 0, all routes dynamic |
-| Backend suite (`npm run test:backend`) | 313 pass, 0 fail |
+| Backend suite (`npm run test:backend`) | 318 pass, 0 fail |
 | Evidence suite (`npm run test:evidence`) | 317 pass, 2 fail (2 pre-existing on baseline `ffa26a6`, unrelated to this phase) |
 | Migration integration (`npm run test:migrations`) | pass |
 | Browser suite (`npm test`) | 22 pass, 0 fail |
@@ -1065,6 +1120,20 @@ New automated coverage in this phase:
 
 Case counts above reflect the current `main`; the files have grown since
 Phase 1.3.9.
+
+**Phase 1.3.13 (Neon role password investigation).** Source-grounded
+verification of the `ponte_app_login` first-password question against the
+official Neon role-management documentation, Neon's first-party SDK
+(`neondatabase/neon-pkgs`, `role-access.ts` / `roles.ts`), and the open
+provider issues neondatabase/neon#12984 and #12986. No Neon project was
+touched: no reset, no `ALTER ROLE`, no role creation, no workflow dispatch.
+The finding — the Console/CLI/API reset refuses a SQL-created role with a
+NULL password, and the supported least-privilege login-role pattern is the
+SDK's NOLOGIN + bootstrap-password → API reset → `LOGIN` sequence — is
+documented in §20a, which supersedes the earlier Console-reset assumption.
+New automated coverage: `tests-backend/runbook-neon-role-password.test.ts`
+structurally asserts that §20a documents the blocker, the supported sequence,
+the secret-handling boundary, and the read-only verification steps.
 
 Local measurements taken against the disposable PostgreSQL 18.6 instance (these
 are **local** measurements, not provider measurements):
