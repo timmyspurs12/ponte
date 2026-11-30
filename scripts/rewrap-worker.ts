@@ -67,7 +67,17 @@ const CONNECTION_TIMEOUT_MS = Number(
 const STATEMENT_TIMEOUT_MS = Number(
   process.env.PONTE_REWRAP_STATEMENT_TIMEOUT_MS ?? 120_000,
 );
-/** Bounded drain for the in-flight record after a shutdown signal. */
+/**
+ * Bounded drain for the in-flight record after a shutdown signal.
+ *
+ * This bounds ONLY the batch's wait for the in-flight record to settle — not
+ * the complete process shutdown. After the batch resolves, this process still
+ * runs `pool.end()` in its `finally` block, and any operation still in flight
+ * when the drain expired is NOT cancelled and continues to completion in the
+ * background. Total process-exit time is therefore the drain wait PLUS
+ * `pool.end()` PLUS any un-cancelled in-flight operation settling — NOT
+ * `DRAIN_TIMEOUT_MS` alone. No strict process-exit deadline is claimed.
+ */
 const DRAIN_TIMEOUT_MS = Number(
   process.env.PONTE_REWRAP_DRAIN_TIMEOUT_MS ?? 30_000,
 );
@@ -76,6 +86,7 @@ const DRAIN_TIMEOUT_MS = Number(
 const realTimer: RewrapTimer = {
   now: () => Date.now(),
   setTimeout: (handler, timeoutMs) => setTimeout(handler, timeoutMs),
+  clearTimeout: (handle) => clearTimeout(handle),
 };
 
 async function main(): Promise<void> {
