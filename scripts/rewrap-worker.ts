@@ -26,6 +26,10 @@
  *   in-flight operation is never cancelled — its outcome is reported honestly
  *   (`succeeded` / `failed` / `timeout` with an unknown outcome), never a false
  *   "cancelled" claim.
+ * - The signal handlers are removed as soon as batch processing finishes (and
+ *   on every startup/error cleanup path), so a signal arriving while the CLI
+ *   awaits `pool.end()` cannot schedule a new drain timer after the batch has
+ *   already cleared its own.
  * - A record failure is isolated: the batch records `failed` and continues to
  *   the next record.
  * - The process exit code reflects the real batch outcome (0 only when every
@@ -52,6 +56,7 @@ import {
   type RewrapRecordStatus,
   type RewrapTimer,
 } from "../src/server/rewrap/lifecycle";
+import { registerShutdownSignals } from "../src/server/rewrap/shutdown-signals";
 
 /**
  * Bounded-execution tunables. These only make the worker *fail fast* on a
@@ -136,28 +141,21 @@ async function main(): Promise<void> {
   });
 
   const shutdown = new RewrapShutdownController(realTimer, DRAIN_TIMEOUT_MS);
-  let signalsRegistered = false;
-  const registerShutdownSignals = (): void => {
-    if (signalsRegistered) {
-      return;
-    }
-    signalsRegistered = true;
-    // Cooperative, non-default handlers: request a drain instead of dying
-    // mid-record and leaving an in-flight COMMIT ambiguous. The handler never
-    // calls process.exit; the batch's bounded drain decides when to stop.
-    for (const signal of ["SIGTERM", "SIGINT"] as const) {
-      process.once(signal, () => {
-        shutdown.request();
-        console.error(
-          `rewrap-worker: ${signal} received; draining the in-flight record and stopping`,
-        );
-      });
-    }
-  };
+  // Cooperative, non-default handlers: request a drain instead of dying
+  // mid-record and leaving an in-flight COMMIT ambiguous. The handler never
+  // calls process.exit; the batch's bounded drain decides when to stop. The
+  // registration returns an idempotent cleanup function; it is invoked on
+  // every exit path (below) so the handlers are removed once batch processing
+  // finishes and cannot schedule a new drain timer during the `pool.end()`
+  // cleanup in the `finally` block.
+  const removeShutdownSignals = registerShutdownSignals((signal) => {
+    shutdown.request();
+    console.error(
+      `rewrap-worker: ${signal} received; draining the in-flight record and stopping`,
+    );
+  });
 
   try {
-    registerShutdownSignals();
-
     // Startup identity gate: the whole privilege boundary of the worker.
     await assertRewrapWorkerIdentity(pool);
     const rewrapper = createRewrapWorkerDekRewrapper();
@@ -182,6 +180,13 @@ async function main(): Promise<void> {
       processRecord,
     });
 
+    // The batch is done: no further record will race the drain. Remove the
+    // signal handlers immediately, before any remaining CLI work (outcome
+    // printing, exit-code assignment) or the `pool.end()` cleanup, so a
+    // signal arriving after this point cannot call `shutdown.request()` and
+    // schedule a new drain timer that nothing would clear.
+    removeShutdownSignals();
+
     for (const outcome of batch.outcomes) {
       console.log(`rewrap ${outcome.evidenceRecordId}: ${outcome.status}`);
     }
@@ -189,6 +194,7 @@ async function main(): Promise<void> {
 
     process.exitCode = rewrapBatchExitCode(batch);
   } catch (error) {
+    removeShutdownSignals();
     if (error instanceof RewrapWorkerError) {
       console.error(`Rewrap worker failed: ${error.message}`);
       process.exitCode = 1;
@@ -197,6 +203,10 @@ async function main(): Promise<void> {
     console.error("Rewrap worker failed with an unexpected error.");
     process.exitCode = 1;
   } finally {
+    // Idempotent: safe to call again after the normal and error paths above.
+    // Must happen BEFORE `pool.end()` so a signal during connection cleanup
+    // cannot schedule a new drain timer.
+    removeShutdownSignals();
     await pool.end().catch(() => {});
   }
 }
