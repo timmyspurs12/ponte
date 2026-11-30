@@ -38,6 +38,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import { safePool } from "./helpers/safe-pool";
 import { applyMigrations } from "../scripts/migrate";
 import {
   APP_LOGIN_ROLE,
@@ -76,7 +77,10 @@ let savedAppLoginVerifier: string | null = null;
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = new Pool({ connectionString: bootstrapUrl!, max: 2 });
+  // `safePool` attaches the no-op `error` listener that prevents an
+  // unhandled pool error (a server-terminated idle connection) from
+  // crashing the process asynchronously after the test has ended.
+  bootstrap = safePool({ connectionString: bootstrapUrl!, max: 2 });
   savedWorkerUrl = process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
   savedWebUrl = process.env.DATABASE_URL;
   // Capture the cluster-wide credential state BEFORE any test runs. The
@@ -185,7 +189,7 @@ describe("rewrap worker credential and identity isolation", { skip: !provisioned
   test("worker identity gate accepts ponte_rewrap_operator and rejects the web principal", async () => {
     const fresh = await freshDatabase("identity");
     databases.push(fresh.name);
-    const provisioningPool = new Pool({ connectionString: fresh.url, max: 2 });
+    const provisioningPool = safePool({ connectionString: fresh.url, max: 2 });
     testPools.push(provisioningPool);
     await provisionDatabasePhase1(provisioningPool, {
       allowScratchSchemaCreates: true,

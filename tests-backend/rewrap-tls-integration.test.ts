@@ -29,6 +29,7 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { Pool } from "pg";
+import { safePool } from "./helpers/safe-pool";
 import {
   resolveRewrapWorkerConnectionConfig,
   RewrapWorkerError,
@@ -72,7 +73,7 @@ before(async () => {
   const urlWithCa = `${tlsUrl}&sslrootcert=${encodeURIComponent(caPath)}`;
   const config = resolveRewrapWorkerConnectionConfig(urlWithCa);
 
-  pool = new Pool({
+  pool = safePool({
     ...config,
     max: 1,
     connectionTimeoutMillis: 5000,
@@ -108,7 +109,7 @@ describe("rewrap worker TLS integration", { skip: skipReason }, () => {
     const urlWithoutCa = tlsUrl;
     const config = resolveRewrapWorkerConnectionConfig(urlWithoutCa);
 
-    const badPool = new Pool({
+    const badPool = safePool({
       ...config,
       max: 1,
       connectionTimeoutMillis: 5000,
@@ -138,7 +139,7 @@ describe("rewrap worker TLS integration", { skip: skipReason }, () => {
     // Positive control: the trusted CA plus a hostname present in the
     // certificate SAN succeeds, proving the certificate chain is trusted.
     const validUrl = `${tlsUrl}&sslrootcert=${ca}`;
-    const validPool = new Pool({
+    const validPool = safePool({
       ...resolveRewrapWorkerConnectionConfig(validUrl),
       max: 1,
       connectionTimeoutMillis: 5000,
@@ -157,7 +158,7 @@ describe("rewrap worker TLS integration", { skip: skipReason }, () => {
     // connection independently of chain trust.
     const mismatchUrl =
       tlsUrl.replace("@localhost:", "@127.0.0.1:") + `&sslrootcert=${ca}`;
-    const mismatchPool = new Pool({
+    const mismatchPool = safePool({
       ...resolveRewrapWorkerConnectionConfig(mismatchUrl),
       max: 1,
       connectionTimeoutMillis: 5000,

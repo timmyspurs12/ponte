@@ -47,6 +47,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
+import { safePool } from "./helpers/safe-pool";
 import { applyMigrations } from "../scripts/migrate";
 import {
   APP_ROLE,
@@ -97,7 +98,7 @@ let savedOperatorVerifier: string | null = null;
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = new Pool({ connectionString: bootstrapUrl, max: 2 });
+  bootstrap = safePool({ connectionString: bootstrapUrl, max: 2 });
   savedOperatorVerifier = await readRolePasswordVerifier(
     bootstrap,
     REWRAP_OPERATOR_ROLE,
@@ -146,7 +147,7 @@ async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool
     client.release();
   }
   const url = bootstrapUrl!.replace(/\/[^/]*$/, `/${name}`);
-  return { name, pool: new Pool({ connectionString: url, max: 4 }), url };
+  return { name, pool: safePool({ connectionString: url, max: 4 }), url };
 }
 
 async function dropDatabase(name: string): Promise<void> {

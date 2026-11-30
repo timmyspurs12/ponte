@@ -32,6 +32,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
+import { safePool } from "./helpers/safe-pool";
 import { applyMigrations } from "../scripts/migrate";
 import {
   REWRAP_OPERATOR_ROLE,
@@ -74,7 +75,7 @@ function quoteSqlLiteral(value: string): string {
  * URL is passed to pg directly; it is never logged.
  */
 function createSuperuserPool(connectionString: string): Pool {
-  return new Pool({ connectionString, max: 2 });
+  return safePool({ connectionString, max: 2 });
 }
 
 before(async () => {
@@ -131,7 +132,7 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
       `postgres://${REWRAP_OPERATOR_ROLE}:${encodeURIComponent(ephemeralPassword)}@`,
     );
 
-    operatorPool = new Pool({ connectionString: operatorUrl, max: 2 });
+    operatorPool = safePool({ connectionString: operatorUrl, max: 2 });
 
     // (5) Verify the connection succeeds and reports the correct principal.
     const identityResult = await operatorPool.query(
@@ -191,7 +192,7 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
       `postgres://${REWRAP_OPERATOR_ROLE}:${encodeURIComponent(wrongPassword)}@`,
     );
 
-    const wrongPool = new Pool({ connectionString: wrongUrl, max: 1 });
+    const wrongPool = safePool({ connectionString: wrongUrl, max: 1 });
     try {
       // The query must fail with an authentication error.
       await assert.rejects(
