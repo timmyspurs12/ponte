@@ -45,39 +45,57 @@ private same-region network.
 
 ### Why the 512 MB entry plan is not the recommendation
 
-- **Confirmed measurement:** two clean Node 24.22.1 production builds of this
-  repository peaked at **754,404 KiB and 760,956 KiB** child RSS (about
-  737–743 MiB) on the validation host. A cold build is already larger than
-  512 MB before any strict memory cap, so the $7 `0.5c-512mb` web plan is not a
-  reliable build target. These are host measurements with no cgroup limit, not
-  a Render-capped build.
-- **Confirmed measurement:** a local production `next-server` used about
-  118 MiB RSS after both health probes were requested. This is a single idle
-  process, not a traffic or load benchmark, so it does not by itself prove
-  runtime headroom on a small plan.
-- **Confirmed measurement:** rebuilding an already-populated `.next` directory
-  used about 531 MiB, still above 512 MB.
-- **Estimate, not measurement:** a 512 MB web plan could plausibly serve a
-  lightly used deployment if the build is cached or run elsewhere, but that has
-  not been verified on Render and would rely on undocumented build caching.
+**Render runs builds on separate compute from deployed service instances**
+(verified against Render's official build-pipeline documentation). The Hobby
+**Starter pipeline tier** provides **2 CPU / 8 GB RAM** and **500 pipeline
+minutes per month**; a Free web service instance is separately limited to
+**0.1 CPU / 512 MB RAM**. Build and runtime resource limits are therefore
+independent: a build's memory use is bounded by the pipeline tier, **not** by
+the service instance's RAM, so a build's RSS cannot be compared against the
+512 MB instance limit to judge build reliability. The local figures below are
+historical local evidence of build resource usage on the validation host —
+**not** a prediction of Render build behaviour, and **not** a hosted
+performance claim.
+
+- **Historical local measurement:** two clean Node 24.22.1 production builds
+  of this repository peaked at **754,404 KiB and 760,956 KiB** child RSS
+  (about 737–743 MiB) on the validation host, with no cgroup limit. This
+  describes the local build only; it does not indicate whether the 2 CPU /
+  8 GB Starter pipeline would succeed or fail.
+- **Historical local measurement:** rebuilding an already-populated `.next`
+  directory used about 531 MiB on the same host.
+- **Historical local measurement, and the actual remaining runtime risk:** a
+  local production `next-server` used about **118 MiB** RSS after both health
+  probes were requested. That is a single idle process, **not a traffic or
+  load benchmark**, so it does not prove runtime headroom on a 0.1 CPU /
+  512 MB instance. The real capacity question for a 512 MB-class runtime is
+  the running server's memory and CPU use under real traffic, which **remains
+  unverified** on hosted Render.
+- **Estimate, not measurement:** a 512 MB-RAM / 0.1 CPU runtime could
+  plausibly serve a lightly used deployment, but that has not been verified on
+  Render.
 - **Not measured:** the 256 MB PostgreSQL plan's behaviour under this schema's
   migrations, `pg` pool of five connections, and realistic concurrent traffic.
 
 The minimum realistic starting budget is therefore **about $31/month before
 taxes, transfer, storage, backups/retention changes, domain registration, or
 later workers**. The formerly estimated $13/month stack remains a theoretical
-entry-plan price, not this application's safe build recommendation. Recheck the
-Render pricing page and plan names immediately before purchase; provider pricing
-and plan entitlements change.
+entry-plan price, not this application's safe capacity recommendation. Recheck
+the Render pricing page and plan names immediately before purchase; provider
+pricing and plan entitlements change.
 
 The memory figures are observations from this repository, not a claim of a
-512 MB-capped Render build or a production traffic benchmark. Do **not** reduce
-application security checks to fit an entry plan. Increase the web plan if
-Render reports sustained memory pressure, health-check timeouts, slow starts, or
-the service gains a worker, additional instances, or production KMS/chain
-dependencies.
+Render-capped build or a production traffic benchmark. The 512 MB entry plan is
+not recommended on **runtime** grounds — 0.1 CPU and 512 MB RAM with
+unverified hosted performance under load — not on build grounds. Do **not**
+reduce application security checks to fit an entry plan. Increase the web plan
+if Render reports sustained memory pressure, health-check timeouts, slow
+starts, or the service gains a worker, additional instances, or production
+KMS/chain dependencies.
 
 Relevant Render documentation: [pricing](https://render.com/pricing),
+[build pipeline](https://render.com/docs/build-pipeline),
+[compute plans](https://render.com/docs/compute-plans),
 [health checks](https://render.com/docs/health-checks), and
 [managed PostgreSQL](https://render.com/docs/postgresql-creating-connecting).
 
@@ -99,7 +117,9 @@ Relevant Render documentation: [pricing](https://render.com/pricing),
 1. Select **New → Web Service** and connect the approved repository and branch.
 2. Select **Frankfurt**, the native Node runtime, one paid `1c-2g` instance,
    and the repository root as the working directory. Do not select the 512 MB
-   entry plan: the measured build peak already exceeds that memory size.
+   entry plan on build grounds — Render runs builds on separate pipeline
+   compute (§2) — and note the runtime itself is limited to 0.1 CPU / 512 MB
+   RAM with unverified hosted performance under load.
 3. Confirm Node **24.22.1** is selected from `.node-version`. If Render needs
    an explicit dashboard/runtime setting, set its Node version to the same
    exact value.
@@ -419,6 +439,7 @@ never uses Render Postgres (its free tier expires 30 days after creation).
 | Concern | Free path behaviour |
 | --- | --- |
 | Web compute | Render **Free** instance: 0.1 CPU / 512 MB RAM, one instance |
+| Build pipeline | **Separate** compute from the service instance: Hobby **Starter** tier, **2 CPU / 8 GB RAM**, **500 pipeline minutes** per month. Builds never run on the 0.1 CPU / 512 MB instance |
 | Sleep | Spins down after 15 minutes with no inbound HTTP/WebSocket traffic |
 | Wake | Next HTTP request; the browser shows a loading page for roughly a minute |
 | Filesystem | Ephemeral; every redeploy, restart, and spin-down discards local files |
@@ -437,7 +458,7 @@ not a claim of production readiness, availability, or durability.
 sleep timer; no paid worker; no paid custom domain; no paid database; no plan
 upgrade; no payment method on file.
 
-## 13. Verified provider limits (as of 2026-11-19)
+## 13. Verified provider limits (as of 2026-11-30, re-verified in Phase 1.3.11)
 
 Every figure below is from the provider's own documentation. Local measurements
 are kept separate in §25.
@@ -454,8 +475,12 @@ are kept separate in §25.
 - **No shell, no SSH, no one-off jobs.** This is why migrations run in GitHub
   Actions.
 - **Build pipeline:** Starter tier, 2 CPU / 8 GB RAM, **500 pipeline minutes**
-  per month. Exhaustion disables new builds for the month; existing builds keep
-  serving.
+  per month. Pipeline tasks run on **completely separate compute** from the
+  service instance, so build resource limits are independent of the 0.1 CPU /
+  512 MB runtime limits
+  ([Render build pipeline docs](https://render.com/docs/build-pipeline)).
+  Exhaustion disables new builds for the month; services keep serving with
+  their existing build artifacts.
 - **Outbound bandwidth:** exhaustion suspends all free services for the month.
 - **Service-initiated traffic threshold:** Render may suspend a free service
   that starts an uncommonly high volume of outbound traffic. Its own examples
@@ -895,7 +920,7 @@ nothing to bill, so the service stops instead):
 | Quota | Exhausted behaviour |
 | --- | --- |
 | Render 750 instance hours | All free web services suspended until the next calendar month |
-| Render build minutes (500) | New builds disabled for the month; the last build keeps serving |
+| Render build minutes (500) | New builds disabled for the month; services keep serving with their existing build artifacts |
 | Render outbound bandwidth | All free services suspended for the month |
 | Render service-initiated traffic | Service may be suspended; restoration requires a **paid** plan |
 | Neon 100 CU-hours | Compute stops until the next month |
