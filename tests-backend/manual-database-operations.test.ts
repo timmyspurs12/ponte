@@ -8,6 +8,7 @@ import {
   verifyMigrations,
 } from "../scripts/migrate";
 import { runDatabaseOperation } from "../scripts/database-operation-runner";
+import type { ProvisioningReport } from "../src/server/database-provisioning";
 import type { Pool } from "pg";
 
 /**
@@ -401,6 +402,173 @@ test("tenant operations refuse to run before the schema is current", async () =>
   assert.equal(result.ok, false);
   assert.match(result.lines[0], /Run the migrate operation first/);
   assert.equal(bootstrapped, false, "no tenant write may precede a migration");
+});
+
+/**
+ * A structural provisioning report, shaped like the real catalogue read-back.
+ * Only the fields the operation runner reads back (`phase`, `roles`,
+ * `serverVersionNum`, `stepsApplied`) are populated; the remaining report
+ * fields are irrelevant to the runner's output and are filled by the cast.
+ */
+function fakeProvisioningReport(
+  phase: "phase1" | "phase2",
+): ProvisioningReport {
+  return {
+    phase,
+    serverVersionNum: 160000,
+    roles: {
+      ponte_owner: {
+        exists: true,
+        canLogin: false,
+        superuser: false,
+        createdb: false,
+        createrole: false,
+        replication: false,
+        bypassrls: false,
+      },
+      ponte_app_login: {
+        exists: true,
+        canLogin: true,
+        superuser: false,
+        createdb: false,
+        createrole: false,
+        replication: false,
+        bypassrls: false,
+      },
+    },
+    stepsApplied: [1, 2, 3],
+  } as unknown as ProvisioningReport;
+}
+
+test("provision-roles-phase-1 runs on an unmigrated database, before any verification", async () => {
+  const { pool } = fakePool();
+  let phase: string | undefined;
+  let verificationCalled = false;
+  const result = await runDatabaseOperation(
+    pool,
+    { operation: "provision-roles-phase-1" },
+    {
+      verifyMigrations: async () => {
+        verificationCalled = true;
+        throw new Error("verifyMigrations must not run for phase 1");
+      },
+      provisionRoles: async (_pool, requested) => {
+        phase = requested;
+        return fakeProvisioningReport("phase1");
+      },
+    },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(phase, "phase1");
+  assert.equal(
+    verificationCalled,
+    false,
+    "phase 1 must not gate on migrations",
+  );
+  assert.match(result.lines[0], /Role provisioning phase phase1 applied/);
+  assert.match(result.lines[1], /ponte_owner: present/);
+  assert.match(result.lines[1], /ponte_app_login: present \(LOGIN\)/);
+});
+
+test("provision-roles-phase-2 refuses while migrations are pending", async () => {
+  const { pool } = fakePool((sql) =>
+    sql.includes("to_regclass") ? { rows: [{ present: true }] } : { rows: [] },
+  );
+  let provisioned = false;
+  const result = await runDatabaseOperation(
+    pool,
+    { operation: "provision-roles-phase-2" },
+    {
+      verifyMigrations: async () => ({
+        recorded: ["001_foundation"],
+        pending: ["006_github_external_identities"],
+        ledgerPresent: true,
+      }),
+      provisionRoles: async () => {
+        provisioned = true;
+        return fakeProvisioningReport("phase2");
+      },
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.lines[0], /Run the migrate operation first/);
+  assert.equal(provisioned, false, "phase 2 may not run before migrations");
+});
+
+test("provision-roles-phase-2 runs after the schema is current", async () => {
+  const { pool } = fakePool((sql) =>
+    sql.includes("to_regclass") ? { rows: [{ present: true }] } : { rows: [] },
+  );
+  let phase: string | undefined;
+  const result = await runDatabaseOperation(
+    pool,
+    { operation: "provision-roles-phase-2" },
+    {
+      verifyMigrations: async () => ({
+        recorded: ["001_foundation", "006_github_external_identities"],
+        pending: [],
+        ledgerPresent: true,
+      }),
+      provisionRoles: async (_pool, requested) => {
+        phase = requested;
+        return fakeProvisioningReport("phase2");
+      },
+    },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(phase, "phase2");
+  assert.match(result.lines[0], /Role provisioning phase phase2 applied/);
+});
+
+test("a failed provisioning phase is reported without leaking connection details", async () => {
+  const { pool } = fakePool();
+  const result = await runDatabaseOperation(
+    pool,
+    { operation: "provision-roles-phase-1" },
+    {
+      verifyMigrations: async () => ({
+        recorded: [],
+        pending: [],
+        ledgerPresent: false,
+      }),
+      provisionRoles: async () => {
+        throw new Error(
+          'connection to host "db.neon.tech" refused: password authentication failed for user "ponte_app_login"',
+        );
+      },
+    },
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.lines[0], /Role provisioning phase 1 failed/);
+  for (const line of result.lines) {
+    assert.doesNotMatch(line, /password authentication failed/i);
+    assert.doesNotMatch(line, /db\.neon\.tech/);
+    assert.doesNotMatch(line, /ponte_app_login"/);
+  }
+});
+
+test("provisioning output is structural and never contains credentials", async () => {
+  const { pool } = fakePool((sql) =>
+    sql.includes("to_regclass") ? { rows: [{ present: true }] } : { rows: [] },
+  );
+  const result = await runDatabaseOperation(
+    pool,
+    { operation: "provision-roles-phase-2" },
+    {
+      verifyMigrations: async () => ({
+        recorded: ["001_foundation"],
+        pending: [],
+        ledgerPresent: true,
+      }),
+      provisionRoles: async () => fakeProvisioningReport("phase2"),
+    },
+  );
+  assert.equal(result.ok, true);
+  for (const line of result.lines) {
+    assert.doesNotMatch(line, /password/i);
+    assert.doesNotMatch(line, /postgres:\/\//);
+    assert.doesNotMatch(line, /neon\.tech/);
+  }
 });
 
 test("business bootstrap creates no user or membership", async () => {
