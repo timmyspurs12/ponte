@@ -77,6 +77,13 @@ let savedAppLoginVerifier: string | null = null;
 before(async () => {
   if (!provisioned) return;
   bootstrap = new Pool({ connectionString: bootstrapUrl!, max: 2 });
+  // Mirrors the production listener in `src/server/database.ts`: pg-pool
+  // emits `error` when the server tears down an idle connection between
+  // tests. Without a listener this becomes an unhandled `error` event that
+  // crashes the process asynchronously — after the test has ended — with a
+  // connection-termination error. The query layer reports per-query
+  // failures, so a no-op listener only suppresses the crash.
+  bootstrap.on("error", () => {});
   savedWorkerUrl = process.env[REWRAP_WORKER_DATABASE_URL_VARIABLE];
   savedWebUrl = process.env.DATABASE_URL;
   // Capture the cluster-wide credential state BEFORE any test runs. The

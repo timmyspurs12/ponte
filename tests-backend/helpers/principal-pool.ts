@@ -55,6 +55,15 @@ export class PrincipalPool extends Pool {
       ...config,
       onConnect: (client: ClientBase) => client.query(`SET ROLE ${role}`),
     });
+    // Mirrors the production listener in `src/server/database.ts`. pg-pool
+    // emits `error` when an idle connection is torn down by the server
+    // (e.g. the backend resets the connection between tests). Without a
+    // listener this becomes an unhandled `error` event on the pool, which
+    // crashes the Node process with `Unhandled 'error' event` — surfacing
+    // as asynchronous activity after the test has ended. The pool is
+    // deliberately allowed to fail: the query layer reports per-query
+    // failures, so the no-op listener only suppresses the crash.
+    this.on("error", () => {});
   }
 }
 
