@@ -3,15 +3,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 /**
- * Phase 1.3.13: the runbook's §20a is the deliverable of the
- * `ponte_app_login` first-password investigation. These structural
- * assertions pin the documented design so a later edit cannot silently
- * reintroduce the incorrect Console-reset assumption or drop the
- * secret-handling boundary.
+ * Phase 1.3.15: the runbook's §20a records the owner's STOP decision on the
+ * Neon bootstrap-password design. These structural assertions pin the
+ * BLOCKED / DO NOT EXECUTE decision so a later edit cannot silently
+ * reintroduce the bootstrap procedure as an approved route, drop the
+ * statement-logging exposure, or hide the credential-provisioning blocker.
  *
- * The design itself was verified against Neon's first-party SDK
- * (neondatabase/neon-pkgs, role-access.ts / roles.ts) and the open provider
- * issues neondatabase/neon#12984 and #12986; no Neon project was touched.
+ * The investigation behind the decision was grounded in Neon's first-party
+ * SDK (neondatabase/neon-pkgs, role-access.ts / roles.ts) and the open
+ * provider issues neondatabase/neon#12984 and #12986; no Neon project was
+ * touched. The bootstrap-reset-login sequence itself is NOT APPROVED and NOT
+ * TO BE EXECUTED — it is documented in §20a only as a rejected alternative.
  */
 
 const RUNBOOK_PATH = "docs/RENDER_STAGE_A_DEPLOYMENT_RUNBOOK.md";
@@ -65,32 +67,30 @@ test("section 20a documents the verified blocker for the passwordless SQL-create
   );
 });
 
-test("section 20a documents the supported bootstrap-reset-login sequence", () => {
-  // Neon's own SDK pattern: create NOLOGIN with a one-time bootstrap
-  // password, reset through the API/Console, then enable LOGIN.
+test("section 20a explicitly records the owner's STOP decision as BLOCKED / DO NOT EXECUTE", () => {
   assert.match(
     section,
-    /CREATE ROLE <name> NOLOGIN PASSWORD '<bootstrap>'/,
-    "the NOLOGIN bootstrap creation must be documented",
+    /BLOCKED: DO NOT EXECUTE/,
+    "the section heading must mark the section BLOCKED / DO NOT EXECUTE",
   );
   assert.match(
     section,
-    /Reset the password through the API\/Console/,
-    "the API/Console reset step must be documented",
+    /OWNER DECISION \(Phase 1\.3\.15\)\s+[—-]\s+STOP/,
+    "the owner STOP decision must be recorded explicitly",
   );
   assert.match(
     section,
-    /ALTER ROLE <name> LOGIN/,
-    "the post-reset LOGIN step must be documented",
+    /NOT APPROVED/,
+    "the bootstrap design must be labelled NOT APPROVED",
   );
   assert.match(
     section,
-    /the bootstrap value never works as a credential/,
-    "the bootstrap-never-functional guarantee must be documented",
+    /NOT TO BE EXECUTED/,
+    "the bootstrap design must be labelled NOT TO BE EXECUTED",
   );
 });
 
-test("section 20a documents the secret-handling boundary of the bootstrap value", () => {
+test("section 20a documents the statement-logging exposure that causes the rejection", () => {
   assert.match(
     section,
     /may be recorded by Neon statement logging/,
@@ -98,43 +98,94 @@ test("section 20a documents the secret-handling boundary of the bootstrap value"
   );
   assert.match(
     section,
-    /store it \*\*only\*\* in\s+the approved secret manager/,
-    "the final credential must be bound to the secret manager",
+    /violates the owner's standing security boundary/,
+    "the violation of the no-password-in-SQL/logs boundary must be explicit",
   );
   assert.match(
     section,
-    /Never commit, echo, or paste any\s+password/,
-    "the no-exposure rule must be documented",
+    /does \*\*not\*\* treat a\s+temporary NOLOGIN bootstrap password as an acceptable exception/,
+    "the temporary NOLOGIN bootstrap password must not be treated as an exception",
+  );
+});
+
+test("section 20a makes the credential-provisioning blocker and the FINDING 1 → FINDING 2 dependency explicit", () => {
+  assert.match(
+    section,
+    /FINDING 1 remains blocked by FINDING 2/,
+    "the dependency of FINDING 1 on FINDING 2 must be explicit",
+  );
+  assert.match(
+    section,
+    /Stage A credential provisioning must not proceed/,
+    "the provisioning blocker must be explicit",
+  );
+  assert.match(
+    section,
+    /No sufficiently documented, compliant alternative is currently available/,
+    "the absence of a compliant alternative must be explicit",
+  );
+});
+
+test("section 20a presents the SDK bootstrap sequence only as a rejected, NOT APPROVED alternative", () => {
+  // The sequence is documented (to record the investigation) but must be
+  // unmistakably labelled as rejected, not as a supported route.
+  assert.match(
+    section,
+    /Rejected alternative — NOT APPROVED, NOT TO BE EXECUTED/,
+    "the bootstrap sequence must be introduced as a rejected alternative",
+  );
+  assert.match(
+    section,
+    /CREATE ROLE <name> NOLOGIN PASSWORD '<bootstrap>'/,
+    "the NOLOGIN bootstrap creation must be documented as the rejected sequence",
+  );
+  assert.match(
+    section,
+    /ALTER ROLE <name> LOGIN/,
+    "the post-reset LOGIN step must be documented as part of the rejected sequence",
+  );
+  assert.match(
+    section,
+    /NOT APPROVED and NOT TO\s+BE EXECUTED/,
+    "the rejected sequence must be labelled NOT APPROVED and NOT TO BE EXECUTED",
+  );
+});
+
+test("section 20a contains no operational instructions recommending the rejected bootstrap design", () => {
+  // The bootstrap procedure must not be presented as an endorsed, supported,
+  // or safe route to follow. These phrases marked the previous approved
+  // framing and must not reappear.
+  assert.doesNotMatch(
+    section,
+    /The supported pattern/,
+    "the section must not present the bootstrap sequence as a supported pattern",
+  );
+  assert.doesNotMatch(
+    section,
+    /safe supported route/,
+    "the section must not present the bootstrap sequence as a safe supported route",
+  );
+  assert.doesNotMatch(
+    section,
+    /Applying this to `ponte_app_login`/,
+    "the section must not give operational apply-instructions for the bootstrap design",
+  );
+  assert.doesNotMatch(
+    section,
+    /Read-only verification after the sequence/,
+    "the section must not give post-sequence verification steps for the rejected design",
   );
 });
 
 test("section 20a forbids substituting a Console/API-created role", () => {
   assert.match(
     section,
-    /Do \*\*not\*\* substitute a Console\/API-created role/,
+    /Do \*\*not\*\*\s+substitute a Console\/API-created role/,
     "the neon_superuser substitution must be explicitly forbidden",
   );
   assert.match(
     section,
     /neon_superuser/,
     "the neon_superuser membership of Console/API-created roles must be named",
-  );
-});
-
-test("section 20a documents the read-only verification of the final state", () => {
-  assert.match(
-    section,
-    /pg_authid/,
-    "the catalogue verification query must be documented",
-  );
-  assert.match(
-    section,
-    /rolpassword IS NOT NULL/,
-    "the password-presence check must be documented",
-  );
-  assert.match(
-    section,
-    /branch-scoped/,
-    "the branch scope of the reset must be documented",
   );
 });
