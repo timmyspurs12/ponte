@@ -23,6 +23,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import { safePool } from "./helpers/safe-pool";
 import {
   applyMigrations,
 } from "../scripts/migrate";
@@ -62,8 +63,8 @@ const provisioned = Boolean(bootstrapUrl);
 
 before(() => {
   if (!provisioned) return;
-  live = new Pool({ connectionString: bootstrapUrl, max: 1 });
-  bootstrap = new Pool({ connectionString: bootstrapUrl, max: 1 });
+  live = safePool({ connectionString: bootstrapUrl, max: 1 });
+  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
 });
 
 after(async () => {
@@ -457,7 +458,7 @@ describe("two-phase provisioning", { skip: !provisioned ? "PONTE_BOOTSTRAP_DATAB
     }
 
     const freshUrl = bootstrapUrl!.replace(/\/[^/]*$/, `/${freshName}`);
-    const fresh = new Pool({ connectionString: freshUrl, max: 1 });
+    const fresh = safePool({ connectionString: freshUrl, max: 1 });
 
     try {
       // Phase 1 on the empty database succeeds (no objects referenced).

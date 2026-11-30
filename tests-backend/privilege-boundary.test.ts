@@ -39,6 +39,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { Client, Pool } from "pg";
+import { safePool } from "./helpers/safe-pool";
 import { lockValidQuoteForEvidence } from "../src/server/repository";
 import { fixtureScopeAvailable, fixtures, fixturesRead } from "./helpers/fixtures";
 
@@ -55,7 +56,7 @@ let app: Pool;
 
 before(() => {
   if (!provisioned) return;
-  app = new Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
+  app = safePool({ connectionString: process.env.DATABASE_URL, max: 2 });
 });
 
 after(async () => {
@@ -514,7 +515,7 @@ describe("application privilege boundary", { skip: !provisioned }, () => {
 
 describe("administrative identity", { skip: !provisioned }, () => {
   test("has no privileges until a transaction elevates it", async () => {
-    const pool = new Pool({
+    const pool = safePool({
       connectionString: process.env.PONTE_TEST_ADMIN_DATABASE_URL,
       max: 1,
     });
@@ -555,7 +556,7 @@ describe("administrative identity", { skip: !provisioned }, () => {
   });
 
   test("a read-only administrative transaction refuses writes", async () => {
-    const pool = new Pool({
+    const pool = safePool({
       connectionString: process.env.PONTE_TEST_ADMIN_DATABASE_URL,
       max: 1,
     });
@@ -578,7 +579,7 @@ describe("administrative identity", { skip: !provisioned }, () => {
   });
 
   test("cannot SET ROLE to the application group", async () => {
-    const pool = new Pool({
+    const pool = safePool({
       connectionString: process.env.PONTE_TEST_ADMIN_DATABASE_URL,
       max: 1,
     });

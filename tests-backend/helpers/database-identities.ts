@@ -22,6 +22,7 @@
  */
 
 import { Pool } from "pg";
+import { safePool } from "./safe-pool";
 
 export const APP_LOGIN_ROLE = "ponte_app_login";
 export const ADMIN_LOGIN_ROLE = "ponte_migrator";
@@ -68,7 +69,7 @@ export function testDatabaseIdentities(): TestDatabaseIdentities {
 export function adminPool(): Pool | undefined {
   const { adminUrl } = testDatabaseIdentities();
   if (!adminUrl) return undefined;
-  cachedAdminPool ??= new Pool({ connectionString: adminUrl, max: 1 });
+  cachedAdminPool ??= safePool({ connectionString: adminUrl, max: 1 });
   return cachedAdminPool;
 }
 

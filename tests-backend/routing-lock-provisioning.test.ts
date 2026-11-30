@@ -43,6 +43,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Client, Pool, PoolClient } from "pg";
+import { safePool } from "./helpers/safe-pool";
 import { applyMigrations } from "../scripts/migrate";
 import {
   APP_ROLE,
@@ -69,8 +70,8 @@ let app: Pool;
 
 before(() => {
   if (!provisioned) return;
-  bootstrap = new Pool({ connectionString: bootstrapUrl, max: 1 });
-  if (appUrl) app = new Pool({ connectionString: appUrl, max: 2 });
+  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  if (appUrl) app = safePool({ connectionString: appUrl, max: 2 });
 });
 
 after(async () => {
@@ -88,7 +89,7 @@ async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool
     admin.release();
   }
   const url = bootstrapUrl!.replace(/\/[^/]*$/, `/${name}`);
-  return { name, pool: new Pool({ connectionString: url, max: 1 }) };
+  return { name, pool: safePool({ connectionString: url, max: 1 }) };
 }
 
 async function dropDatabase(name: string): Promise<void> {
