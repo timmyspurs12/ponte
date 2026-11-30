@@ -581,26 +581,31 @@ setting it a second time; the app owns its value.
 Do not create a second project, branch, or database for this deployment. The
 free allowance is per project and one project is sufficient.
 
-## 16. Step 2 — Put the workflow on `main` first
+## 16. Step 2 — Confirm the workflow is on `main` and dispatchable
 
 GitHub only offers the **Run workflow** button once the workflow file exists on
-the repository's **default branch**, which is `main`. On this branch
-(`arena/40fa34c0-ponte`) the file exists but is **not triggerable**, and that
-cannot be worked around without weakening the branch rule.
+the repository's **default branch**, which is `main`. That precondition is now
+satisfied: `.github/workflows/manual-database-operations.yml` is committed to
+`main`, so **Actions → Manual database operations → Run workflow** is
+available. (This was the Phase 1.3.9 triggerability blocker; it is resolved.)
 
-Required ordering, performed by a human reviewer (Phase 1.3.9 does not merge):
+Before the first dispatch, a reviewer should still confirm the workflow and the
+modules it calls match the intended policy:
 
 1. Review `.github/workflows/manual-database-operations.yml` and the modules it
    calls (`scripts/manual-database-operations.ts`,
    `scripts/validate-database-operation.ts`,
    `scripts/database-operation-runner.ts`, `scripts/migrate.ts`).
-2. Merge that reviewed change into `main` through the normal review process.
-3. Only then does **Actions → Manual database operations → Run workflow**
-   appear.
+2. Confirm the dispatch guards below are in place; they run before any database
+   secret is used.
 
-Until step 2 happens, every database operation below is blocked. State this
-plainly in any status report; do not claim the workflow is usable before it is
-on `main`.
+Every dispatch is then still gated by the enforced guards: the
+`PONTE_DB_OPERATORS` allow-list (a dispatch from an account outside the list is
+refused in the first workflow step and again inside the CLI), the
+`refs/heads/main` check, the closed operation list, and the confirmation
+phrases for the mutating operations. Until the §17 variables and secrets are
+configured, dispatches are refused with a reason code — that is configuration,
+not a code blocker.
 
 ## 17. Step 3 — Configure repository variables and secrets
 
@@ -756,7 +761,7 @@ already covers the Node dependencies and is unchanged by this phase.
 ## 20. Step 6 — Seed order: verify, migrate, verify, private business, demo, demo-verify
 
 Run these in order from **Actions → Manual database operations → Run workflow**
-after §16 is complete. Concurrency is locked per repository, so a second run
+after §17 is complete. Concurrency is locked per repository, so a second run
 waits for the first instead of interleaving.
 
 | # | Operation | `business_id` | `business_name` | `confirmation` |
@@ -776,7 +781,8 @@ What each run does:
    failure: the operation reports "this database has never been migrated", says
    that **all** migrations on disk are pending (naming each one), and writes
    nothing. It does not raise `42P01`. A genuine connection failure still fails.
-2. **`migrate`** — applies `migrations/001…006` forward, inside one transaction,
+2. **`migrate`** — applies every migration on disk (`migrations/001…009`)
+   forward, inside one transaction,
    under a transaction-scoped advisory lock. Re-running is a no-op. It never
    seeds, resets, truncates, or drops.
 3. **`verify` (after `migrate`)** — read-only. Confirms the schema is current and
@@ -933,12 +939,12 @@ New automated coverage in this phase:
 - `tests-backend/runtime-database-config.test.ts` — 13 cases: pooled/direct
   selection, TLS modes, forbidden query parameters, loopback/internal hosts,
   secret-free failure text, pool option budgets.
-- `tests-backend/manual-database-workflow.test.ts` — 13 cases: dispatch policy,
+- `tests-backend/manual-database-workflow.test.ts` — 25 cases: dispatch policy,
   operator allow-list, confirmation phrases, tenant input validation, and
   structural assertions on the workflow YAML (dispatch-only trigger, least
   privilege, serialization, secret scoping, and absence of `db:seed`,
   `db:reset`, `db:fixtures`, `TRUNCATE`, and `DROP TABLE`).
-- `tests-backend/manual-database-operations.test.ts` — 15 cases: migration
+- `tests-backend/manual-database-operations.test.ts` — 30 cases: migration
   ordering and lock scope, rollback on failure, idempotent replay, read-only
   verify, schema-before-tenant ordering, and the unreachability of the local
   seed path on a hosted runtime.
@@ -948,6 +954,9 @@ New automated coverage in this phase:
   terminated is reported as a pool `error` event, discarded, and transparently
   replaced; a transaction still rolls back cleanly afterwards. This reproduces
   the Neon-suspend and Render-restart condition locally.
+
+Case counts above reflect the current `main`; the files have grown since
+Phase 1.3.9.
 
 Local measurements taken against the disposable PostgreSQL 18.6 instance (these
 are **local** measurements, not provider measurements):
@@ -967,25 +976,26 @@ require running the services, which this phase does not do.
 
 ## 26. Known blockers to a fully free public deployment
 
-1. **Workflow triggerability.** The manual workflow cannot run until it is on
-   `main`. Phase 1.3.9 does not merge. Until a reviewer merges it, no migration
-   or bootstrap can be executed at all.
-2. **Service-initiated traffic suspension.** A Render free service may be
+The former **workflow-triggerability** blocker is resolved: the manual
+database workflow is committed to `main` and the **Run workflow** button is
+available (see §16). The remaining blockers are:
+
+1. **Service-initiated traffic suspension.** A Render free service may be
    suspended for outbound traffic to an external database, and restoration
    requires a paid plan. This is a provider policy risk with no free mitigation;
    the only fully compliant alternative is a Render-hosted database, whose free
    tier expires after 30 days.
-3. **Sleep and cold start.** 15-minute sleep plus roughly one minute of wake,
+2. **Sleep and cold start.** 15-minute sleep plus roughly one minute of wake,
    compounded by Neon's 5-minute scale-to-zero, means the first visit after
    idleness is slow. This is accepted behaviour for a demo, not a defect.
-4. **No SLA or backup.** Neon Free provides no SLA; Render Free provides no
+3. **No SLA or backup.** Neon Free provides no SLA; Render Free provides no
    uptime guarantee and an ephemeral filesystem. The synthetic demo data is
    reproducible from `npm run db:bootstrap-public-demo`, so its loss is
    recoverable; a real tenant would not be.
-5. **Instance-hour headroom.** One always-awake service uses about 744 of 750
+4. **Instance-hour headroom.** One always-awake service uses about 744 of 750
    monthly hours. Any additional free service in the workspace risks suspending
    both.
-6. **OAuth App creation.** The callback URL depends on the final
+5. **OAuth App creation.** The callback URL depends on the final
    `onrender.com` hostname, which does not exist until the service is created.
    Create the OAuth App after step §18.
 
