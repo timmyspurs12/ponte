@@ -95,7 +95,9 @@ test("every operation is accepted under the documented rules", () => {
     [...DATABASE_OPERATIONS],
     [
       "verify",
+      "provision-roles-phase-1",
       "migrate",
+      "provision-roles-phase-2",
       "business-bootstrap",
       "demo-bootstrap",
       "demo-verify",
@@ -103,7 +105,13 @@ test("every operation is accepted under the documented rules", () => {
   );
   assert.deepEqual(
     [...MUTATING_OPERATIONS],
-    ["migrate", "business-bootstrap", "demo-bootstrap"],
+    [
+      "provision-roles-phase-1",
+      "migrate",
+      "provision-roles-phase-2",
+      "business-bootstrap",
+      "demo-bootstrap",
+    ],
   );
   for (const operation of DATABASE_OPERATIONS) {
     const readOnly = isReadOnlyOperation(operation);
@@ -360,6 +368,48 @@ test("a mutating operation requires its exact confirmation phrase", () => {
     ).ok,
     true,
   );
+});
+
+test("role provisioning phases are mutating, confirmable, and take no tenant inputs", () => {
+  for (const operation of [
+    "provision-roles-phase-1",
+    "provision-roles-phase-2",
+  ] as const) {
+    // Both phases mutate roles/privileges and require the exact phrase.
+    assert.equal(reason({ operation }), "CONFIRMATION_MISSING");
+    assert.equal(
+      reason({ operation, confirmation: `apply ${operation}` }),
+      "CONFIRMATION_MISMATCH",
+    );
+    assert.equal(
+      reason({ operation, confirmation: "APPLY migrate" }),
+      "CONFIRMATION_MISMATCH",
+    );
+    const accepted = guardOperation(
+      base({ operation, confirmation: `APPLY ${operation}` }),
+    );
+    assert.equal(accepted.ok, true, `${operation} should be accepted`);
+    if (accepted.ok) {
+      assert.equal(accepted.operation.readOnly, false);
+    }
+    // They are schema/role operations: tenant identifiers are misplaced.
+    assert.equal(
+      reason({
+        operation,
+        confirmation: `APPLY ${operation}`,
+        businessId: tenantId,
+        businessName: "Acme",
+      }),
+      "UNEXPECTED_INPUT",
+    );
+  }
+  // The documented order is verify → phase 1 → migrate → phase 2 → …
+  assert.deepEqual([...DATABASE_OPERATIONS].slice(0, 4), [
+    "verify",
+    "provision-roles-phase-1",
+    "migrate",
+    "provision-roles-phase-2",
+  ]);
 });
 
 test("unknown operations and misplaced inputs are refused", () => {
@@ -651,7 +701,9 @@ test("the operating step runs as production with the demo mirror variables", () 
   ).inputs.operation.options;
   assert.deepEqual(options, [
     "verify",
+    "provision-roles-phase-1",
     "migrate",
+    "provision-roles-phase-2",
     "business-bootstrap",
     "demo-bootstrap",
     "demo-verify",

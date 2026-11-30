@@ -28,11 +28,21 @@ export const APPROVED_REF = "refs/heads/main";
  * first because it is the read-only default an operator should reach for, and
  * `demo-verify` is last because it is the read-only check an operator runs
  * after the public demo is enabled. The order here is asserted against the
- * workflow's `choice` list.
+ * workflow's `choice` list, and it is the documented seed sequence:
+ *
+ *   verify → provision-roles-phase-1 → migrate → provision-roles-phase-2 →
+ *   verify → business-bootstrap → demo-bootstrap → demo-verify
+ *
+ * Role provisioning is split into two explicit operations because the two
+ * phases are separated by the migrations: Phase 1 is valid on a fresh, empty
+ * database, while Phase 2 applies object privileges that only exist after the
+ * migrations have run.
  */
 export const DATABASE_OPERATIONS = [
   "verify",
+  "provision-roles-phase-1",
   "migrate",
+  "provision-roles-phase-2",
   "business-bootstrap",
   "demo-bootstrap",
   "demo-verify",
@@ -253,8 +263,14 @@ export function guardOperation(input: GuardInput): GuardResult {
     return { ok: false, failure: "UNEXPECTED_INPUT" };
   }
 
-  // `migrate` mutates schema only: it must not carry tenant identifiers.
-  if (operation === "migrate") {
+  // Schema-only operations — `migrate` and both role-provisioning phases —
+  // mutate roles, memberships or schema only: they must not carry tenant
+  // identifiers. The confirmation phrase was already checked above.
+  if (
+    operation === "migrate" ||
+    operation === "provision-roles-phase-1" ||
+    operation === "provision-roles-phase-2"
+  ) {
     if (input.businessId.length > 0 || input.businessName.length > 0) {
       return { ok: false, failure: "UNEXPECTED_INPUT" };
     }
@@ -413,7 +429,7 @@ export const guardFailureText: Record<GuardFailure, string> = {
   OPERATOR_ALLOWLIST_INVALID:
     "PONTE_DB_OPERATORS is missing, empty, or not a comma-separated list of GitHub logins.",
   UNKNOWN_OPERATION:
-    "Unknown operation. Choose migrate, business-bootstrap, demo-bootstrap, demo-verify, or verify.",
+    "Unknown operation. Choose verify, provision-roles-phase-1, migrate, provision-roles-phase-2, business-bootstrap, demo-bootstrap, or demo-verify.",
   INVALID_BUSINESS_ID: "business_id must be a UUID.",
   INVALID_BUSINESS_NAME:
     "business_name must be 2-80 characters of letters, digits, spaces, and . , & ' ( ) - / with no surrounding whitespace.",

@@ -112,6 +112,27 @@ Relevant Render documentation: [pricing](https://render.com/pricing),
 6. Keep database access limited to the approved operators. Record the backup,
    point-in-time recovery, and restore procedure supplied by the selected plan.
 
+### 3a. Two connections, two roles (Neon)
+
+On the Neon path this deployment uses two distinct database roles, one per
+connection class. The roles are created by the role-provisioning operations
+described in §20, not by the provider console:
+
+| Connection | Role | Endpoint | Consumer |
+| --- | --- | --- | --- |
+| Administrative | `neondb_owner` (Neon's default superuser) | Neon **direct** (`-pooler` suffix absent) | The database workflow only (`PONTE_DATABASE_URL_DIRECT`) |
+| Application runtime | `ponte_app_login` | Neon **pooled** (`-pooler` suffix present) | The Render web service (`DATABASE_URL`) |
+
+Both URLs require `sslmode=verify-full`. The administrative connection runs
+`CREATE ROLE`, migrations and object privilege grants; the application
+connection carries only the exact privileges Phase 2 grants (see
+`src/server/database-provisioning.ts`).
+
+**Never use `neondb_owner` as the Render application login.** The runtime pool
+would then hold a superuser connection, and any application defect would
+bypass the privilege boundary the provisioning phases establish. The
+application connects exclusively as `ponte_app_login`.
+
 ## 4. Create the Render web service
 
 1. Select **New → Web Service** and connect the approved repository and branch.
@@ -523,16 +544,23 @@ are kept separate in §25.
 
 ```
 Render Free (Next.js)  --TLS, pooled-->  Neon PgBouncer  -->  Neon Postgres
-        ^                                        ^
-        |                                        |
+        ^   role: ponte_app_login                       ^
+        |                                                |
   DATABASE_URL (pooled)              GitHub Actions only:
                                     PONTE_DATABASE_URL_DIRECT (direct)
+                                    role: neondb_owner
 ```
 
-| Variable | Where it lives | Endpoint | Who may read it |
-| --- | --- | --- | --- |
-| `DATABASE_URL` | Render environment (secret) | Neon **pooled** (`-pooler`) | The web service process |
-| `PONTE_DATABASE_URL_DIRECT` | GitHub Actions **secret** | Neon **direct** | The database workflow only |
+| Variable | Where it lives | Endpoint | Role | Who may read it |
+| --- | --- | --- | --- | --- |
+| `DATABASE_URL` | Render environment (secret) | Neon **pooled** (`-pooler`) | `ponte_app_login` | The web service process |
+| `PONTE_DATABASE_URL_DIRECT` | GitHub Actions **secret** | Neon **direct** | `neondb_owner` | The database workflow only |
+
+The roles are created by the provisioning operations (§20), not typed into the
+console: Phase 1 creates `ponte_owner` (NOLOGIN), `ponte_app_login` (LOGIN) and
+the lock/migrator roles; Phase 2 applies the application's exact object
+privileges after migrations. `neondb_owner` remains Neon's own superuser and is
+used **only** for administrative connections from the workflow.
 
 Rules the code now enforces, not merely documents:
 
@@ -620,7 +648,8 @@ modules it calls match the intended policy:
 1. Review `.github/workflows/manual-database-operations.yml` and the modules it
    calls (`scripts/manual-database-operations.ts`,
    `scripts/validate-database-operation.ts`,
-   `scripts/database-operation-runner.ts`, `scripts/migrate.ts`).
+   `scripts/database-operation-runner.ts`, `scripts/migrate.ts`,
+   `src/server/database-provisioning.ts`).
 2. Confirm the dispatch guards below are in place; they run before any database
    secret is used.
 
@@ -783,7 +812,7 @@ No workflow-dependency lockfile is used. GitHub does not provide one for
 manage two pins would be more machinery than the problem needs. `package-lock.json`
 already covers the Node dependencies and is unchanged by this phase.
 
-## 20. Step 6 — Seed order: verify, migrate, verify, private business, demo, demo-verify
+## 20. Step 6 — Seed order: verify, provision roles, migrate, provision roles, verify, private business, demo, demo-verify
 
 Run these in order from **Actions → Manual database operations → Run workflow**
 after §17 is complete. Concurrency is locked per repository, so a second run
@@ -792,31 +821,47 @@ waits for the first instead of interleaving.
 | # | Operation | `business_id` | `business_name` | `confirmation` |
 | --- | --- | --- | --- | --- |
 | 1 | `verify` | *(empty)* | *(empty)* | *(empty)* |
-| 2 | `migrate` | *(empty)* | *(empty)* | `APPLY migrate` |
-| 3 | `verify` | *(empty)* | *(empty)* | *(empty)* |
-| 4 | `business-bootstrap` | `<private-business-uuid>` | `<private-business-name>` | `APPLY business-bootstrap` |
-| 5 | `demo-bootstrap` | `<demo-business-uuid>` | `<demo-business-name>` | `APPLY demo-bootstrap` |
-| 6 | `demo-verify` | `<demo-business-uuid>` | `<demo-business-name>` | *(empty)* |
-| 7 | *(manual, not a workflow run)* enable the public demo — see §21 |
+| 2 | `provision-roles-phase-1` | *(empty)* | *(empty)* | `APPLY provision-roles-phase-1` |
+| 3 | `migrate` | *(empty)* | *(empty)* | `APPLY migrate` |
+| 4 | `provision-roles-phase-2` | *(empty)* | *(empty)* | `APPLY provision-roles-phase-2` |
+| 5 | `verify` | *(empty)* | *(empty)* | *(empty)* |
+| 6 | `business-bootstrap` | `<private-business-uuid>` | `<private-business-name>` | `APPLY business-bootstrap` |
+| 7 | `demo-bootstrap` | `<demo-business-uuid>` | `<demo-business-name>` | `APPLY demo-bootstrap` |
+| 8 | `demo-verify` | `<demo-business-uuid>` | `<demo-business-name>` | *(empty)* |
+| 9 | *(manual, not a workflow run)* enable the public demo — see §21 |
 
 What each run does:
 
-1. **`verify` (before `migrate`)** — read-only. On a brand-new Neon project the
-   `schema_migrations` table does not exist yet. That is a normal state, not a
-   failure: the operation reports "this database has never been migrated", says
-   that **all** migrations on disk are pending (naming each one), and writes
+1. **`verify` (before provisioning)** — read-only. On a brand-new Neon project
+   the `schema_migrations` table does not exist yet. That is a normal state, not
+   a failure: the operation reports "this database has never been migrated",
+   says that **all** migrations on disk are pending (naming each one), and writes
    nothing. It does not raise `42P01`. A genuine connection failure still fails.
-2. **`migrate`** — applies every migration on disk (`migrations/001…009`)
+2. **`provision-roles-phase-1`** — the **only** mutating operation allowed to
+   run on a database that has not been migrated yet. It is deliberately placed
+   before the migration gate: `scripts/migrate.ts` executes
+   `SET LOCAL ROLE ponte_owner`, so the role must exist first on a fresh
+   database. Phase 1 creates `ponte_owner` (NOLOGIN), `ponte_app_login`
+   (LOGIN), the lock and migrator roles, and asserts their hardened attribute
+   sets. It is idempotent — re-running it is a no-op. It takes **no** tenant
+   inputs; supplying `business_id`/`business_name` is refused with
+   `UNEXPECTED_INPUT`.
+3. **`migrate`** — applies every migration on disk (`migrations/001…009`)
    forward, inside one transaction,
-   under a transaction-scoped advisory lock. Re-running is a no-op. It never
-   seeds, resets, truncates, or drops.
-3. **`verify` (after `migrate`)** — read-only. Confirms the schema is current and
+   under a transaction-scoped advisory lock, as `ponte_owner`. Re-running is a
+   no-op. It never seeds, resets, truncates, or drops.
+4. **`provision-roles-phase-2`** — runs **after** the migration gate (it is
+   refused while migrations are pending or the schema is missing) and applies
+   the exact application privileges: drift revocations, the privilege matrix,
+   and `EXECUTE` revocations on the lock functions. Like Phase 1 it is
+   idempotent and takes no tenant inputs.
+5. **`verify` (after `migrate`)** — read-only. Confirms the schema is current and
    reports that no settlement carries a transaction hash and that no evidence or
    outbox record exists. It deliberately makes **no** membership claim: a real
    viewer's first sign-in legitimately creates one, and `verify` has not been
    told which tenant to look at. Membership is checked by `demo-verify`, against
    the tenant named on that dispatch.
-4. **`business-bootstrap`** — creates exactly one business row. It creates **no
+6. **`business-bootstrap`** — creates exactly one business row. It creates **no
    user and no membership**. Administrator access is granted later by the first
    GitHub sign-in from an allow-listed account.
    **`business_id` must equal `PONTE_AUTH_BUSINESS_ID`** when that variable is
@@ -824,20 +869,54 @@ What each run does:
    because the deployed service would otherwise point at a tenant that was never
    created. If the variable is not set yet, the run is allowed and prints a note
    telling you to set it to the UUID you just created.
-5. **`demo-bootstrap`** — inserts the deterministic synthetic demo tenant
+7. **`demo-bootstrap`** — inserts the deterministic synthetic demo tenant
    (`6` invoices, `2` quotes, `3` payments, `2` settlements). Re-running verifies
    instead of inserting. A drift in any row raises `CONFLICT` and rolls back.
    Its UUID must differ from `PONTE_AUTH_BUSINESS_ID` (refused:
    `BUSINESS_ID_MATCHES_ADMIN`) and, when `PONTE_PUBLIC_DEMO_BUSINESS_ID` is
    set, it must equal it (refused: `DEMO_BUSINESS_ID_MISMATCH`). It refuses to
    run while `PONTE_PUBLIC_DEMO_READ_ONLY=1`.
-6. **`demo-verify`** — read-only, and the step that runs *after* the demo is
+8. **`demo-verify`** — read-only, and the step that runs *after* the demo is
    enabled as well as before. It re-reads the same six invoices and their quotes,
    payments and settlements exactly, confirms that no simulated settlement has a
    transaction hash, and confirms that no evidence or outbox record is attached
    to that tenant. It writes nothing, never flips the demo flag, and reports a
    membership count **only** for the tenant named on the dispatch. It takes no
    confirmation phrase; supplying one is refused as unexpected input.
+
+### 20a. Setting the `ponte_app_login` password (owner-operated, one time)
+
+Phase 1 creates `ponte_app_login` with the `LOGIN` attribute but **no
+password** — role creation never embeds a password in SQL, a log, a workflow
+argument, or a commit. The password is an owner-operated step that runs
+**after** `provision-roles-phase-1` and **before** the service first starts
+with the pooled URL:
+
+1. In the **Neon Console → Roles** page for the project's branch, select
+   `ponte_app_login` and choose **Reset password**. Neon generates a new
+   password and shows it in a confirmation modal — this is the supported
+   password-reset mechanism and takes effect immediately (the previous value,
+   including "none", stops working on the next connection attempt). The reset
+   is **branch-scoped**: run it on the exact branch the workflow operates on.
+   The same reset is available from the Neon CLI/API if the console is not the
+   approved channel.
+2. Copy the generated password **only** into the approved secret manager, and
+   from there into the Render `DATABASE_URL` secret (the pooled connection
+   string). Never paste it into a workflow argument, a repository variable, a
+   log, a shell history, a SQL literal, or a commit.
+3. If a policy-mandated custom value is required instead of a generated one,
+   the supported SQL route is a one-time
+   `ALTER ROLE ponte_app_login WITH PASSWORD '<new-value>'` executed as
+   `neondb_owner` on the direct connection — still never committed or echoed
+   into workflow logs.
+
+Roles created through the Neon console/CLI/API are granted `neon_superuser`
+membership; roles created with **SQL** (which is how Phase 1 creates them)
+receive only basic public schema privileges. That is intentional:
+`ponte_app_login` is deliberately **not** a superuser — Phase 2 grants it the
+exact application privileges, and nothing more. `neondb_owner` remains the
+workflow-only administrative connection and is never the Render application
+login (§3a).
 
 Inputs are validated before the database secret is placed in the job
 environment: a wrong actor, a non-`main` ref, a malformed UUID, a name with
@@ -954,8 +1033,8 @@ provider performance claim is made.**
 | `npx eslint .` | clean |
 | Prettier (`src`, `tests`, `playwright.config.ts`) | clean |
 | Production build | exit 0, all routes dynamic |
-| Backend suite (`npm run test:backend`) | 142 pass, 0 fail |
-| Evidence suite (`npm run test:evidence`) | 82 pass, 0 fail |
+| Backend suite (`npm run test:backend`) | 313 pass, 0 fail |
+| Evidence suite (`npm run test:evidence`) | 317 pass, 2 fail (2 pre-existing on baseline `ffa26a6`, unrelated to this phase) |
 | Migration integration (`npm run test:migrations`) | pass |
 | Browser suite (`npm test`) | 22 pass, 0 fail |
 
@@ -964,15 +1043,19 @@ New automated coverage in this phase:
 - `tests-backend/runtime-database-config.test.ts` — 13 cases: pooled/direct
   selection, TLS modes, forbidden query parameters, loopback/internal hosts,
   secret-free failure text, pool option budgets.
-- `tests-backend/manual-database-workflow.test.ts` — 25 cases: dispatch policy,
-  operator allow-list, confirmation phrases, tenant input validation, and
-  structural assertions on the workflow YAML (dispatch-only trigger, least
-  privilege, serialization, secret scoping, and absence of `db:seed`,
+- `tests-backend/manual-database-workflow.test.ts` — 26 cases: dispatch policy,
+  operator allow-list, confirmation phrases, tenant input validation, the
+  ordered provisioning/migrate/provision/verify prefix, and structural
+  assertions on the workflow YAML (dispatch-only trigger, least privilege,
+  serialization, secret scoping, and absence of `db:seed`,
   `db:reset`, `db:fixtures`, `TRUNCATE`, and `DROP TABLE`).
-- `tests-backend/manual-database-operations.test.ts` — 30 cases: migration
+- `tests-backend/manual-database-operations.test.ts` — 35 cases: migration
   ordering and lock scope, rollback on failure, idempotent replay, read-only
-  verify, schema-before-tenant ordering, and the unreachability of the local
-  seed path on a hosted runtime.
+  verify, schema-before-tenant ordering, the unreachability of the local seed
+  path on a hosted runtime, both role-provisioning phases (phase 1 running
+  before the migration gate, phase 2 refused while migrations are pending,
+  phase 2 applying after the schema is current), and secret-safe provisioning
+  output.
 
 - `tests-backend/pool-reconnect.test.ts` — 2 cases, opt-in with
   `PONTE_RECONNECT_TEST=1`: an idle pooled connection whose backend is

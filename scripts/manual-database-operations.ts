@@ -103,6 +103,11 @@ const businessFailureText: Record<string, string> = {
  * substitutes a placeholder hosted URL *for the preflight only*. The real
  * connection string is still handed to `adminDatabaseTransport` afterwards, so
  * nothing about the hosted path is relaxed.
+ *
+ * Role provisioning runs with the bootstrap superuser connection under the
+ * same production conditions as the business bootstrap, so it reuses the
+ * production environment preflight: `NODE_ENV=production`, no local-only
+ * development or evidence settings, and a non-loopback PostgreSQL URL.
  */
 async function preflight(
   operation: GuardedOperation,
@@ -112,7 +117,9 @@ async function preflight(
   if (
     operation.operation !== "business-bootstrap" &&
     operation.operation !== "demo-bootstrap" &&
-    operation.operation !== "demo-verify"
+    operation.operation !== "demo-verify" &&
+    operation.operation !== "provision-roles-phase-1" &&
+    operation.operation !== "provision-roles-phase-2"
   )
     return null;
 
@@ -135,6 +142,14 @@ async function preflight(
       business.assertProductionBusinessBootstrapEnvironment(
         preflightEnvironment,
       );
+    } else if (
+      operation.operation === "provision-roles-phase-1" ||
+      operation.operation === "provision-roles-phase-2"
+    ) {
+      const business = await import("./production-business-bootstrap");
+      business.assertProductionBusinessBootstrapEnvironment(
+        preflightEnvironment,
+      );
     } else {
       const demo = await import("./production-demo-bootstrap");
       demo.assertPublicDemoBootstrapEnvironment(preflightEnvironment, {
@@ -143,7 +158,9 @@ async function preflight(
     }
   } catch (error) {
     const text =
-      operation.operation === "business-bootstrap"
+      operation.operation === "business-bootstrap" ||
+      operation.operation === "provision-roles-phase-1" ||
+      operation.operation === "provision-roles-phase-2"
         ? businessFailureText
         : demoFailureText;
     // The demo module reports `{ reason }`; the business module reports

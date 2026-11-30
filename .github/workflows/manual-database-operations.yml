@@ -37,7 +37,9 @@ on:
   workflow_dispatch:
     inputs:
       # The order below is the documented seed sequence: verify (a fresh
-      # database reports "not yet applied" and writes nothing), migrate, verify
+      # database reports "not yet applied" and writes nothing), role
+      # provisioning Phase 1 (the pre-migration role bootstrap), migrate, role
+      # provisioning Phase 2 (the post-migration object privileges), verify
       # again, business-bootstrap, demo-bootstrap, demo-verify, and only then a
       # manual environment change on the host to enable the public demo.
       operation:
@@ -46,7 +48,9 @@ on:
         type: choice
         options:
           - verify
+          - provision-roles-phase-1
           - migrate
+          - provision-roles-phase-2
           - business-bootstrap
           - demo-bootstrap
           - demo-verify
@@ -61,7 +65,7 @@ on:
         type: string
         default: ""
       confirmation:
-        description: "Type APPLY <operation> for migrate, business-bootstrap and demo-bootstrap; leave empty for verify and demo-verify"
+        description: "Type APPLY <operation> for provision-roles-phase-1, provision-roles-phase-2, migrate, business-bootstrap and demo-bootstrap; leave empty for verify and demo-verify"
         required: false
         type: string
         default: ""

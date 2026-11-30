@@ -1,5 +1,9 @@
 import type { Pool } from "pg";
 import type { DatabaseOperation } from "./deployment-workflow-guards";
+import type {
+  ProvisioningPhase,
+  ProvisioningReport,
+} from "../src/server/database-provisioning";
 import { readDemoFlag } from "./optional-environment";
 
 /**
@@ -10,6 +14,11 @@ import { readDemoFlag } from "./optional-environment";
  *
  * - `migrate` is forward-only. It never calls `db:reset`, `db:seed`,
  *   `db:fixtures`, `DROP`, or `TRUNCATE`.
+ * - `provision-roles-phase-1` is the pre-migration role bootstrap: it runs on
+ *   a fresh, empty database, before any migration verification, and creates
+ *   only roles, memberships and database-level grants. `provision-roles-
+ *   phase-2` is the post-migration object-privilege phase and is refused
+ *   unless the schema is current. Both phases are idempotent.
  * - `business-bootstrap` creates exactly one business row. It creates no user,
  *   no membership, and no credentials; administrator access is bound later by
  *   the first GitHub OAuth sign-in against `PONTE_AUTH_ADMIN_GITHUB_IDS`.
@@ -71,6 +80,15 @@ export type RunnerDependencies = {
   ) => Promise<{ applied: string[]; alreadyApplied: string[] }>;
   bootstrapBusiness?: Bootstrap;
   bootstrapDemo?: DemoBootstrap;
+  /**
+   * Runs one role-provisioning phase with the bootstrap superuser connection.
+   * Injected so the runner is testable without importing the provisioning
+   * module's full SQL graph.
+   */
+  provisionRoles?: (
+    pool: Pool,
+    phase: ProvisioningPhase,
+  ) => Promise<ProvisioningReport>;
 };
 
 /**
@@ -98,6 +116,39 @@ async function defaultBootstrapDemo(
 ) {
   const demo = await import("./production-demo-bootstrap");
   return demo.bootstrapPublicDemo(pool, input, options);
+}
+
+async function defaultProvisionRoles(pool: Pool, phase: ProvisioningPhase) {
+  const provisioning = await import("../src/server/database-provisioning");
+  // `allowScratchSchemaCreates` is the provisioning module's test-only
+  // relaxation for `scripts/test-migrations.ts`; the hosted path never grants
+  // it, and neither does this runner.
+  return phase === "phase1"
+    ? provisioning.provisionDatabasePhase1(pool, {
+        allowScratchSchemaCreates: false,
+      })
+    : provisioning.provisionDatabasePhase2(pool, {
+        allowScratchSchemaCreates: false,
+      });
+}
+
+/**
+ * Renders a provisioning report as structural, secret-safe lines. The report
+ * is read back from the catalogue and contains no credentials: only role
+ * states, membership options, privilege summaries and counts.
+ */
+function provisioningLines(report: ProvisioningReport): string[] {
+  const roleStates = Object.entries(report.roles)
+    .map(
+      ([role, state]) =>
+        `${role}: ${state.exists ? "present" : "MISSING"}${state.canLogin ? " (LOGIN)" : " (NOLOGIN)"}`,
+    )
+    .join(", ");
+  return [
+    `Role provisioning phase ${report.phase} applied (${report.stepsApplied.length} statement(s)).`,
+    `Roles: ${roleStates}.`,
+    `Server version: ${report.serverVersionNum}.`,
+  ];
 }
 
 /** Confirms the core tables exist before a tenant-writing operation runs. */
@@ -154,6 +205,31 @@ export async function runDatabaseOperation(
       `${result.alreadyApplied.length} migration(s) were already recorded.`,
     ];
     return { ok: true, lines };
+  }
+
+  /*
+   * `provision-roles-phase-1` runs BEFORE the migration verification: Phase 1
+   * is the pre-migration role bootstrap and is valid on a fresh, empty
+   * database, so it must not be gated on the schema. It is deliberately the
+   * only mutating operation that runs before `verifyMigrations`.
+   */
+  if (operation.operation === "provision-roles-phase-1") {
+    const provisionRoles = dependencies.provisionRoles ?? defaultProvisionRoles;
+    try {
+      const report = await provisionRoles(pool, "phase1");
+      return { ok: true, lines: provisioningLines(report) };
+    } catch (error) {
+      const reason =
+        typeof (error as { reason?: unknown })?.reason === "string"
+          ? ` [${(error as { reason: string }).reason}]`
+          : "";
+      return {
+        ok: false,
+        lines: [
+          `Role provisioning phase 1 failed${reason}. Roles, memberships and privileges may be partially applied; re-running is safe (every statement no-ops or corrects).`,
+        ],
+      };
+    }
   }
 
   const verification = await dependencies.verifyMigrations(pool);
@@ -317,6 +393,30 @@ export async function runDatabaseOperation(
           : "Private business already exists with the same name; nothing was changed.",
       ],
     };
+  }
+
+  /*
+   * `provision-roles-phase-2` runs after the migration gating above (it is
+   * refused while migrations are pending or the schema is missing) and applies
+   * the post-migration object privileges. Like Phase 1 it is idempotent.
+   */
+  if (operation.operation === "provision-roles-phase-2") {
+    const provisionRoles = dependencies.provisionRoles ?? defaultProvisionRoles;
+    try {
+      const report = await provisionRoles(pool, "phase2");
+      return { ok: true, lines: provisioningLines(report) };
+    } catch (error) {
+      const reason =
+        typeof (error as { reason?: unknown })?.reason === "string"
+          ? ` [${(error as { reason: string }).reason}]`
+          : "";
+      return {
+        ok: false,
+        lines: [
+          `Role provisioning phase 2 failed${reason}. Object privileges may be partially applied; re-running is safe (every statement no-ops or corrects).`,
+        ],
+      };
+    }
   }
 
   const bootstrapDemo = dependencies.bootstrapDemo ?? defaultBootstrapDemo;
