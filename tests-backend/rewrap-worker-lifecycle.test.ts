@@ -1,21 +1,34 @@
 /**
- * Phase 2D.2.5B: safe single-shot rewrap worker lifecycle tests.
+ * Phase 2D.2.5B (follow-up): safe single-shot rewrap worker lifecycle tests.
  *
  * These tests exercise the pure control-flow orchestration in
- * `src/server/rewrap/lifecycle.ts` — shutdown gating, bounded drain,
- * per-record failure isolation, and exit-code semantics — WITHOUT a database
+ * `src/server/rewrap/lifecycle.ts` — shutdown gating, bounded drain, drain
+ * timer storage/cleanup, per-record failure isolation, final-record
+ * shutdown/status correctness, and exit-code semantics — WITHOUT a database
  * or KMS. The per-record work is injected via `processRecord`, and the clock
- * is a deterministic `FakeTimer`, so the bounded-drain race is fully
- * controllable.
+ * is a deterministic `FakeTimer`, so the bounded-drain race and its cleanup
+ * are fully controllable.
  *
- * Covered (requirement 5):
- * - shutdown before the first record (no record starts).
+ * Covered:
+ * - shutdown before the first record (no record starts); timer cleaned up.
  * - shutdown while a record is executing; the record drains and settles.
+ * - single-record batch: shutdown while the record is running.
+ * - the record settling before the drain deadline (final-record correctness).
  * - no subsequent record starts after shutdown.
- * - drain deadline expires → `timeout`, never a false "cancelled" claim.
+ * - timer cleanup after early completion (drain timer cleared, not pending).
+ * - drain expiry → timeout, never a false "cancelled" claim; timer cleared.
  * - record failure → batch continues; exit code reflects partial failure.
  * - safe re-invocation semantics: `already_applied` is a terminal success.
  * - structured summary output (JSON, no key material).
+ *
+ * Note on the CLI/pool cleanup: the CLI (`scripts/rewrap-worker.ts`) runs
+ * `pool.end()` in its `finally` block after `runRewrapBatch` resolves. The
+ * worker is dormant without an approved KMS configuration (which is never
+ * configured in tests or this repo), so the CLI cannot be driven through the
+ * batch as a subprocess without production KMS. These tests therefore verify
+ * the lifecycle boundary the CLI relies on: the batch clears the drain timer
+ * on every exit path, so a pending deadline cannot keep the process alive and
+ * block the `pool.end()` cleanup / process exit.
  */
 
 import { describe, test } from "node:test";
@@ -45,6 +58,11 @@ class FakeTimer implements RewrapTimer {
     const id = this.nextId++;
     this.timers.push({ at: this.current + timeoutMs, handler, id });
     return { _id: id } as unknown as NodeJS.Timeout;
+  }
+
+  clearTimeout(handle: NodeJS.Timeout): void {
+    const id = (handle as unknown as { _id: number })._id;
+    this.timers = this.timers.filter((t) => t.id !== id);
   }
 
   /** Advance the clock by `ms`, firing timers whose deadline is reached. */
@@ -85,7 +103,7 @@ function deferredOutcome(): {
 }
 
 describe("rewrap worker lifecycle", () => {
-  test("shutdown before the first record skips every record", async () => {
+  test("shutdown before the first record skips every record and clears the timer", async () => {
     const timer = new FakeTimer();
     const shutdown = new RewrapShutdownController(timer, 1_000);
     shutdown.request();
@@ -114,6 +132,9 @@ describe("rewrap worker lifecycle", () => {
       assert.equal(outcome.reason, "SHUTDOWN_REQUESTED");
     }
     assert.equal(rewrapBatchExitCode(batch), 1);
+    // Timer cleanup: the deadline is no longer needed once the batch is done.
+    assert.equal(shutdown.drainPending, false);
+    assert.equal(timer.pending(), 0);
   });
 
   test("all records succeed → completed, exit code 0", async () => {
@@ -136,6 +157,7 @@ describe("rewrap worker lifecycle", () => {
     assert.equal(batch.skipped, 0);
     assert.equal(batch.shutdownRequested, false);
     assert.equal(rewrapBatchExitCode(batch), 0);
+    assert.equal(shutdown.drainPending, false);
   });
 
   test("already_applied is a terminal success and does not fail the batch", async () => {
@@ -213,7 +235,8 @@ describe("rewrap worker lifecycle", () => {
 
     // Shutdown arrives while rec-1 is in flight; the drain timer is scheduled.
     shutdown.request();
-    assert.equal(timer.pending(), 1, "drain timer should be scheduled");
+    assert.equal(shutdown.drainPending, true, "drain timer should be scheduled");
+    assert.equal(timer.pending(), 1);
 
     // The record settles before the drain deadline elapses.
     first.resolve({ evidenceRecordId: "rec-1", status: "succeeded" });
@@ -223,12 +246,16 @@ describe("rewrap worker lifecycle", () => {
     assert.equal(batch.outcomes[1].status, "skipped", "no record after shutdown");
     assert.equal(calls.length, 1, "rec-2 must not start after shutdown");
     assert.equal(batch.status, "interrupted");
+    assert.equal(batch.shutdownRequested, true);
     assert.equal(batch.succeeded, 1);
     assert.equal(batch.skipped, 1);
     assert.equal(rewrapBatchExitCode(batch), 1);
+    // Timer cleanup after early completion.
+    assert.equal(shutdown.drainPending, false);
+    assert.equal(timer.pending(), 0);
   });
 
-  test("drain deadline expires → timeout, never a false cancelled claim", async () => {
+  test("drain deadline expires → timeout, never a false cancelled claim, timer cleared", async () => {
     const timer = new FakeTimer();
     const shutdown = new RewrapShutdownController(timer, 1_000);
     const calls: string[] = [];
@@ -273,6 +300,9 @@ describe("rewrap worker lifecycle", () => {
     assert.equal(calls.length, 1, "rec-2 must not start after a drain timeout");
     assert.equal(batch.status, "interrupted");
     assert.equal(rewrapBatchExitCode(batch), 1);
+    // The fired drain timer is cleared so it cannot keep the process alive.
+    assert.equal(shutdown.drainPending, false);
+    assert.equal(timer.pending(), 0);
   });
 
   test("a record that rejects during the drain is reported as failed, not timeout", async () => {
@@ -301,11 +331,115 @@ describe("rewrap worker lifecycle", () => {
     rejectFirst(new Error("kms call failed"));
 
     const batch = await batchPromise;
+    // The record itself settled as a failure (not a timeout) — that is the
+    // point of this test. The batch status is `interrupted` because a
+    // shutdown was received during the run (finding 3: shutdown received →
+    // interrupted, even when a record also failed).
     assert.equal(batch.outcomes[0].status, "failed");
     assert.equal(batch.outcomes[0].reason, "ERROR");
     assert.equal(batch.timedOut, 0);
-    assert.equal(batch.status, "failed");
+    assert.equal(batch.failed, 1);
+    assert.equal(batch.shutdownRequested, true);
+    assert.equal(batch.status, "interrupted");
     assert.equal(rewrapBatchExitCode(batch), 1);
+    assert.equal(shutdown.drainPending, false);
+  });
+
+  test("single-record batch: shutdown while the record is running sets up the drain", async () => {
+    const timer = new FakeTimer();
+    const shutdown = new RewrapShutdownController(timer, 1_000);
+    const calls: string[] = [];
+    const first = deferredOutcome();
+    const processRecord: RewrapProcessRecord = async (id) => {
+      calls.push(id);
+      return first.promise;
+    };
+
+    const batchPromise = runRewrapBatch({
+      evidenceRecordIds: ["rec-1"],
+      shutdown,
+      processRecord,
+    });
+
+    // The batch has started the single record and is awaiting it.
+    await flush();
+    assert.deepEqual(calls, ["rec-1"]);
+
+    // Shutdown arrives while the record is in flight.
+    shutdown.request();
+    assert.equal(shutdown.drainPending, true, "drain scheduled for the in-flight record");
+    assert.equal(timer.pending(), 1);
+
+    // The record settles before the deadline.
+    first.resolve({ evidenceRecordId: "rec-1", status: "succeeded" });
+
+    const batch = await batchPromise;
+    assert.equal(batch.outcomes[0].status, "succeeded");
+    assert.equal(batch.shutdownRequested, true);
+    assert.equal(timer.pending(), 0);
+  });
+
+  test("single-record: record settles before the deadline → succeeded, interrupted, exit 1", async () => {
+    // Final-record correctness: a shutdown received during the final (only)
+    // record, which then settles successfully before the deadline, must still
+    // report shutdownRequested=true and status=interrupted (exit 1) — the run
+    // was interrupted by operator action, not completed cleanly.
+    const timer = new FakeTimer();
+    const shutdown = new RewrapShutdownController(timer, 1_000);
+    const first = deferredOutcome();
+    const processRecord: RewrapProcessRecord = async (id) =>
+      id === "rec-1" ? first.promise : Promise.reject(new Error("unreachable"));
+
+    const batchPromise = runRewrapBatch({
+      evidenceRecordIds: ["rec-1"],
+      shutdown,
+      processRecord,
+    });
+
+    await flush();
+    shutdown.request();
+    first.resolve({ evidenceRecordId: "rec-1", status: "succeeded" });
+
+    const batch = await batchPromise;
+    assert.equal(batch.outcomes[0].status, "succeeded");
+    assert.equal(batch.succeeded, 1);
+    assert.equal(batch.failed, 0);
+    assert.equal(batch.skipped, 0);
+    assert.equal(batch.timedOut, 0);
+    // The signal was received even though the record succeeded.
+    assert.equal(batch.shutdownRequested, true);
+    // ...so the status is interrupted, not completed, and the exit code is 1.
+    assert.equal(batch.status, "interrupted");
+    assert.equal(rewrapBatchExitCode(batch), 1);
+  });
+
+  test("timer cleanup after early completion: no pending drain timer remains", async () => {
+    // The batch completes before the drain deadline; the drain timer must be
+    // cleared (not left pending) so it cannot keep the process alive and block
+    // the CLI's pool.end() cleanup / process exit.
+    const timer = new FakeTimer();
+    const shutdown = new RewrapShutdownController(timer, 10_000);
+    const first = deferredOutcome();
+    const processRecord: RewrapProcessRecord = async (id) =>
+      id === "rec-1" ? first.promise : Promise.reject(new Error("unreachable"));
+
+    const batchPromise = runRewrapBatch({
+      evidenceRecordIds: ["rec-1"],
+      shutdown,
+      processRecord,
+    });
+
+    await flush();
+    shutdown.request();
+    assert.equal(shutdown.drainPending, true);
+    // Settle well before the 10s deadline (early completion).
+    first.resolve({ evidenceRecordId: "rec-1", status: "succeeded" });
+
+    const batch = await batchPromise;
+    assert.equal(batch.status, "interrupted");
+    // Prompt cleanup: the deadline is released as soon as the batch resolves.
+    assert.equal(shutdown.drainPending, false);
+    assert.equal(timer.pending(), 0);
   });
 
   test("request() is idempotent and schedules the drain only once", () => {
@@ -315,7 +449,22 @@ describe("rewrap worker lifecycle", () => {
     shutdown.request();
     shutdown.request();
     assert.equal(timer.pending(), 1, "drain timer scheduled exactly once");
+    assert.equal(shutdown.drainPending, true);
     assert.equal(shutdown.requested, true);
+  });
+
+  test("clearDrain() is idempotent and releases the pending timer", () => {
+    const timer = new FakeTimer();
+    const shutdown = new RewrapShutdownController(timer, 1_000);
+    shutdown.request();
+    assert.equal(shutdown.drainPending, true);
+    shutdown.clearDrain();
+    assert.equal(shutdown.drainPending, false);
+    assert.equal(timer.pending(), 0);
+    // Clearing again is a safe no-op.
+    shutdown.clearDrain();
+    assert.equal(shutdown.drainPending, false);
+    assert.equal(timer.pending(), 0);
   });
 
   test("formatRewrapBatchSummary is structured JSON with no key material", () => {
