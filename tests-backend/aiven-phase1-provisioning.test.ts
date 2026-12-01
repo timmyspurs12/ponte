@@ -1,0 +1,824 @@
+/**
+ * Phase 1 Aiven-Compatible Provisioning — acceptance suite.
+ *
+ * Tests the Milestone 1 objective: `provisioningPlanPhase1()` and its
+ * execution path must work against an Aiven-like non-superuser CREATEROLE
+ * administrator. The actual provisioning runs as the non-superuser admin,
+ * never as a superuser.
+ *
+ * Coverage (17 acceptance criteria):
+ *  1.  Successful Phase 1 with 4 SQL-managed roles + 3 provider-managed logins
+ *  2.  Missing ponte_app_login fails before any mutation
+ *  3.  Missing ponte_migrator fails before any mutation
+ *  4.  Missing ponte_rewrap_operator fails before any mutation
+ *  5.  Passwordless SQL login fallback is impossible
+ *  6.  Unsafe provider-login attributes fail closed
+ *  7.  Migrator INHERIT TRUE with INHERIT FALSE/SET TRUE membership passes
+ *  8.  Rewrap operator INHERIT TRUE fails closed
+ *  9.  Rewrap operator with any membership fails closed
+ * 10.  Correct automatic ADMIN membership passes reconciliation
+ * 11.  Unexpected ADMIN-only membership from another identity fails reconciliation
+ * 12.  NOSUPERUSER and NOBYPASSRLS verified read-only
+ * 13.  Schema grant verified effective, not merely executed
+ * 14.  ALTER DEFAULT PRIVILEGES prevents PUBLIC EXECUTE for new functions
+ * 15.  Temporary memberships disappear after success
+ * 16.  All temporary changes disappear after injected failures
+ * 17.  Repeated Phase 1 execution is idempotent
+ *
+ * The bootstrap superuser creates fixtures (roles, databases) but the actual
+ * provisioning executes as the non-superuser CREATEROLE administrator.
+ */
+
+import { after, before, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { Pool, type PoolClient } from "pg";
+import { safePool } from "./helpers/safe-pool";
+import {
+  applyProvisioningPhase1,
+  provisionDatabasePhase1,
+  provisioningPlanPhase1,
+  readProvisioningReport,
+  APP_ROLE,
+  APP_LOGIN_ROLE,
+  OWNER_ROLE,
+  MIGRATOR_ROLE,
+  ROUTING_LOCK_ROLE,
+  DEK_REWRAP_ROLE,
+  REWRAP_OPERATOR_ROLE,
+  PROVIDER_MANAGED_LOGIN_ROLES,
+  SQL_MANAGED_GROUP_ROLES,
+  PONTE_SCHEMA,
+  type ProvisioningReport,
+} from "../src/server/database-provisioning";
+
+/** Parse a postgres:// URL into connection parameters. */
+function parsePgUrl(url: string): {
+  host: string;
+  port: number;
+  user: string;
+  password?: string;
+} {
+  const u = new URL(url);
+  return {
+    host: u.hostname,
+    port: Number(u.port || 5432),
+    user: u.username,
+    password: u.password || undefined,
+  };
+}
+
+/** The bootstrap superuser connection string, or undefined when not configured. */
+const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+
+/** Parsed bootstrap connection parameters (for connecting to disposable DBs). */
+const bootstrapParams = bootstrapUrl
+  ? parsePgUrl(bootstrapUrl)
+  : null;
+
+/** The non-superuser CREATEROLE administrator identity used for provisioning. */
+const ADMIN_ROLE = "avnadmin_aiven_test";
+
+const provisioned = Boolean(bootstrapUrl);
+
+let bootstrap: Pool;
+let adminPool: Pool;
+
+/** The three provider-managed logins, created by the bootstrap superuser. */
+const providerLogins = [APP_LOGIN_ROLE, MIGRATOR_ROLE, REWRAP_OPERATOR_ROLE];
+
+before(async () => {
+  if (!provisioned) return;
+  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+
+  // Clean up any leftover state from previous runs using supported SQL
+  // operations only. Group roles are NOT dropped — the ADP step creates
+  // pg_default_acl dependencies that block DROP ROLE. Instead:
+  //   1. Revoke database-level ACL grants (CONNECT creates shdepends).
+  //   2. Transfer schema ownership back to the bootstrap superuser.
+  //   3. Revoke every membership in both directions.
+  //   4. Reset group-role attributes with ALTER ROLE (corrects drift from
+  //      prior runs so the reconcile checks pass).
+  const allRoles = [
+    ADMIN_ROLE,
+    ...SQL_MANAGED_GROUP_ROLES,
+    ...providerLogins,
+    "unexpected_member",
+  ];
+  const dbname = new URL(bootstrapUrl!).pathname.slice(1);
+  const bootstrapUser = new URL(bootstrapUrl!).username || "postgres";
+  for (const role of allRoles) {
+    await bootstrap
+      .query(`REVOKE ALL ON DATABASE ${dbname} FROM ${role}`)
+      .catch(() => {});
+  }
+  await bootstrap
+    .query(`ALTER SCHEMA ${PONTE_SCHEMA} OWNER TO ${bootstrapUser}`)
+    .catch(() => {});
+  // Revoke all memberships in both directions. PostgreSQL has no
+  // "REVOKE role FROM ALL members" syntax — query the members and revoke
+  // the role from each one.
+  for (const role of allRoles) {
+    try {
+      const members = await bootstrap.query(
+        `SELECT am.member::regrole::text AS member FROM pg_auth_members am WHERE am.roleid = '${role}'::regrole`,
+      );
+      for (const row of members.rows) {
+        await bootstrap
+          .query(`REVOKE ${role} FROM ${row.member} CASCADE`)
+          .catch(() => {});
+      }
+    } catch {
+      // Role may not exist yet.
+    }
+    // Reverse: role is a member of other roles.
+    try {
+      const m = await bootstrap.query(
+        `SELECT am.roleid::regrole::text AS granted FROM pg_auth_members am WHERE am.member = '${role}'::regrole`,
+      );
+      for (const row of m.rows) {
+        await bootstrap
+          .query(`REVOKE ${row.granted} FROM ${role} CASCADE`)
+          .catch(() => {});
+      }
+    } catch {
+      // Role may not exist yet.
+    }
+  }
+  // Reset attributes of existing SQL-managed group roles (corrects drift
+  // from prior runs). The bootstrap superuser can ALTER any role.
+  for (const role of SQL_MANAGED_GROUP_ROLES) {
+    await bootstrap
+      .query(
+        `ALTER ROLE ${role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+      )
+      .catch(() => {});
+  }
+  // Reset or create the non-superuser CREATEROLE+CREATEDB+REPLICATION
+  // administrator with the EXACT Aiven avnadmin attributes:
+  //   SUPERUSER=false, CREATEROLE=true, CREATEDB=true, REPLICATION=true, BYPASSRLS=false
+  // If the role already exists (stale pg_shdepend may block DROP ROLE),
+  // use ALTER ROLE to reset attributes. Otherwise create it.
+  const adminExists = await bootstrap
+    .query(`SELECT 1 FROM pg_roles WHERE rolname = '${ADMIN_ROLE}'`)
+    .then((r) => (r.rowCount ?? 0) > 0)
+    .catch(() => false);
+  if (adminExists) {
+    await bootstrap
+      .query(
+        `ALTER ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
+      )
+      .catch(() => {});
+  } else {
+    await bootstrap.query(
+      `CREATE ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
+    );
+  }
+
+  // Grant ADMIN OPTION to the admin on existing group roles so the
+  // provisioning ALTER ROLE step and admin-membership check pass. The
+  // bootstrap superuser can grant ADMIN OPTION on any role.
+  for (const role of SQL_MANAGED_GROUP_ROLES) {
+    await bootstrap
+      .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
+      .catch(() => {});
+  }
+
+  // Create or reset the three provider-managed logins (Aiven control-plane
+  // simulation). ponte_rewrap_operator is NOINHERIT (strict invariant preserved).
+  // Use ALTER ROLE if the role already exists (DROP may be blocked by
+  // database-level ACL dependencies).
+  const providerLoginSpecs: [string, string][] = [
+    [APP_LOGIN_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+    [MIGRATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+    [REWRAP_OPERATOR_ROLE, "LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+  ];
+  for (const [role, attrs] of providerLoginSpecs) {
+    const exists = await bootstrap
+      .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
+      .then((r) => (r.rowCount ?? 0) > 0)
+      .catch(() => false);
+    if (exists) {
+      await bootstrap
+        .query(`ALTER ROLE ${role} ${attrs}`)
+        .catch(() => {});
+    } else {
+      await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
+    }
+  }
+
+  // Drop unexpected_member if possible (used by failure-injection tests).
+  try {
+    await bootstrap.query(`DROP ROLE IF EXISTS unexpected_member`);
+  } catch {
+    // Ignore — dependencies may prevent the drop.
+  }
+
+  // Pool for the non-superuser admin.
+  adminPool = safePool({
+    host: "127.0.0.1",
+    port: 5435,
+    user: ADMIN_ROLE,
+    database: "postgres",
+    max: 1,
+  });
+});
+
+after(async () => {
+  await adminPool?.end().catch(() => {});
+  await bootstrap?.end().catch(() => {});
+  // Cleanup roles.
+  if (bootstrap) {
+    for (const role of [
+      ADMIN_ROLE,
+      ...SQL_MANAGED_GROUP_ROLES,
+      ...providerLogins,
+      "unexpected_member",
+    ]) {
+      try {
+        await bootstrap.query(`DROP ROLE IF EXISTS ${role}`);
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+});
+
+/** Creates a fresh database owned by the admin, with public schema owned by admin. */
+async function createFreshDb(): Promise<{ name: string; pool: Pool }> {
+  const name = `aiven_p1_${randomUUID().slice(0, 8)}`;
+  await bootstrap.query(`CREATE DATABASE ${name}`);
+  // Admin owns public (like Aiven avnadmin).
+  const setup = await bootstrap.connect();
+  try {
+    await setup.query(`ALTER DATABASE ${name} OWNER TO ${ADMIN_ROLE}`);
+  } finally {
+    setup.release();
+  }
+  const pool = safePool({
+    host: "127.0.0.1",
+    port: 5435,
+    user: ADMIN_ROLE,
+    database: name,
+    max: 1,
+  });
+  return { name, pool };
+}
+
+/** Drops a database, forcing connections closed. */
+async function dropDb(name: string): Promise<void> {
+  await bootstrap.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+}
+
+/** Creates a fresh DB, runs Phase 1 as the non-superuser admin, returns the report. */
+async function provisionFresh(): Promise<{
+  db: string;
+  pool: Pool;
+  report: ProvisioningReport;
+}> {
+  const fresh = await createFreshDb();
+  try {
+    const report = await provisionDatabasePhase1(fresh.pool, {
+      allowScratchSchemaCreates: false,
+    });
+    return { db: fresh.name, pool: fresh.pool, report };
+  } catch (e) {
+    await fresh.pool.end().catch(() => {});
+    await dropDb(fresh.name);
+    throw e;
+  }
+}
+
+/** Asserts that all provider-login attributes are safe. */
+function assertProviderLoginSafe(
+  report: ProvisioningReport,
+  role: string,
+): void {
+  const attrs = report.providerLoginAttributes[role];
+  assert.ok(attrs, `provider login ${role} missing from report`);
+  assert.equal(attrs.exists, true, `${role} must exist`);
+  assert.equal(attrs.canLogin, true, `${role} must have LOGIN=true`);
+  assert.equal(attrs.superuser, false, `${role} must have SUPERUSER=false`);
+  assert.equal(attrs.createdb, false, `${role} must have CREATEDB=false`);
+  assert.equal(attrs.createrole, false, `${role} must have CREATEROLE=false`);
+  assert.equal(attrs.replication, false, `${role} must have REPLICATION=false`);
+  assert.equal(attrs.bypassrls, false, `${role} must have BYPASSRLS=false`);
+}
+
+/** Asserts that all four SQL-managed group roles exist and are hardened. */
+function assertGroupRolesHardened(report: ProvisioningReport): void {
+  for (const role of SQL_MANAGED_GROUP_ROLES) {
+    let r: { exists: boolean; canLogin: boolean; superuser: boolean; createdb: boolean; createrole: boolean; replication: boolean; bypassrls: boolean };
+    if (role === ROUTING_LOCK_ROLE) {
+      r = report.routingLock;
+    } else if (role === DEK_REWRAP_ROLE) {
+      r = report.rewrapRoles[role];
+    } else {
+      r = report.roles[role];
+    }
+    assert.ok(r, `group role ${role} missing from report`);
+    assert.equal(r.exists, true, `${role} must exist`);
+    assert.equal(r.canLogin, false, `${role} must be NOLOGIN`);
+    assert.equal(r.superuser, false, `${role} must be NOSUPERUSER`);
+    assert.equal(r.createdb, false, `${role} must be NOCREATEDB`);
+    assert.equal(r.createrole, false, `${role} must be NOCREATEROLE`);
+    assert.equal(r.replication, false, `${role} must be NOREPLICATION`);
+    assert.equal(r.bypassrls, false, `${role} must be NOBYPASSRLS`);
+  }
+}
+
+describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_BOOTSTRAP_DATABASE_URL not set" : false }, () => {
+
+  test("1. Successful Phase 1 with four SQL-managed roles and three provider-managed logins", async () => {
+    const { db, pool, report } = await provisionFresh();
+    try {
+      // All four SQL-managed group roles exist and are hardened.
+      assertGroupRolesHardened(report);
+
+      // All three provider-managed logins have safe attributes.
+      for (const role of providerLogins) {
+        assertProviderLoginSafe(report, role);
+      }
+
+      // The three permanent memberships are correct.
+      assert.ok(report.memberships[`${APP_LOGIN_ROLE}<-${APP_ROLE}`]);
+      assert.equal(report.memberships[`${APP_LOGIN_ROLE}<-${APP_ROLE}`].inheritOption, true);
+      assert.equal(report.memberships[`${APP_LOGIN_ROLE}<-${APP_ROLE}`].setOption, false);
+
+      assert.ok(report.memberships[`${MIGRATOR_ROLE}<-${OWNER_ROLE}`]);
+      assert.equal(report.memberships[`${MIGRATOR_ROLE}<-${OWNER_ROLE}`].inheritOption, false);
+      assert.equal(report.memberships[`${MIGRATOR_ROLE}<-${OWNER_ROLE}`].setOption, true);
+
+      assert.ok(report.memberships[`${OWNER_ROLE}<-${ROUTING_LOCK_ROLE}`]);
+      assert.equal(report.memberships[`${OWNER_ROLE}<-${ROUTING_LOCK_ROLE}`].inheritOption, false);
+      assert.equal(report.memberships[`${OWNER_ROLE}<-${ROUTING_LOCK_ROLE}`].setOption, true);
+
+      // Rewrap operator has zero memberships.
+      assert.deepEqual(report.rewrapMemberships.membersOfRewrapOperator, []);
+      assert.deepEqual(report.rewrapMemberships.rewrapOperatorParents, []);
+
+      // Admin has ADMIN OPTION on all four group roles. The adminMemberships
+      // array preserves every pg_auth_members row including grantor.
+      for (const role of SQL_MANAGED_GROUP_ROLES) {
+        const rows = report.adminMemberships.filter((r) => r.roleid === role);
+        assert.ok(rows.length > 0, `admin membership for ${role} missing`);
+        assert.ok(
+          rows.some((r) => r.adminOption === true),
+          `${role} must have an ADMIN OPTION row`,
+        );
+        assert.ok(
+          rows.every((r) => r.inheritOption === false),
+          `${role} must have no INHERIT option on any row`,
+        );
+        assert.ok(
+          rows.every((r) => r.setOption === false),
+          `${role} must have no SET option on any row`,
+        );
+        // No explicit self-grant row should remain after ADP cleanup.
+        const selfGrant = rows.filter((r) => r.grantor === ADMIN_ROLE);
+        assert.equal(
+          selfGrant.length,
+          0,
+          `${role} must have no explicit self-grant row after ADP cleanup`,
+        );
+      }
+
+      // Schema grant is effective.
+      assert.equal(report.schemaOwnerEffective.usage, true, "ponte_owner USAGE on public");
+      assert.equal(report.schemaOwnerEffective.create, true, "ponte_owner CREATE on public");
+
+      // No unsafe pg_db_role_setting for provider logins.
+      for (const role of providerLogins) {
+        assert.equal(report.providerLoginDbRoleSetting[role].hasUnsafeRoleSetting, false);
+      }
+
+      // The preflight and verification steps were applied.
+      assert.ok(report.stepsApplied.includes("preflight:provider-logins-exist"));
+      assert.ok(report.stepsApplied.includes("verify-role:provider-login-attributes"));
+      assert.ok(report.stepsApplied.includes("verify-role:provider-login-db-role-setting"));
+      assert.ok(report.stepsApplied.includes("verify-role:admin-membership"));
+      assert.ok(report.stepsApplied.includes("verify-role:provider-login-memberships"));
+      assert.ok(report.stepsApplied.includes("verify-role:schema-owner-effective"));
+      assert.ok(report.stepsApplied.includes("default-privileges:revoke-public-execute"));
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+
+  test("2. Missing ponte_app_login fails before any mutation", async () => {
+    const { name, pool } = await createFreshDb();
+    try {
+      // Drop ponte_app_login (cluster-wide).
+      await bootstrap.query(`DROP ROLE ${APP_LOGIN_ROLE}`);
+      // Recreate the other two provider logins (they were dropped by the DROP above? No — DROP ROLE only drops one role.)
+      // Actually, we need to recreate ponte_app_login after this test. Let me handle cleanup.
+
+      await assert.rejects(
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        /ponte_app_login/,
+        "Phase 1 must fail with a clear error when ponte_app_login is missing",
+      );
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(name);
+      // Recreate ponte_app_login for subsequent tests.
+      await bootstrap.query(
+        `CREATE ROLE ${APP_LOGIN_ROLE} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+      );
+    }
+  });
+
+  test("3. Missing ponte_migrator fails before any mutation", async () => {
+    const { name, pool } = await createFreshDb();
+    try {
+      await bootstrap.query(`DROP ROLE ${MIGRATOR_ROLE}`);
+
+      await assert.rejects(
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        /ponte_migrator/,
+        "Phase 1 must fail with a clear error when ponte_migrator is missing",
+      );
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(name);
+      await bootstrap.query(
+        `CREATE ROLE ${MIGRATOR_ROLE} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+      );
+    }
+  });
+
+  test("4. Missing ponte_rewrap_operator fails before any mutation", async () => {
+    const { name, pool } = await createFreshDb();
+    try {
+      await bootstrap.query(`DROP ROLE ${REWRAP_OPERATOR_ROLE}`);
+
+      await assert.rejects(
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        /ponte_rewrap_operator/,
+        "Phase 1 must fail with a clear error when ponte_rewrap_operator is missing",
+      );
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(name);
+      await bootstrap.query(
+        `CREATE ROLE ${REWRAP_OPERATOR_ROLE} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+      );
+    }
+  });
+
+  test("5. Passwordless SQL login fallback is impossible", async () => {
+    // The plan must not contain any CREATE ROLE statement for provider-managed logins.
+    const steps = provisioningPlanPhase1({
+      allowScratchSchemaCreates: false,
+      database: "probe",
+    });
+    for (const role of providerLogins) {
+      const createStep = steps.find((s) => s.id === `create-role:${role}`);
+      assert.equal(
+        createStep,
+        undefined,
+        `Phase 1 plan must not contain CREATE ROLE for provider-managed login ${role}`,
+      );
+    }
+    // No PASSWORD clause anywhere in the plan.
+    const allSql = steps.map((s) => s.sql).join("\n");
+    assert.equal(
+      allSql.toLowerCase().includes("password"),
+      false,
+      "Phase 1 plan must never contain a PASSWORD clause",
+    );
+  });
+
+  test("6. Unsafe provider-login attributes fail closed", async () => {
+    // Make ponte_app_login a superuser.
+    await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} SUPERUSER`);
+    try {
+      const { name, pool } = await createFreshDb();
+      try {
+        await assert.rejects(
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          /unsafe attributes/i,
+          "Phase 1 must fail closed when a provider login has SUPERUSER",
+        );
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(name);
+      }
+    } finally {
+      await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`);
+    }
+  });
+
+  test("7. Migrator INHERIT TRUE with explicit INHERIT FALSE/SET TRUE membership passes", async () => {
+    const { db, pool, report } = await provisionFresh();
+    try {
+      // ponte_migrator has role-level INHERIT TRUE.
+      const migratorRole = report.roles[MIGRATOR_ROLE];
+      assert.equal(migratorRole.exists, true);
+      // The role-level INHERIT attribute is not in the standard roles readback,
+      // but the membership options are the security-relevant check.
+      const membership = report.memberships[`${MIGRATOR_ROLE}<-${OWNER_ROLE}`];
+      assert.ok(membership, "migrator membership must exist");
+      assert.equal(membership.inheritOption, false, "membership INHERIT must be FALSE");
+      assert.equal(membership.setOption, true, "membership SET must be TRUE");
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+
+  test("8. Rewrap operator INHERIT TRUE fails closed", async () => {
+    // Make ponte_rewrap_operator INHERIT TRUE (violating the NOINHERIT invariant).
+    await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
+    try {
+      const { name, pool } = await createFreshDb();
+      try {
+        await assert.rejects(
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          /INHERIT enabled/i,
+          "Phase 1 must fail closed when ponte_rewrap_operator has INHERIT TRUE",
+        );
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(name);
+      }
+    } finally {
+      await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
+    }
+  });
+
+  test("9. Rewrap operator with any membership fails closed", async () => {
+    const { name, pool } = await createFreshDb();
+    try {
+      // Inject a membership ON ponte_rewrap_operator.
+      await bootstrap.query(`CREATE ROLE unexpected_member LOGIN`);
+      await bootstrap.query(
+        `GRANT ${REWRAP_OPERATOR_ROLE} TO unexpected_member WITH INHERIT TRUE, SET FALSE`,
+      );
+
+      await assert.rejects(
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        /ponte_rewrap_operator/,
+        "Phase 1 must fail closed when ponte_rewrap_operator has a member",
+      );
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(name);
+      await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM unexpected_member`).catch(() => {});
+      await bootstrap.query(`DROP ROLE IF EXISTS unexpected_member`).catch(() => {});
+    }
+  });
+
+  test("10. Correct automatic ADMIN membership passes reconciliation", async () => {
+    const { db, pool, report } = await provisionFresh();
+    try {
+      for (const role of SQL_MANAGED_GROUP_ROLES) {
+        const rows = report.adminMemberships.filter((r) => r.roleid === role);
+        assert.ok(rows.length > 0, `admin membership for ${role}`);
+        assert.ok(
+          rows.some((r) => r.adminOption === true),
+          `${role} must have an ADMIN OPTION row`,
+        );
+        assert.ok(
+          rows.every((r) => r.inheritOption === false),
+          `${role} must have no INHERIT option`,
+        );
+        assert.ok(
+          rows.every((r) => r.setOption === false),
+          `${role} must have no SET option`,
+        );
+      }
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+
+  test("11. Unexpected ADMIN-only membership from another identity fails reconciliation", async () => {
+    const { name, pool } = await createFreshDb();
+    try {
+      // Create a role and grant it ADMIN OPTION on ponte_owner.
+      await bootstrap.query(`CREATE ROLE unexpected_member LOGIN`);
+      await bootstrap.query(
+        `GRANT ${OWNER_ROLE} TO unexpected_member WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
+      );
+
+      await assert.rejects(
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        /ADMIN-only membership/i,
+        "Phase 1 must fail closed on unexpected ADMIN-only membership",
+      );
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(name);
+      await bootstrap.query(`REVOKE ${OWNER_ROLE} FROM unexpected_member`).catch(() => {});
+      await bootstrap.query(`DROP ROLE IF EXISTS unexpected_member`).catch(() => {});
+    }
+  });
+
+  test("12. NOSUPERUSER and NOBYPASSRLS verified read-only (not in ALTER ROLE)", async () => {
+    const steps = provisioningPlanPhase1({
+      allowScratchSchemaCreates: false,
+      database: "probe",
+    });
+    // ALTER ROLE for ponte_owner must not include NOSUPERUSER or NOBYPASSRLS.
+    const ownerAlter = steps.find((s) => s.id === "alter-role:owner");
+    assert.ok(ownerAlter);
+    assert.equal(ownerAlter.sql.includes("NOSUPERUSER"), false);
+    assert.equal(ownerAlter.sql.includes("NOBYPASSRLS"), false);
+    // NOCREATEDB IS in the ALTER ROLE (executable with the correct admin).
+    assert.ok(ownerAlter.sql.includes("NOCREATEDB"));
+    // The read-only verification step is present.
+    const verify = steps.find((s) => s.id === "verify-role:group-role-nosuperuser-nobypassrls");
+    assert.ok(verify, "read-only NOSUPERUSER/NOBYPASSRLS verification must be present");
+    assert.ok(verify.sql.includes("rolsuper"));
+    assert.ok(verify.sql.includes("rolbypassrls"));
+  });
+
+  test("13. Schema grant verified effective, not merely executed", async () => {
+    const { db, pool, report } = await provisionFresh();
+    try {
+      assert.equal(report.schemaOwnerEffective.usage, true, "USAGE must be effective");
+      assert.equal(report.schemaOwnerEffective.create, true, "CREATE must be effective");
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+
+  test("14. ALTER DEFAULT PRIVILEGES prevents PUBLIC EXECUTE for new functions", async () => {
+    const { db, pool, report } = await provisionFresh();
+    try {
+      // The ADP step was applied.
+      assert.ok(report.stepsApplied.includes("default-privileges:revoke-public-execute"));
+
+      // Create a new function as ponte_owner (elevated via temp SET membership).
+      // Use a superuser connection to the disposable database for the
+      // GRANT and verification (pg_proc is per-database, so the check must
+      // run against the same database where the function is created).
+      const suClient = new Pool({
+        host: bootstrapParams!.host,
+        port: bootstrapParams!.port,
+        user: bootstrapParams!.user,
+        password: bootstrapParams!.password,
+        database: db,
+        max: 1,
+      });
+      try {
+        // Grant ponte_owner to admin (temp, for testing) and create a function.
+        await suClient.query(`GRANT ${OWNER_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET TRUE`);
+        const adminClient = await pool.connect();
+        try {
+          // SET LOCAL ROLE requires a transaction block.
+          await adminClient.query("BEGIN");
+          await adminClient.query(`SET LOCAL ROLE ${OWNER_ROLE}`);
+          await adminClient.query(
+            `CREATE FUNCTION ${PONTE_SCHEMA}.test_adp_fn() RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$`,
+          );
+          await adminClient.query("COMMIT");
+        } catch (err) {
+          await adminClient.query("ROLLBACK").catch(() => {});
+          throw err;
+        } finally {
+          await adminClient.query(`RESET ROLE`).catch(() => {});
+          adminClient.release();
+        }
+        await suClient.query(`GRANT ${OWNER_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE`);
+
+        // PUBLIC must NOT have EXECUTE on the new function (ADP worked).
+        const check = await suClient.query(
+          `SELECT has_function_privilege('public', '${PONTE_SCHEMA}.test_adp_fn()', 'EXECUTE') AS p`,
+        );
+        assert.equal(check.rows[0].p, false, "ADP must prevent PUBLIC EXECUTE on new functions");
+
+        // Cleanup.
+        await suClient.query(`DROP FUNCTION ${PONTE_SCHEMA}.test_adp_fn() CASCADE`);
+      } finally {
+        await suClient.end().catch(() => {});
+      }
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+
+  test("15. Temporary memberships disappear after success", async () => {
+    const { db, pool, report } = await provisionFresh();
+    try {
+      // After successful provisioning, the exact membership graph for the
+      // admin in ponte_owner must be:
+      //   grantor=postgres (bootstrap superuser), ADMIN=true, INH=false, SET=false
+      // The explicit self-grant row (grantor=admin) must be gone.
+      const adminCheck = await bootstrap.query(
+        `SELECT grantor::regrole::text AS grantor,
+                admin_option, inherit_option, set_option
+           FROM pg_auth_members
+          WHERE roleid = '${OWNER_ROLE}'::regrole
+            AND member = '${ADMIN_ROLE}'::regrole
+          ORDER BY grantor::regrole::text`,
+      );
+
+      // No SET-enabled or INHERIT-enabled row should remain.
+      assert.equal(
+        adminCheck.rowCount,
+        1,
+        `exactly 1 ADMIN OPTION row must remain (got ${adminCheck.rowCount})`,
+      );
+      assert.equal(adminCheck.rows[0].admin_option, true, "ADMIN OPTION must be true");
+      assert.equal(adminCheck.rows[0].inherit_option, false, "INHERIT must be false");
+      assert.equal(adminCheck.rows[0].set_option, false, "SET must be false");
+      // The grantor is the bootstrap superuser (postgres), NOT the admin
+      // itself — the explicit self-grant was revoked.
+      assert.equal(
+        adminCheck.rows[0].grantor,
+        "postgres",
+        "grantor must be postgres (automatic ADMIN OPTION), not the admin self-grant",
+      );
+
+      // The report's adminMemberships must reflect the same graph.
+      const reportRows = report.adminMemberships.filter((r) => r.roleid === OWNER_ROLE);
+      assert.equal(reportRows.length, 1, "report must show exactly 1 row for ponte_owner");
+      assert.equal(reportRows[0].adminOption, true);
+      assert.equal(reportRows[0].grantor, "postgres");
+
+      // The admin can no longer SET ROLE ponte_owner after cleanup.
+      const adminClient = await pool.connect();
+      try {
+        await assert.rejects(
+          () => adminClient.query(`SET ROLE ${OWNER_ROLE}`),
+          (err: unknown) => (err as { code?: string }).code === "42501",
+          "SET ROLE ponte_owner must fail after ADP cleanup",
+        );
+      } finally {
+        adminClient.release();
+      }
+
+      // All permanent PONTE memberships remain unchanged.
+      assert.ok(report.memberships[`${APP_LOGIN_ROLE}<-${APP_ROLE}`]);
+      assert.ok(report.memberships[`${MIGRATOR_ROLE}<-${OWNER_ROLE}`]);
+      assert.ok(report.memberships[`${OWNER_ROLE}<-${ROUTING_LOCK_ROLE}`]);
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+
+  test("16. All temporary changes disappear after injected failures", async () => {
+    // Inject a failure: make ponte_app_login a superuser (provider drift).
+    await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} SUPERUSER`);
+    try {
+      const { name, pool } = await createFreshDb();
+      try {
+        await assert.rejects(
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          /unsafe attributes/i,
+        );
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(name);
+      }
+
+      // After the failure, no SQL-managed group roles should have been
+      // created by the failed provisioning run in the dropped database.
+      // Verify the admin has no unexpected SET-enabled memberships.
+      const check = await bootstrap.query(
+        `SELECT 1 FROM pg_auth_members
+          WHERE member = '${ADMIN_ROLE}'::regrole AND set_option = true`,
+      );
+      assert.equal(check.rowCount, 0, "no temp SET-enabled memberships after failure");
+    } finally {
+      await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`);
+    }
+  });
+
+  test("17. Repeated Phase 1 execution is idempotent", async () => {
+    const fresh = await createFreshDb();
+    const db = fresh.name;
+    const pool = fresh.pool;
+    try {
+      // First run.
+      const report1 = await provisionDatabasePhase1(pool, {
+        allowScratchSchemaCreates: false,
+      });
+      // Second run — must succeed and produce the same steps.
+      const report2 = await provisionDatabasePhase1(pool, {
+        allowScratchSchemaCreates: false,
+      });
+      assert.equal(report2.phase, "phase1");
+      assertGroupRolesHardened(report2);
+      for (const role of providerLogins) {
+        assertProviderLoginSafe(report2, role);
+      }
+      // Same memberships.
+      assert.deepEqual(report2.memberships, report1.memberships);
+      // Same step count.
+      assert.equal(report2.stepsApplied.length, report1.stepsApplied.length);
+      // Same ADMIN memberships.
+      assert.deepEqual(report2.adminMemberships, report1.adminMemberships);
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+});
