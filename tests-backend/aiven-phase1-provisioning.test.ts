@@ -107,9 +107,17 @@ before(async () => {
   ];
   const dbname = new URL(bootstrapUrl!).pathname.slice(1);
   const bootstrapUser = new URL(bootstrapUrl!).username || "postgres";
+  // Revoke database-level ACL grants on the main database. CONNECT is
+  // needed by other backend tests, so re-grant it to provider logins
+  // immediately after (Phase 1 itself grants CONNECT).
   for (const role of allRoles) {
     await bootstrap
       .query(`REVOKE ALL ON DATABASE ${dbname} FROM ${role}`)
+      .catch(() => {});
+  }
+  for (const role of providerLogins) {
+    await bootstrap
+      .query(`GRANT CONNECT ON DATABASE ${dbname} TO ${role}`)
       .catch(() => {});
   }
   await bootstrap
@@ -214,12 +222,16 @@ before(async () => {
     // Ignore — dependencies may prevent the drop.
   }
 
-  // Pool for the non-superuser admin.
+  // Pool for the non-superuser admin. Derive host and port from the
+  // configured bootstrap URL so the test works against both local PG 18
+  // (port 5435) and GitHub Actions PostgreSQL (port 5432) without
+  // hardcoding either environment. The admin connects without a password
+  // because CI uses trust host authentication.
   adminPool = safePool({
-    host: "127.0.0.1",
-    port: 5435,
+    host: bootstrapParams!.host,
+    port: bootstrapParams!.port,
     user: ADMIN_ROLE,
-    database: "postgres",
+    database: new URL(bootstrapUrl!).pathname.slice(1) || "postgres",
     max: 1,
   });
 });
@@ -227,18 +239,22 @@ before(async () => {
 after(async () => {
   await adminPool?.end().catch(() => {});
   await bootstrap?.end().catch(() => {});
-  // Cleanup roles.
+  // Cleanup: revoke memberships created by this test's GRANT ADMIN OPTION,
+  // then drop the test admin and unexpected_member. Provider logins and
+  // SQL-managed group roles are shared cluster-wide fixtures needed by other
+  // backend tests — do NOT drop them here.
   if (bootstrap) {
-    for (const role of [
-      ADMIN_ROLE,
-      ...SQL_MANAGED_GROUP_ROLES,
-      ...providerLogins,
-      "unexpected_member",
-    ]) {
+    // Revoke ADMIN OPTION memberships from group roles back to admin.
+    for (const role of SQL_MANAGED_GROUP_ROLES) {
+      await bootstrap
+        .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
+        .catch(() => {});
+    }
+    for (const role of [ADMIN_ROLE, "unexpected_member"]) {
       try {
         await bootstrap.query(`DROP ROLE IF EXISTS ${role}`);
       } catch {
-        // Ignore.
+        // Ignore — dependencies may prevent the drop.
       }
     }
   }
@@ -256,8 +272,8 @@ async function createFreshDb(): Promise<{ name: string; pool: Pool }> {
     setup.release();
   }
   const pool = safePool({
-    host: "127.0.0.1",
-    port: 5435,
+    host: bootstrapParams!.host,
+    port: bootstrapParams!.port,
     user: ADMIN_ROLE,
     database: name,
     max: 1,
@@ -268,6 +284,49 @@ async function createFreshDb(): Promise<{ name: string; pool: Pool }> {
 /** Drops a database, forcing connections closed. */
 async function dropDb(name: string): Promise<void> {
   await bootstrap.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+}
+
+/**
+ * Hides a provider-managed login role so a test can simulate its absence.
+ *
+ * PostgreSQL refuses `DROP ROLE` when the role holds database-level
+ * CONNECT grants (Phase 1 grants CONNECT on every database). Revoking
+ * CONNECT does not remove stale `pg_shdepend` entries from previously
+ * dropped databases. Instead, this helper renames the role to a temporary
+ * backup name, making it invisible to the preflight check without
+ * destroying the role or its dependencies.
+ */
+async function hideProviderRole(role: string): Promise<void> {
+  const backup = `${role}_test_hidden`;
+  // Rename away so the preflight sees the role as missing.
+  await bootstrap
+    .query(`ALTER ROLE ${role} RENAME TO ${backup}`)
+    .catch(() => {});
+}
+
+/** Restore a provider-managed login role after a test has hidden it. */
+async function restoreProviderLogin(role: string, attrs: string): Promise<void> {
+  const backup = `${role}_test_hidden`;
+  // If the role was renamed to the backup, rename it back and reset attrs.
+  const backupExists = await bootstrap
+    .query(`SELECT 1 FROM pg_roles WHERE rolname = '${backup}'`)
+    .then((r) => (r.rowCount ?? 0) > 0)
+    .catch(() => false);
+  if (backupExists) {
+    await bootstrap
+      .query(`ALTER ROLE ${backup} RENAME TO ${role}`)
+      .catch(() => {});
+  }
+  // If the role still exists under its original name, reset attributes.
+  const exists = await bootstrap
+    .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
+    .then((r) => (r.rowCount ?? 0) > 0)
+    .catch(() => false);
+  if (exists) {
+    await bootstrap.query(`ALTER ROLE ${role} ${attrs}`).catch(() => {});
+  } else {
+    await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
+  }
 }
 
 /** Creates a fresh DB, runs Phase 1 as the non-superuser admin, returns the report. */
@@ -409,10 +468,8 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
   test("2. Missing ponte_app_login fails before any mutation", async () => {
     const { name, pool } = await createFreshDb();
     try {
-      // Drop ponte_app_login (cluster-wide).
-      await bootstrap.query(`DROP ROLE ${APP_LOGIN_ROLE}`);
-      // Recreate the other two provider logins (they were dropped by the DROP above? No — DROP ROLE only drops one role.)
-      // Actually, we need to recreate ponte_app_login after this test. Let me handle cleanup.
+      // Drop ponte_app_login (cluster-wide) so preflight fails closed.
+      await hideProviderRole(APP_LOGIN_ROLE);
 
       await assert.rejects(
         () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
@@ -422,9 +479,10 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       await pool.end().catch(() => {});
       await dropDb(name);
-      // Recreate ponte_app_login for subsequent tests.
-      await bootstrap.query(
-        `CREATE ROLE ${APP_LOGIN_ROLE} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+      // Restore ponte_app_login for subsequent tests.
+      await restoreProviderLogin(
+        APP_LOGIN_ROLE,
+        "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
       );
     }
   });
@@ -432,7 +490,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
   test("3. Missing ponte_migrator fails before any mutation", async () => {
     const { name, pool } = await createFreshDb();
     try {
-      await bootstrap.query(`DROP ROLE ${MIGRATOR_ROLE}`);
+      await hideProviderRole(MIGRATOR_ROLE);
 
       await assert.rejects(
         () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
@@ -442,8 +500,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       await pool.end().catch(() => {});
       await dropDb(name);
-      await bootstrap.query(
-        `CREATE ROLE ${MIGRATOR_ROLE} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+      await restoreProviderLogin(
+        MIGRATOR_ROLE,
+        "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
       );
     }
   });
@@ -451,7 +510,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
   test("4. Missing ponte_rewrap_operator fails before any mutation", async () => {
     const { name, pool } = await createFreshDb();
     try {
-      await bootstrap.query(`DROP ROLE ${REWRAP_OPERATOR_ROLE}`);
+      await hideProviderRole(REWRAP_OPERATOR_ROLE);
 
       await assert.rejects(
         () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
@@ -461,8 +520,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       await pool.end().catch(() => {});
       await dropDb(name);
-      await bootstrap.query(
-        `CREATE ROLE ${REWRAP_OPERATOR_ROLE} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
+      await restoreProviderLogin(
+        REWRAP_OPERATOR_ROLE,
+        "LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
       );
     }
   });

@@ -557,10 +557,14 @@ Render Free (Next.js)  --TLS, pooled-->  Neon PgBouncer  -->  Neon Postgres
 | `PONTE_DATABASE_URL_DIRECT` | GitHub Actions **secret** | Neon **direct** | `neondb_owner` | The database workflow only |
 
 The roles are created by the provisioning operations (§20), not typed into the
-console: Phase 1 creates `ponte_owner` (NOLOGIN), `ponte_app_login` (LOGIN) and
-the lock/migrator roles; Phase 2 applies the application's exact object
-privileges after migrations. `neondb_owner` remains Neon's own superuser and is
-used **only** for administrative connections from the workflow.
+console: Phase 1 creates the SQL-managed group roles (`ponte_owner` NOLOGIN,
+`ponte_app`, `ponte_routing_lock`, `ponte_dek_rewrap`) and applies hardened
+attributes and memberships; the three provider-managed login identities
+(`ponte_app_login`, `ponte_migrator`, `ponte_rewrap_operator`) must **already
+exist** before Phase 1 runs — Phase 1 verifies them read-only and fails closed
+if any are missing. Phase 2 applies the application's exact object privileges
+after migrations. `neondb_owner` remains Neon's own superuser and is used
+**only** for administrative connections from the workflow.
 
 Rules the code now enforces, not merely documents:
 
@@ -841,9 +845,16 @@ What each run does:
    run on a database that has not been migrated yet. It is deliberately placed
    before the migration gate: `scripts/migrate.ts` executes
    `SET LOCAL ROLE ponte_owner`, so the role must exist first on a fresh
-   database. Phase 1 creates `ponte_owner` (NOLOGIN), `ponte_app_login`
-   (LOGIN), the lock and migrator roles, and asserts their hardened attribute
-   sets. It is idempotent — re-running it is a no-op. It takes **no** tenant
+   database. Phase 1 creates the SQL-managed group roles (`ponte_owner`
+   NOLOGIN, `ponte_app`, `ponte_routing_lock`, `ponte_dek_rewrap`), applies
+   hardened attributes and memberships, and verifies — read-only — that the
+   three provider-managed logins (`ponte_app_login`, `ponte_migrator`,
+   `ponte_rewrap_operator`) already exist with safe attributes. If any
+   provider-managed login is missing, Phase 1 **fails closed** before any
+   mutation; it does **not** create a SQL login fallback. The provider-managed
+   logins are created and managed by the database provider's control plane
+   (e.g. Aiven, Neon), which also supplies their authentication credentials.
+   It is idempotent — re-running it is a no-op. It takes **no** tenant
    inputs; supplying `business_id`/`business_name` is refused with
    `UNEXPECTED_INPUT`.
 3. **`migrate`** — applies every migration on disk (`migrations/001…009`)
@@ -893,13 +904,24 @@ What each run does:
 > stop. No Stage A credential provisioning proceeds until an acceptable,
 > compliant alternative is documented and explicitly approved by the owner.
 
-**Current state (Phase 1).** Phase 1 creates `ponte_app_login` with the
-`LOGIN` attribute but **no password** — role creation never embeds a password
-in SQL, a log, a workflow argument, or a commit.
+**Current state (Phase 1).** Phase 1 **no longer creates** `ponte_app_login`.
+Phase 1 requires the three provider-managed logins (`ponte_app_login`,
+`ponte_migrator`, `ponte_rewrap_operator`) to **already exist** before any
+provisioning mutation. It verifies their attributes read-only and **fails
+closed** if any are missing — it does not create a SQL login fallback, does
+not issue a `PASSWORD` clause, and does not create a replacement login. The
+provider-managed logins are created and managed by the database provider's
+control plane (e.g. Aiven, Neon), which also supplies their authentication
+credentials. PONTE never embeds a password in SQL, a log, a workflow argument,
+or a commit.
 
-**Verified blocker (Phase 1.3.13, unchanged).** The Console/CLI/API
-password-reset operation does **not** support a SQL-created role whose
-password is NULL:
+**Separate unresolved blocker (Neon credential provisioning).** The blocker
+described in this section is distinct from the Phase 1 provider-login
+requirement above. Phase 1's fail-closed preflight ensures PONTE does not
+create a passwordless SQL login — but on Neon, the question of how the
+provider's control plane creates `ponte_app_login` with a usable first
+password remains open. The Console/CLI/API
+password-reset operation does **not** support a role whose password is NULL:
 
 - Neon's first-party SDK states it directly — "The API refuses to reset the
   password of a role that has none" — in
@@ -952,17 +974,19 @@ No sufficiently documented, compliant alternative is currently available.
 
 **Consequences.**
 
-- **FINDING 1 remains blocked by FINDING 2.** Phase 1 still creates
-  `ponte_app_login` LOGIN with no password, which contradicts the
-  `NOLOGIN PASSWORD` creation the earlier §20a described. Resolving that
-  contradiction requires a compliant first-password mechanism; the only
-  supported mechanism carries the rejected statement-logging exposure, so
-  the source change cannot proceed.
+- **FINDING 1 remains blocked by FINDING 2.** Phase 1 now requires
+  `ponte_app_login` to exist as a provider-managed login and fails closed if
+  it is absent — it no longer creates a passwordless SQL login. The remaining
+  blocker is the separate Neon credential-provisioning question: how the
+  provider's control plane creates `ponte_app_login` with a usable first
+  password. The only supported mechanism described here carries the rejected
+  statement-logging exposure, so no compliant first-password mechanism is
+  available and Stage A credential provisioning cannot proceed.
 - **Stage A credential provisioning must not proceed** until an acceptable
-  alternative is documented and explicitly approved. Until then,
-  `ponte_app_login` remains passwordless and the application cannot
-  authenticate; treat this as an open deployment blocker, not a step to
-  work around.
+  alternative is documented and explicitly approved. Until then, the
+  provider-managed `ponte_app_login` role has no usable password on Neon and
+  the application cannot authenticate; treat this as an open deployment
+  blocker, not a step to work around.
 
 **What this section does not do.** It does not implement, recommend, or
 operationalize the bootstrap-password design, and it does not present the
@@ -971,12 +995,14 @@ that re-presents the bootstrap sequence as an approved route must reverse
 this STOP decision explicitly.
 
 Roles created through the Neon console/CLI/API are granted `neon_superuser`
-membership; roles created with **SQL** (which is how Phase 1 creates them)
-receive only basic public schema privileges. That is intentional:
-`ponte_app_login` is deliberately **not** a superuser — Phase 2 grants it the
-exact application privileges, and nothing more. `neondb_owner` remains the
-workflow-only administrative connection and is never the Render application
-login (§3a).
+membership; roles created with **SQL** (which is how Phase 1 creates the
+SQL-managed group roles) receive only basic public schema privileges. The
+provider-managed logins (`ponte_app_login`, `ponte_migrator`,
+`ponte_rewrap_operator`) are created by the provider's control plane, not by
+Phase 1 SQL. That is intentional: `ponte_app_login` is deliberately **not** a
+superuser — Phase 2 grants it the exact application privileges, and nothing
+more. `neondb_owner` remains the workflow-only administrative connection and is
+never the Render application login (§3a).
 
 Inputs are validated before the database secret is placed in the job
 environment: a wrong actor, a non-`main` ref, a malformed UUID, a name with
