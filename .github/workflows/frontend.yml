@@ -30,11 +30,15 @@ jobs:
           POSTGRES_USER: ponte
           POSTGRES_PASSWORD: ci-only-password
           POSTGRES_DB: ponte_test
-          # Phase 2C.2B: the provisioned login roles (ponte_app_login,
-          # ponte_migrator) are created without a password by `db:provision`.
-          # CI is an ephemeral, localhost-only service, so host authentication
-          # is trust; the superuser bootstrap URL below still authenticates and
-          # the two provisioned logins connect without a stored secret.
+          # Phase 2D.23: the provider-managed login roles (ponte_app_login,
+          # ponte_migrator, ponte_rewrap_operator) are NOT created by
+          # `db:provision` — Phase 1 now requires them to exist before any
+          # provisioning mutation and fails closed if any are missing. A CI
+          # fixture step below creates them as disposable provider-simulated
+          # identities using only supported SQL. CI is an ephemeral,
+          # localhost-only service, so host authentication is trust; the
+          # superuser bootstrap URL below still authenticates and the three
+          # provider-simulated logins connect without a stored secret.
           POSTGRES_HOST_AUTH_METHOD: trust
         ports: ['5432:5432']
         options: >-
@@ -60,8 +64,9 @@ jobs:
     env:
       NEXT_TELEMETRY_DISABLED: '1'
       # The application identity the backend suite and the app under test run
-      # as. `db:provision` creates this login; every ordinary query and every
-      # `42501` assertion depends on it holding only the provisioned grants.
+      # as. Created by the CI provider-identity fixture step (not by
+      # `db:provision`); every ordinary query and every `42501` assertion
+      # depends on it holding only the provisioned grants.
       DATABASE_URL: postgres://ponte_app_login@localhost:5432/ponte_test
       # The administrative identity (ponte_migrator) used by the test admin
       # helper for TRUNCATE/DELETE/private reads. Distinct from DATABASE_URL so
@@ -116,13 +121,43 @@ jobs:
               await client.end();
             })().catch((error) => { console.error(error); process.exit(1); });
           "
+      # Phase 2D.23: CI-only provider-identity fixture setup. Phase 1
+      # provisioning now requires the three provider-managed login roles
+      # (ponte_app_login, ponte_migrator, ponte_rewrap_operator) to already
+      # exist before any provisioning mutation; it fails closed if any are
+      # missing. This step simulates the Aiven/Neon control plane by creating
+      # them as disposable CI fixtures using only supported SQL. These roles
+      # are NOT created by `db:provision` — that SQL login fallback was
+      # removed by design. ponte_rewrap_operator uses NOINHERIT (strict
+      # invariant preserved). The bootstrap superuser can CREATE ROLE.
+      - name: Create provider-managed login fixtures (CI-only)
+        run: |
+          node -e "
+            const { Pool } = require('pg');
+            (async () => {
+              const pool = new Pool({
+                connectionString: process.env.PONTE_BOOTSTRAP_DATABASE_URL,
+                max: 1
+              });
+              const sql = [
+                'CREATE ROLE ponte_app_login LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
+                'CREATE ROLE ponte_migrator LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
+                'CREATE ROLE ponte_rewrap_operator LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
+              ];
+              for (const s of sql) {
+                await pool.query(s);
+              }
+              await pool.end();
+              console.log('Provider-managed login fixtures created.');
+            })().catch((error) => { console.error(error); process.exit(1); });
+          "
       # Phase 2C.2B two-phase provisioning. Phase 1 is the pre-migration
-      # bootstrap: roles, memberships, ACL/CONNECT, owner schema privileges,
-      # test-only CREATE, default-function hardening. None of it references
-      # application tables, so it is valid on the fresh CI database. `--test`
-      # also grants CREATE ON DATABASE for the scratch schemas test:migrations
-      # creates. `db:migrate` then elevates with `SET LOCAL ROLE ponte_owner`,
-      # which only exists once Phase 1 has run.
+      # bootstrap: role hardening, memberships, ACL/CONNECT, owner schema
+      # privileges, test-only CREATE, default-function hardening. None of it
+      # references application tables, so it is valid on the fresh CI database.
+      # `--test` also grants CREATE ON DATABASE for the scratch schemas
+      # test:migrations creates. `db:migrate` then elevates with
+      # `SET LOCAL ROLE ponte_owner`, which only exists once Phase 1 has run.
       - run: DATABASE_URL=$PONTE_BOOTSTRAP_DATABASE_URL npm run db:provision -- --phase 1 --test
       # Migrations create the tables and trigger functions, owned by ponte_owner.
       - run: DATABASE_URL=$PONTE_BOOTSTRAP_DATABASE_URL npm run db:migrate

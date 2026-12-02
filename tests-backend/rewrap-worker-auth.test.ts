@@ -35,6 +35,8 @@ import { Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
 import { applyMigrations } from "../scripts/migrate";
 import {
+  APP_LOGIN_ROLE,
+  MIGRATOR_ROLE,
   REWRAP_OPERATOR_ROLE,
   provisionDatabasePhase1,
 } from "../src/server/database-provisioning";
@@ -81,6 +83,31 @@ function createSuperuserPool(connectionString: string): Pool {
 before(async () => {
   if (!provisioned || !isolatedUrl) return;
   superuserPool = createSuperuserPool(isolatedUrl);
+
+  // Create the three provider-managed login fixtures on the isolated
+  // cluster before provisioning. Phase 1 requires these identities to
+  // exist before any mutation and fails closed if absent. The isolated
+  // cluster is a fresh disposable PostgreSQL with no provider control
+  // plane, so we create them as test-only fixtures (idempotent — ALTER
+  // ROLE if the role already exists, CREATE ROLE otherwise). This is
+  // test setup only — production provisioning never creates provider
+  // logins through SQL.
+  const fixtureSpecs: [string, string][] = [
+    [APP_LOGIN_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+    [MIGRATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+    [REWRAP_OPERATOR_ROLE, "LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+  ];
+  for (const [role, attrs] of fixtureSpecs) {
+    const exists = await superuserPool
+      .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
+      .then((r) => (r.rowCount ?? 0) > 0)
+      .catch(() => false);
+    if (exists) {
+      await superuserPool.query(`ALTER ROLE ${role} ${attrs}`).catch(() => {});
+    } else {
+      await superuserPool.query(`CREATE ROLE ${role} ${attrs}`);
+    }
+  }
 });
 
 after(async () => {

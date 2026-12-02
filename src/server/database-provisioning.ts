@@ -41,7 +41,7 @@ import { Pool } from "pg";
  * identifier — the Phase 2C.3 label it replaced described the earlier base
  * contract only and no longer describes the provisioned surface.
  */
-export const PROVISIONING_VERSION = "phase2d23-dek-rewrapping";
+export const PROVISIONING_VERSION = "phase2d23-aiven-compatible-phase1";
 
 /** The only schema this design touches. */
 export const PONTE_SCHEMA = "public";
@@ -90,6 +90,31 @@ export const ROUTING_LOCK_MEMBERSHIP_ARGS = "p_business_id uuid, p_user_id uuid"
  */
 export const DEK_REWRAP_ROLE = "ponte_dek_rewrap";
 export const REWRAP_OPERATOR_ROLE = "ponte_rewrap_operator";
+
+/**
+ * The three identities created and managed by the Aiven provider control
+ * plane. PONTE must NEVER create these roles through SQL — they are supplied
+ * by the provider with authentication credentials. Phase 1 verifies their
+ * existence and attributes read-only before any mutation, and fails closed
+ * if any is missing or has unsafe attributes.
+ */
+export const PROVIDER_MANAGED_LOGIN_ROLES = [
+  APP_LOGIN_ROLE,
+  MIGRATOR_ROLE,
+  REWRAP_OPERATOR_ROLE,
+] as const;
+
+/**
+ * The four SQL-managed PONTE group roles. These are created by the
+ * non-superuser CREATEROLE administrator and are the only roles Phase 1
+ * creates through SQL.
+ */
+export const SQL_MANAGED_GROUP_ROLES = [
+  OWNER_ROLE,
+  APP_ROLE,
+  ROUTING_LOCK_ROLE,
+  DEK_REWRAP_ROLE,
+] as const;
 
 /** The exact identity arguments of the internal chain validator. */
 export const DEK_WRAPPING_VALIDATOR_ARGS = "p_evidence_record_id uuid";
@@ -555,6 +580,53 @@ export type ProvisioningReport = {
     privilegeType: string;
   }[];
   triggerFunctionPublicExecute: Record<string, boolean>;
+  /**
+   * Phase 1 Aiven-compatible: read-only verification of provider-managed login
+   * attributes. Each entry records whether the provider login exists and its
+   * catalogue attribute values. All three must have LOGIN=true and
+   * SUPERUSER/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS all false.
+   */
+  providerLoginAttributes: Record<
+    string,
+    {
+      exists: boolean;
+      canLogin: boolean;
+      superuser: boolean;
+      createdb: boolean;
+      createrole: boolean;
+      replication: boolean;
+      bypassrls: boolean;
+    }
+  >;
+  /**
+   * Phase 1 Aiven-compatible: read-only `pg_db_role_setting` inspection for
+   * each provider-managed login. `hasUnsafeRoleSetting` is true when a
+   * role-specific default `role=` setting exists. This replaces the
+   * unexecutable `ALTER ROLE ... RESET ROLE` operations.
+   */
+  providerLoginDbRoleSetting: Record<string, { hasUnsafeRoleSetting: boolean }>;
+  /**
+   * Phase 1 Aiven-compatible: all `pg_auth_members` rows for the
+   * authenticated administrator's memberships in each SQL-managed group
+   * role. Preserves every row (including duplicate role/member pairs with
+   * different grantors), the grantor, and all three option flags. The
+   * complete expected membership graph is compared during reconciliation.
+   */
+  adminMemberships: {
+    roleid: string;
+    grantor: string;
+    member: string;
+    adminOption: boolean;
+    inheritOption: boolean;
+    setOption: boolean;
+  }[];
+  /**
+   * Phase 1 Aiven-compatible: effective schema privilege verification for
+   * `ponte_owner` on the app schema. `usage` and `create` are read via
+   * `has_schema_privilege` — a successful SQL response alone is not sufficient
+   * evidence that the GRANT was effective.
+   */
+  schemaOwnerEffective: { usage: boolean; create: boolean };
   stepsApplied: string[];
 };
 
@@ -634,66 +706,166 @@ DO $$ BEGIN
 END $$;`,
   });
 
-  // (2) Roles. `CREATE ROLE` is not idempotent, so each is guarded. Every
-  //     role is created with the hardening attributes so a fresh role is
-  //     never a superuser or otherwise privileged.
+  // (2) Preflight: provider-managed logins must exist. These three identities
+  //     (`ponte_app_login`, `ponte_migrator`, `ponte_rewrap_operator`) are
+  //     created and managed by the Aiven provider control plane, which supplies
+  //     their authentication credentials. PONTE must NEVER create them through
+  //     SQL. This read-only check runs before any mutation; if any identity is
+  //     missing, provisioning stops with a clear error and does not create a
+  //     passwordless SQL fallback.
+  steps.push({
+    id: "preflight:provider-logins-exist",
+    sql: `
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_LOGIN_ROLE}') THEN
+    RAISE EXCEPTION
+      'Provider-managed identity % does not exist; create it through the provider control plane before provisioning',
+      '${APP_LOGIN_ROLE}';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${MIGRATOR_ROLE}') THEN
+    RAISE EXCEPTION
+      'Provider-managed identity % does not exist; create it through the provider control plane before provisioning',
+      '${MIGRATOR_ROLE}';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}') THEN
+    RAISE EXCEPTION
+      'Provider-managed identity % does not exist; create it through the provider control plane before provisioning',
+      '${REWRAP_OPERATOR_ROLE}';
+  END IF;
+END $$;`,
+  });
+
+  // (2b) Read-only verification of provider-login attributes. No ALTER ROLE
+  //      or RESET ROLE is issued against provider-managed identities — they
+  //      cannot be altered by a non-superuser CREATEROLE administrator (no
+  //      ADMIN OPTION). Instead, verify the catalogue state read-only and
+  //      fail closed on any unsafe attribute. All three must satisfy:
+  //      LOGIN=true, SUPERUSER=false, CREATEDB=false, CREATEROLE=false,
+  //      REPLICATION=false, BYPASSRLS=false.
+  steps.push({
+    id: "verify-role:provider-login-attributes",
+    sql: `
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_LOGIN_ROLE}'
+             AND (NOT rolcanlogin OR rolsuper OR rolcreatedb
+                  OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
+    RAISE EXCEPTION
+      'ponte_app_login has unsafe attributes (LOGIN/superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile via the provider control plane';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${MIGRATOR_ROLE}'
+             AND (NOT rolcanlogin OR rolsuper OR rolcreatedb
+                  OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
+    RAISE EXCEPTION
+      'ponte_migrator has unsafe attributes (LOGIN/superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile via the provider control plane';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'
+             AND (NOT rolcanlogin OR rolsuper OR rolcreatedb
+                  OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
+    RAISE EXCEPTION
+      'ponte_rewrap_operator has unsafe attributes (LOGIN/superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile via the provider control plane';
+  END IF;
+END $$;`,
+  });
+
+  // (2c) Read-only verification of `pg_db_role_setting` for each provider
+  //      login. RESET ROLE cannot be executed against provider-created logins
+  //      (no ADMIN OPTION). Instead, inspect the catalogue for role-specific
+  //      default `role=` settings. An unsafe default role setting fails
+  //      closed; an unrelated safe setting (e.g. `search_path`) does not.
+  steps.push({
+    id: "verify-role:provider-login-db-role-setting",
+    sql: `
+DO $$ DECLARE
+  unsafe boolean;
+BEGIN
+  SELECT INTO unsafe EXISTS (
+    SELECT 1 FROM pg_db_role_setting s
+    JOIN pg_roles ro ON ro.oid = s.setrole
+    WHERE ro.rolname = ANY(ARRAY[
+      '${APP_LOGIN_ROLE}',
+      '${MIGRATOR_ROLE}',
+      '${REWRAP_OPERATOR_ROLE}'
+    ])
+      AND s.setconfig IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM unnest(s.setconfig) AS entry
+        WHERE entry LIKE 'role=%'
+      )
+  );
+  IF unsafe THEN
+    RAISE EXCEPTION
+      'Provider-managed login has an unsafe role-specific default role setting in pg_db_role_setting; reconcile via the provider control plane';
+  END IF;
+END $$;`,
+  });
+
+  // (3) SQL-managed group roles. `CREATE ROLE` is not idempotent, so each is
+  //     guarded. These four roles are created by the non-superuser CREATEROLE
+  //     administrator and are the ONLY roles Phase 1 creates through SQL.
+  //     Provider-managed logins are never created here.
   steps.push(createRoleStatement(OWNER_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`));
   steps.push(createRoleStatement(APP_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`));
-  steps.push(
-    createRoleStatement(
-      MIGRATOR_ROLE,
-      `LOGIN NOINHERIT ${ROLE_HARDENING_ATTRIBUTES}`,
-    ),
-  );
-  steps.push(
-    createRoleStatement(APP_LOGIN_ROLE, `LOGIN ${ROLE_HARDENING_ATTRIBUTES}`),
-  );
-
-  // (3) Correct existing role attributes. A guarded `CREATE ROLE` never
-  //     repairs a role created by an earlier run with different attributes,
-  //     so every run re-asserts both the LOGIN setting and the hardening
-  //     attributes to repair drift.
-  steps.push({
-    id: "alter-role:owner",
-    sql: `ALTER ROLE ${OWNER_ROLE} NOLOGIN ${ROLE_HARDENING_ATTRIBUTES};`,
-  });
-  steps.push({
-    id: "alter-role:app",
-    sql: `ALTER ROLE ${APP_ROLE} NOLOGIN ${ROLE_HARDENING_ATTRIBUTES};`,
-  });
-  steps.push({
-    id: "alter-role:migrator",
-    sql: `ALTER ROLE ${MIGRATOR_ROLE} LOGIN NOINHERIT ${ROLE_HARDENING_ATTRIBUTES};`,
-  });
-  steps.push({
-    id: "alter-role:app-login",
-    sql: `ALTER ROLE ${APP_LOGIN_ROLE} LOGIN ${ROLE_HARDENING_ATTRIBUTES};`,
-  });
-  // Defence in depth: an earlier design attached a session-level default
-  // elevation to the migrator. Elevation must be transaction-local only.
-  steps.push({
-    id: "alter-role:migrator-reset-role",
-    sql: `ALTER ROLE ${MIGRATOR_ROLE} RESET ROLE;`,
-  });
-
-  // (3b) Phase 2C.3: the dedicated lock-owner role. Created NOLOGIN and
-  //      hardened like every other managed role.
   steps.push(
     createRoleStatement(
       ROUTING_LOCK_ROLE,
       `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`,
     ),
   );
+  steps.push(
+    createRoleStatement(
+      DEK_REWRAP_ROLE,
+      `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`,
+    ),
+  );
 
-  // (3c) Phase 2C.3: existing-role reconciliation. Unlike the other managed
-  //      roles — whose attribute drift is repaired in place — an existing
-  //      `ponte_routing_lock` is never silently altered, dropped, or
-  //      recreated. A role with LOGIN or any superuser-class attribute, an
-  //      unexpected member, or a parent membership is a security-relevant
-  //      drift that must fail explicitly so an operator reconciles it by
-  //      hand. The expected `ponte_owner` membership is not checked here:
-  //      its options are re-stated by the grant below, which corrects drift
-  //      without failing.
+  // (3b) Correct existing SQL-managed group-role attributes. The ALTER ROLE
+  //      includes the attributes the Aiven-like CREATEROLE+CREATEDB+REPLICATION
+  //      administrator can actually change (it has automatic ADMIN OPTION on
+  //      roles it created): NOLOGIN, NOINHERIT, NOCREATEDB, NOCREATEROLE,
+  //      NOREPLICATION. NOSUPERUSER and NOBYPASSRLS are NOT in the ALTER —
+  //      a non-superuser admin cannot change SUPERUSER (42501: "Only roles
+  //      with the SUPERUSER attribute may change the SUPERUSER attribute")
+  //      and cannot change BYPASSRLS when it does not possess BYPASSRLS
+  //      (42501: "Only roles with the BYPASSRLS attribute may change the
+  //      BYPASSRLS attribute"). These two are verified read-only below.
+  steps.push({
+    id: "alter-role:owner",
+    sql: `ALTER ROLE ${OWNER_ROLE} NOLOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION;`,
+  });
+  steps.push({
+    id: "alter-role:app",
+    sql: `ALTER ROLE ${APP_ROLE} NOLOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION;`,
+  });
+
+  // (3c) Read-only verification of NOSUPERUSER and NOBYPASSRLS for the two
+  //      SQL-managed group roles that receive ALTER ROLE above. These two
+  //      attributes cannot be changed by a non-superuser CREATEROLE
+  //      administrator, so they are verified through the catalogue and fail
+  //      closed if incorrect.
+  steps.push({
+    id: "verify-role:group-role-nosuperuser-nobypassrls",
+    sql: `
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${OWNER_ROLE}'
+             AND (rolsuper OR rolbypassrls)) THEN
+    RAISE EXCEPTION
+      'ponte_owner has SUPERUSER or BYPASSRLS enabled; reconcile the role manually';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_ROLE}'
+             AND (rolsuper OR rolbypassrls)) THEN
+    RAISE EXCEPTION
+      'ponte_app has SUPERUSER or BYPASSRLS enabled; reconcile the role manually';
+  END IF;
+END $$;`,
+  });
+
+  // (3d) Phase 2C.3: existing-role reconciliation for `ponte_routing_lock`.
+  //      An existing role is never silently altered, dropped, or recreated.
+  //      Dangerous attributes, an unexpected member, or a parent membership
+  //      fail explicitly. The expected members are `ponte_owner` (permanent,
+  //      INHERIT FALSE SET TRUE) and `current_user` (the CREATEROLE
+  //      administrator's automatic ADMIN OPTION membership). The
+  //      `ponte_owner` membership options are re-stated by the grant below.
   steps.push({
     id: "reconcile-role:routing-lock",
     sql: `
@@ -712,6 +884,7 @@ DO $$ BEGIN
       SELECT 1 FROM pg_auth_members am
       WHERE am.roleid = '${ROUTING_LOCK_ROLE}'::regrole
         AND am.member <> '${OWNER_ROLE}'::regrole
+        AND am.member <> current_user::regrole
     ) THEN
       RAISE EXCEPTION
         'ponte_routing_lock has unexpected members; reconcile the role manually';
@@ -727,44 +900,10 @@ DO $$ BEGIN
 END $$;`,
   });
 
-  // (3d) Defence in depth: never leave a session-level role on the lock
-  //      owner either.
-  steps.push({
-    id: "alter-role:routing-lock-reset-role",
-    sql: `ALTER ROLE ${ROUTING_LOCK_ROLE} RESET ROLE;`,
-  });
-
-  // (3e) Phase 2D.2.3: the two rewrap roles. `ponte_dek_rewrap` is created
-  //      NOLOGIN with the hardening attributes; its `rolinherit` attribute
-  //      is the PostgreSQL default (`true`) and is deliberately NOT set to
-  //      NOINHERIT — the role is NOLOGIN and a leaf, so the attribute has no
-  //      privilege-inheritance consequence. `ponte_rewrap_operator` is
-  //      created LOGIN NOINHERIT: NOINHERIT is the intended default
-  //      inheritance setting for memberships in which the operator is the
-  //      member (defence in depth against a future parent membership).
-  steps.push(
-    createRoleStatement(
-      DEK_REWRAP_ROLE,
-      `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`,
-    ),
-  );
-  steps.push(
-    createRoleStatement(
-      REWRAP_OPERATOR_ROLE,
-      `LOGIN NOINHERIT ${ROLE_HARDENING_ATTRIBUTES}`,
-    ),
-  );
-
-  // (3f) Phase 2D.2.3: existing-role reconciliation for both rewrap roles,
-  //      on the same fail-explicit pattern as `ponte_routing_lock`: an
-  //      existing role is never silently altered, dropped, or recreated.
-  //      Dangerous attributes, an unexpected member, or a parent membership
-  //      are security-relevant drift that must fail explicitly. The operator
-  //      additionally fails when `rolinherit` is enabled: NOINHERIT is a
-  //      load-bearing attribute for a LOGIN identity. The `ponte_dek_rewrap`
-  //      INHERIT attribute is NOT checked here: `true` (the PostgreSQL
-  //      default) is the approved value and is read back by the Phase 2
-  //      verification step. Neither role receives any membership.
+  // (3e) Phase 2D.2.3: existing-role reconciliation for `ponte_dek_rewrap`.
+  //      Same fail-explicit pattern. The `rolinherit` attribute is the
+  //      PostgreSQL default (`true`) and is deliberately NOT checked: the
+  //      role is NOLOGIN and a leaf.
   steps.push({
     id: "reconcile-role:dek-rewrap",
     sql: `
@@ -782,6 +921,7 @@ DO $$ BEGIN
     IF EXISTS (
       SELECT 1 FROM pg_auth_members am
       WHERE am.roleid = '${DEK_REWRAP_ROLE}'::regrole
+        AND am.member <> current_user::regrole
     ) THEN
       RAISE EXCEPTION
         'ponte_dek_rewrap has unexpected members; reconcile the role manually';
@@ -797,6 +937,12 @@ DO $$ BEGIN
 END $$;`,
   });
 
+  // (3f) Phase 2D.2.3: existing-role reconciliation for `ponte_rewrap_operator`.
+  //      This is a PROVIDER-MANAGED login — it is NOT created by SQL. The
+  //      reconciliation verifies NOINHERIT (load-bearing), dangerous
+  //      attributes, LOGIN, and zero memberships in both directions. The
+  //      strict NOINHERIT requirement is preserved; it is NOT replaced by a
+  //      zero-membership compensation design.
   steps.push({
     id: "reconcile-role:rewrap-operator",
     sql: `
@@ -848,19 +994,106 @@ DO $$ BEGIN
 END $$;`,
   });
 
-  // (3g) Defence in depth: never leave a session-level role on either
-  //      rewrap role.
+  // (4) Automatic ADMIN OPTION membership reconciliation for SQL-managed
+  //     group roles. PostgreSQL automatically grants ADMIN OPTION to a
+  //     non-superuser CREATEROLE administrator on every role it creates.
+  //     The expected row is: grantor = session_user (current_user), the
+  //     specific group role, ADMIN=true, INHERIT=false, SET=false. An empty
+  //     `createrole_self_grant` setting does NOT eliminate this automatic
+  //     ADMIN OPTION.
+  //
+  //     When the provisioner IS a superuser, no ADMIN OPTION row is created
+  //     (superusers bypass all privilege checks), so the check is skipped
+  //     for superusers. For non-superuser provisioners, the ADMIN OPTION
+  //     row must exist with the exact expected options.
   steps.push({
-    id: "alter-role:dek-rewrap-reset-role",
-    sql: `ALTER ROLE ${DEK_REWRAP_ROLE} RESET ROLE;`,
-  });
-  steps.push({
-    id: "alter-role:rewrap-operator-reset-role",
-    sql: `ALTER ROLE ${REWRAP_OPERATOR_ROLE} RESET ROLE;`,
+    id: "verify-role:admin-membership",
+    sql: `
+DO $$
+DECLARE
+  is_superuser boolean;
+BEGIN
+  SELECT INTO is_superuser rolsuper
+    FROM pg_roles WHERE rolname = current_user;
+
+  IF NOT is_superuser THEN
+    -- Non-superuser CREATEROLE admin: verify ADMIN OPTION on each
+    -- SQL-managed group role.
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_auth_members
+      WHERE roleid = '${OWNER_ROLE}'::regrole
+        AND member = current_user::regrole
+        AND admin_option = true
+        AND inherit_option = false
+        AND set_option = false
+    ) THEN
+      RAISE EXCEPTION
+        'Missing automatic ADMIN OPTION: current_user (%) has no ADMIN=true, INHERIT=false, SET=false membership on %',
+        current_user, '${OWNER_ROLE}';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_auth_members
+      WHERE roleid = '${APP_ROLE}'::regrole
+        AND member = current_user::regrole
+        AND admin_option = true
+        AND inherit_option = false
+        AND set_option = false
+    ) THEN
+      RAISE EXCEPTION
+        'Missing automatic ADMIN OPTION: current_user (%) has no ADMIN=true, INHERIT=false, SET=false membership on %',
+        current_user, '${APP_ROLE}';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_auth_members
+      WHERE roleid = '${ROUTING_LOCK_ROLE}'::regrole
+        AND member = current_user::regrole
+        AND admin_option = true
+        AND inherit_option = false
+        AND set_option = false
+    ) THEN
+      RAISE EXCEPTION
+        'Missing automatic ADMIN OPTION: current_user (%) has no ADMIN=true, INHERIT=false, SET=false membership on %',
+        current_user, '${ROUTING_LOCK_ROLE}';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_auth_members
+      WHERE roleid = '${DEK_REWRAP_ROLE}'::regrole
+        AND member = current_user::regrole
+        AND admin_option = true
+        AND inherit_option = false
+        AND set_option = false
+    ) THEN
+      RAISE EXCEPTION
+        'Missing automatic ADMIN OPTION: current_user (%) has no ADMIN=true, INHERIT=false, SET=false membership on %',
+        current_user, '${DEK_REWRAP_ROLE}';
+    END IF;
+  END IF; -- IF NOT is_superuser
+
+  -- Fail closed on unexpected ADMIN-only memberships from other identities.
+  -- The permanent non-ADMIN memberships (app_login→app, migrator→owner,
+  -- owner→routing_lock) are not ADMIN OPTION, so they are not flagged here.
+  -- This check runs regardless of whether the provisioner is a superuser.
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    JOIN pg_roles m ON m.oid = am.member
+    WHERE am.roleid = ANY(ARRAY[
+      '${OWNER_ROLE}'::regrole,
+      '${APP_ROLE}'::regrole,
+      '${ROUTING_LOCK_ROLE}'::regrole,
+      '${DEK_REWRAP_ROLE}'::regrole
+    ])
+      AND am.admin_option = true
+      AND m.rolname <> current_user
+  ) THEN
+    RAISE EXCEPTION
+      'Unexpected ADMIN-only membership on a SQL-managed group role from a non-administrator identity; reconcile manually';
+  END IF;
+END $$;`,
   });
 
-  // (4) Membership options, stated on every run. A bare `GRANT` leaves stored
+  // (5) Membership options, stated on every run. A bare `GRANT` leaves stored
   //     options untouched, and an explicit `GRANT` *corrects* drifted ones.
+  //     These are the ONLY permanent memberships in the PONTE identity graph.
   steps.push({
     id: "membership:app-login",
     sql: `GRANT ${APP_ROLE} TO ${APP_LOGIN_ROLE} WITH INHERIT TRUE, SET FALSE;`,
@@ -869,19 +1102,59 @@ END $$;`,
     id: "membership:migrator",
     sql: `GRANT ${OWNER_ROLE} TO ${MIGRATOR_ROLE} WITH INHERIT FALSE, SET TRUE;`,
   });
-  // Phase 2C.3: `ponte_owner` is a member of the lock-owner role. This is an
-  // explicitly accepted role relationship under the trusted-migrator
-  // decision, retained as part of the approved provisioning contract. It is
-  // not required by migration 008's ownership transfer — that transfer runs
-  // as the bootstrap superuser. INHERIT FALSE keeps the owner's privileges
-  // out of the lock role; SET TRUE is part of the approved membership
-  // options and is asserted exactly by the Phase 2 verification step.
   steps.push({
     id: "membership:routing-lock",
     sql: `GRANT ${ROUTING_LOCK_ROLE} TO ${OWNER_ROLE} WITH INHERIT FALSE, SET TRUE;`,
   });
 
-  // (5) Database ACL. `REVOKE ALL` first so that a database which still grants
+  // (5b) Read-only verification of provider-login membership relationships.
+  //      After the grants above, verify the exact membership options for each
+  //      provider login. Fail closed on any deviation or unexpected member.
+  steps.push({
+    id: "verify-role:provider-login-memberships",
+    sql: `
+DO $$ BEGIN
+  -- ponte_app_login: membership in ponte_app, INHERIT=true, SET=false
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_auth_members
+    WHERE roleid = '${APP_ROLE}'::regrole
+      AND member = '${APP_LOGIN_ROLE}'::regrole
+      AND inherit_option = true
+      AND set_option = false
+  ) THEN
+    RAISE EXCEPTION
+      'ponte_app_login membership in ponte_app must have INHERIT=true, SET=false; reconcile manually';
+  END IF;
+  -- ponte_migrator: membership in ponte_owner, INHERIT=false, SET=true
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_auth_members
+    WHERE roleid = '${OWNER_ROLE}'::regrole
+      AND member = '${MIGRATOR_ROLE}'::regrole
+      AND inherit_option = false
+      AND set_option = true
+  ) THEN
+    RAISE EXCEPTION
+      'ponte_migrator membership in ponte_owner must have INHERIT=false, SET=true; reconcile manually';
+  END IF;
+  -- ponte_rewrap_operator: zero memberships in either direction
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+    WHERE roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+  ) THEN
+    RAISE EXCEPTION
+      'ponte_rewrap_operator has unexpected members; reconcile the role manually';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+    WHERE member = '${REWRAP_OPERATOR_ROLE}'::regrole
+  ) THEN
+    RAISE EXCEPTION
+      'ponte_rewrap_operator must be a leaf role with no parent memberships; reconcile the role manually';
+  END IF;
+END $$;`,
+  });
+
+  // (6) Database ACL. `REVOKE ALL` first so that a database which still grants
   //     PUBLIC is closed, then grant CONNECT explicitly.
   steps.push({
     id: "database:revoke-public",
@@ -895,23 +1168,36 @@ END $$;`,
     id: "database:grant-migrator",
     sql: `GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${MIGRATOR_ROLE};`,
   });
-  // The rewrap operator is the separate worker's LOGIN database identity. It
-  // needs database CONNECT to establish its own connection; it holds no
-  // table-level privileges (the SECURITY DEFINER functions are its entire
-  // table-access surface).
   steps.push({
     id: "database:grant-rewrap-operator",
     sql: `GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${REWRAP_OPERATOR_ROLE};`,
   });
 
-  // (6) Owner schema privileges. `ponte_owner` owns the objects; it is NOLOGIN
+  // (7) Owner schema privileges. `ponte_owner` owns the objects; it is NOLOGIN
   //     and reaches the database only through `ponte_migrator`.
   steps.push({
     id: "schema:owner",
     sql: `GRANT USAGE, CREATE ON SCHEMA ${PONTE_SCHEMA} TO ${OWNER_ROLE};`,
   });
 
-  // (7) Scratch-schema capability. `scripts/test-migrations.ts` creates four
+  // (7b) Verify the schema grant is effective. A successful SQL response alone
+  //      is not sufficient evidence — verify `ponte_owner` effectively holds
+  //      USAGE and CREATE on the schema via `has_schema_privilege`. Fail
+  //      closed if the grant was ineffective.
+  steps.push({
+    id: "verify-role:schema-owner-effective",
+    sql: `
+DO $$ BEGIN
+  IF NOT has_schema_privilege('${OWNER_ROLE}', '${PONTE_SCHEMA}', 'USAGE')
+     OR NOT has_schema_privilege('${OWNER_ROLE}', '${PONTE_SCHEMA}', 'CREATE') THEN
+    RAISE EXCEPTION
+      'ponte_owner does not effectively hold USAGE, CREATE on schema %; the schema grant was ineffective',
+      '${PONTE_SCHEMA}';
+  END IF;
+END $$;`,
+  });
+
+  // (8) Scratch-schema capability. `scripts/test-migrations.ts` creates four
   //     temporary schemas, which needs `CREATE` on the *database*. Production
   //     omits this: no migration creates a schema.
   if (allowScratchSchemaCreates) {
@@ -926,15 +1212,26 @@ END $$;`,
     });
   }
 
-  // (8) Default-function hardening. This is a *default-privileges* setting: it
-  //     stops the *next* function created by `ponte_owner` from regaining
-  //     PUBLIC EXECUTE. It names no existing function, so it is valid before
-  //     migrations create any. `FOR ROLE` names the target explicitly rather
-  //     than relying on which role happens to be current.
+  // (9) Default-function hardening. `ALTER DEFAULT PRIVILEGES` must run under
+  //     the `ponte_owner` context. The authenticated administrator has an
+  //     automatic ADMIN OPTION membership on `ponte_owner` (grantor = the
+  //     bootstrap superuser that created the admin). A temporary SET-enabled
+  //     self-grant is created (GRANT ... WITH SET TRUE creates a second
+  //     pg_auth_members row with grantor = current_user), `SET LOCAL ROLE
+  //     ponte_owner` runs the ADP, and then the explicit self-grant is
+  //     removed with `REVOKE ... GRANTED BY CURRENT_USER` — this targets
+  //     ONLY the row whose grantor is current_user, preserving the
+  //     automatic ADMIN OPTION row (grantor = postgres). All in a single
+  //     implicit transaction so a failure rolls back the whole sequence.
   steps.push({
     id: "default-privileges:revoke-public-execute",
-    sql: `ALTER DEFAULT PRIVILEGES FOR ROLE ${OWNER_ROLE}
-  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;`,
+    sql: `
+GRANT ${OWNER_ROLE} TO current_user WITH INHERIT FALSE, SET TRUE;
+SET LOCAL ROLE ${OWNER_ROLE};
+ALTER DEFAULT PRIVILEGES FOR ROLE ${OWNER_ROLE}
+  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+RESET ROLE;
+REVOKE ${OWNER_ROLE} FROM current_user GRANTED BY CURRENT_USER;`,
   });
 
   return steps;
@@ -1790,14 +2087,16 @@ type Queryable = { query: (sql: string, values?: unknown[]) => Promise<{ rows: u
 /**
  * Applies the Phase 1 plan on an already-connected client.
  *
- * Runs as the bootstrap superuser. There is deliberately no `SET ROLE` here:
- * `ALTER DEFAULT PRIVILEGES FOR ROLE ponte_owner` names its target, and the
- * role/ACL statements must run as the superuser.
+ * Runs as the authenticated non-superuser CREATEROLE administrator. The plan
+ * includes read-only preflight and verification steps that fail closed before
+ * or after mutations as appropriate. Each step is executed in its own implicit
+ * transaction; the `ALTER DEFAULT PRIVILEGES` step wraps its temp membership
+ * grant, role switch, ADP, and revoke in a single implicit transaction so the
+ * temp grant never persists independently.
  *
- * Every statement is applied in its own implicit transaction. Provisioning is
- * a catalogue-only operation, so partial application is recoverable by simply
- * running it again — which is the property that makes idempotency worth
- * having.
+ * Provisioning is a catalogue-only operation, so partial application is
+ * recoverable by simply running it again — which is the property that makes
+ * idempotency worth having.
  */
 export async function applyProvisioningPhase1(
   client: Queryable,
@@ -2136,6 +2435,59 @@ export async function readProvisioningReport(
     (appUpdateColumns[row.table_name] ??= []).push(row.column_name);
   }
 
+  // Phase 1 Aiven-compatible readback: provider-login `pg_db_role_setting`
+  // inspection. Checks for role-specific default `role=` settings.
+  const providerDbRoleSetting = (await client.query(
+    `SELECT ro.rolname, s.setconfig
+       FROM pg_db_role_setting s
+       JOIN pg_roles ro ON ro.oid = s.setrole
+      WHERE ro.rolname = ANY(${arrayLiteral([
+        APP_LOGIN_ROLE,
+        MIGRATOR_ROLE,
+        REWRAP_OPERATOR_ROLE,
+      ])})`,
+  )) as { rows: { rolname: string; setconfig: string[] }[] };
+
+  // Phase 1 Aiven-compatible readback: ALL pg_auth_members rows for the
+  // authenticated administrator's memberships in SQL-managed group roles.
+  // Every row is preserved (including duplicate role/member pairs with
+  // different grantors), along with the grantor and all three option flags.
+  // No filtering — reconciliation compares the complete expected graph.
+  const adminMemberships = (await client.query(
+    `SELECT g.rolname AS roleid,
+            am.grantor::regrole::text AS grantor,
+            am.member::regrole::text AS member,
+            am.admin_option,
+            am.inherit_option,
+            am.set_option
+       FROM pg_auth_members am
+       JOIN pg_roles g ON g.oid = am.roleid
+      WHERE g.rolname = ANY(${arrayLiteral([
+        OWNER_ROLE,
+        APP_ROLE,
+        ROUTING_LOCK_ROLE,
+        DEK_REWRAP_ROLE,
+      ])})
+        AND am.member = current_user::regrole
+      ORDER BY g.rolname, am.grantor::regrole::text`,
+  )) as {
+    rows: {
+      roleid: string;
+      grantor: string;
+      member: string;
+      admin_option: boolean;
+      inherit_option: boolean;
+      set_option: boolean;
+    }[];
+  };
+
+  // Phase 1 Aiven-compatible readback: effective schema privileges for
+  // `ponte_owner` on the app schema.
+  const schemaOwnerEffective = (await client.query(
+    `SELECT has_schema_privilege('${OWNER_ROLE}', '${PONTE_SCHEMA}', 'USAGE') AS usage,
+            has_schema_privilege('${OWNER_ROLE}', '${PONTE_SCHEMA}', 'CREATE') AS create`,
+  )) as { rows: { usage: boolean; create: boolean }[] };
+
   return {
     phase: options.phase,
     serverVersionNum: version.rows[0].n,
@@ -2259,6 +2611,46 @@ export async function readProvisioningReport(
     triggerFunctionPublicExecute: Object.fromEntries(
       publicExecute.rows.map((row) => [row.proname, row.can]),
     ),
+    providerLoginAttributes: Object.fromEntries(
+      [APP_LOGIN_ROLE, MIGRATOR_ROLE, REWRAP_OPERATOR_ROLE].map((name) => {
+        const found = roles.rows.find((row) => row.rolname === name);
+        return [
+          name,
+          {
+            exists: Boolean(found),
+            canLogin: found?.rolcanlogin ?? false,
+            superuser: found?.rolsuper ?? false,
+            createdb: found?.rolcreatedb ?? false,
+            createrole: found?.rolcreaterole ?? false,
+            replication: found?.rolreplication ?? false,
+            bypassrls: found?.rolbypassrls ?? false,
+          },
+        ];
+      }),
+    ),
+    providerLoginDbRoleSetting: Object.fromEntries(
+      [APP_LOGIN_ROLE, MIGRATOR_ROLE, REWRAP_OPERATOR_ROLE].map((name) => {
+        const rows = providerDbRoleSetting.rows.filter(
+          (row) => row.rolname === name,
+        );
+        const hasUnsafeRoleSetting = rows.some((row) =>
+          row.setconfig.some((s) => s.startsWith("role=")),
+        );
+        return [name, { hasUnsafeRoleSetting }];
+      }),
+    ),
+    adminMemberships: adminMemberships.rows.map((row) => ({
+      roleid: row.roleid,
+      grantor: row.grantor,
+      member: row.member,
+      adminOption: row.admin_option,
+      inheritOption: row.inherit_option,
+      setOption: row.set_option,
+    })),
+    schemaOwnerEffective: {
+      usage: schemaOwnerEffective.rows[0]?.usage ?? false,
+      create: schemaOwnerEffective.rows[0]?.create ?? false,
+    },
     stepsApplied: options.stepsApplied,
   };
 }

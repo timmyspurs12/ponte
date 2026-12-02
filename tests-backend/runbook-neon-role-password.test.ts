@@ -32,7 +32,7 @@ function section20a(): string {
 
 const section = section20a();
 
-test("section 20a documents the verified blocker for the passwordless SQL-created role", () => {
+test("section 20a documents the verified blocker for the provider-managed role password on Neon", () => {
   // The Console/API reset refuses a role with no password — the exact
   // failure the previous runbook version assumed away.
   assert.match(
