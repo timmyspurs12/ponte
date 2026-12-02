@@ -237,14 +237,19 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool?.end().catch(() => {});
-  await bootstrap?.end().catch(() => {});
-  // Cleanup: revoke memberships created by this test's GRANT ADMIN OPTION,
-  // then drop the test admin and unexpected_member. Provider logins and
-  // SQL-managed group roles are shared cluster-wide fixtures needed by other
-  // backend tests — do NOT drop them here.
+  // Cleanup: revoke only the ADMIN OPTION memberships this test created
+  // for the test admin (avnadmin_aiven_test) on each group role. Do NOT
+  // revoke the permanent PONTE memberships (ponte_migrator→ponte_owner,
+  // ponte_app_login→ponte_app, ponte_owner→ponte_routing_lock) — those are
+  // part of the provisioning invariant. Then drop the test admin and
+  // unexpected_member. Provider logins and SQL-managed group roles are
+  // shared cluster-wide fixtures needed by other backend tests — do NOT
+  // drop them here. Run cleanup BEFORE ending the bootstrap pool so the
+  // queries execute on an open connection.
   if (bootstrap) {
-    // Revoke ADMIN OPTION memberships from group roles back to admin.
+    // Revoke the admin's membership in each group role (CASCADE handles
+    // any dependent grants). This targets only the test admin, not the
+    // permanent PONTE memberships.
     for (const role of SQL_MANAGED_GROUP_ROLES) {
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
@@ -258,6 +263,8 @@ after(async () => {
       }
     }
   }
+  await adminPool?.end().catch(() => {});
+  await bootstrap?.end().catch(() => {});
 });
 
 /** Creates a fresh database owned by the admin, with public schema owned by admin. */
