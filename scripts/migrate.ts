@@ -57,11 +57,23 @@ export async function listMigrationFiles(
  * - Only `INSERT`s into `schema_migrations` and the migration SQL itself are
  *   executed. This function never seeds, resets, or deletes anything.
  *
- * Non-superuser compatibility (Phase 2 qualification):
+ * Migration identity (Phase 2 qualification):
  *
- * - The connecting identity may be the bootstrap superuser, the Aiven-like
- *   non-superuser CREATEROLE administrator, or the `ponte_migrator` login.
- *   All three must be able to run the batch as `ponte_owner`.
+ * - The connecting identity must be either the bootstrap superuser or an
+ *   approved non-superuser CREATEROLE / database administrator that holds
+ *   (a) ADMIN OPTION on `ponte_dek_rewrap` and (b) `CREATE WITH GRANT
+ *   OPTION` on the schema where the migration functions are created
+ *   (typically `public`, owned by `pg_database_owner` on PostgreSQL 15+).
+ *   A preflight check below fails explicitly when the identity lacks either
+ *   authority, so migrations 008/009 never start halfway and die with a
+ *   bare 42501.
+ * - `ponte_migrator` is NOT a supported migration-provisioner identity for
+ *   the full migration chain. It is the approved administrative
+ *   application/bootstrap role (Phase 1: SET-enabled membership in
+ *   `ponte_owner`), but it does not hold ADMIN OPTION on `ponte_dek_rewrap`
+ *   or schema CREATE grant option. Running migrations 008/009 as
+ *   `ponte_migrator` would fail mid-chain. Use the bootstrap superuser or a
+ *   non-superuser database administrator with the required authorities.
  * - `SET LOCAL ROLE ponte_owner` is only permitted when the connecting role
  *   either is a superuser or holds a SET-enabled membership in `ponte_owner`.
  *   A non-superuser administrator holds automatic ADMIN OPTION on `ponte_owner`
@@ -92,12 +104,13 @@ export async function applyMigrations(
      * `ponte_owner` before the role switch below.
      *
      * A superuser, or a role that already holds a SET-enabled membership in
-     * `ponte_owner` (e.g. `ponte_migrator`), needs nothing. A non-superuser
-     * administrator that holds only the automatic ADMIN OPTION membership gets
-     * a temporary SET-enabled self-grant, created here and removed before
-     * COMMIT. The grant is idempotent: re-running an already-applied batch
-     * finds no SET-enabled row only if the previous run cleaned up correctly,
-     * in which case this recreates and removes it again.
+     * `ponte_owner` (e.g. `ponte_migrator`, which Phase 1 provisions with
+     * SET=true), needs nothing. A non-superuser administrator that holds only
+     * the automatic ADMIN OPTION membership gets a temporary SET-enabled
+     * self-grant, created here and removed before COMMIT. The grant is
+     * idempotent: re-running an already-applied batch finds no SET-enabled row
+     * only if the previous run cleaned up correctly, in which case this
+     * recreates and removes it again.
      */
     await db.query(`
       DO $$
@@ -113,10 +126,76 @@ export async function applyMigrations(
         END IF;
       END $$;`);
     /**
+     * Migration-identity preflight (Phase 2 qualification).
+     *
+     * Migrations 008 and 009 use `SET LOCAL ROLE NONE` to return to the
+     * authenticated session identity before granting temporary schema CREATE
+     * and a temporary SET-enabled membership in `ponte_dek_rewrap`. That path
+     * requires the connecting identity to hold ADMIN OPTION on
+     * `ponte_dek_rewrap` (to grant the temporary membership) and `CREATE WITH
+     * GRANT OPTION` on the schema where the functions are created (to grant
+     * the temporary CREATE). `ponte_migrator` holds neither authority, so it
+     * cannot run the full chain — it would fail halfway with a bare 42501.
+     *
+     * This preflight checks both authorities up front and fails with a clear,
+     * explicit message before any migration SQL runs, rather than letting
+     * migration 008 or 009 fail halfway through.
+     */
+    await db.query(`
+      DO $$
+      DECLARE
+        v_schema text;
+        v_dek_admin boolean;
+        v_schema_create boolean;
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper) THEN
+          RETURN;
+        END IF;
+
+        -- Resolve the schema where migrations will create functions.
+        -- This mirrors the resolution used in migrations 008/009.
+        SELECT n.nspname::text INTO v_schema
+          FROM pg_proc p
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE p.proname = 'ponte_lock_routing_membership'
+           AND n.nspname = current_schema();
+
+        -- If no function exists yet (fresh database), use the current schema.
+        IF v_schema IS NULL THEN
+          v_schema := current_schema();
+        END IF;
+
+        -- Check ADMIN OPTION on ponte_dek_rewrap (needed for the temporary
+        -- membership grant in migration 009).
+        SELECT EXISTS (
+          SELECT 1 FROM pg_auth_members
+           WHERE roleid = 'ponte_dek_rewrap'::regrole
+             AND member = current_user::regrole
+             AND admin_option = true
+        ) INTO v_dek_admin;
+
+        -- Check CREATE WITH GRANT OPTION on the target schema (needed for
+        -- the temporary CREATE grants in migrations 008 and 009).
+        SELECT has_schema_privilege(current_user, v_schema, 'CREATE WITH GRANT OPTION')
+          INTO v_schema_create;
+
+        IF NOT v_dek_admin THEN
+          RAISE EXCEPTION
+            'Unsupported migration identity: current_user (%) lacks ADMIN OPTION on ponte_dek_rewrap. Migrations 008/009 require the connecting identity to be a superuser or an approved non-superuser administrator with ADMIN OPTION on ponte_dek_rewrap. ponte_migrator is the application bootstrap role and does not qualify.',
+            current_user;
+        END IF;
+
+        IF NOT v_schema_create THEN
+          RAISE EXCEPTION
+            'Unsupported migration identity: current_user (%) lacks CREATE WITH GRANT OPTION on schema %. Migrations 008/009 require the connecting identity to be a superuser or an approved non-superuser administrator with schema grant authority (database owner).',
+            current_user, v_schema;
+        END IF;
+      END $$;`);
+    /**
      * Phase 2C.2B: every object is created by `ponte_owner`, not by whichever
      * login happened to hold the migration credential.
      *
-     * Ownership is not cosmetic. `ponte_migrator` elevates with
+     * Ownership is not cosmetic. The migration runner elevates with
      * `SET LOCAL ROLE ponte_owner` to run administrative reads and fixture
      * work; that only reaches the tables if `ponte_owner` owns them. When the
      * tables belong to the bootstrap superuser instead, the elevation succeeds

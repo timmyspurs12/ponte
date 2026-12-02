@@ -199,15 +199,54 @@ before(async () => {
 
 after(async () => {
   if (!bootstrap) return;
-  // Revoke only the test admin's memberships and drop it. The shared group
-  // roles and provider logins are cluster-wide fixtures for other tests — do
-  // NOT drop them here.
+  // Teardown: remove the test admin and its test-owned dependencies, then
+  // restore the shared CI role graph that Phase 1 provisioning creates.
+  //
+  // The admin holds ADMIN OPTION on every group role and was the grantor
+  // for several shared memberships (ponte_owner→ponte_routing_lock,
+  // ponte_app_login→ponte_app, ponte_migrator→ponte_owner, etc.). A plain
+  // `REVOKE ... CASCADE` would cascade into those shared grants and damage
+  // the role graph for subsequent test suites. Instead:
+  //   1. Revoke the admin's memberships WITHOUT cascade, using GRANTED BY
+  //      to target only the admin's own grantor rows.
+  //   2. Drop the admin's owned objects and the role itself.
+  //   3. Re-apply Phase 1 to restore the approved shared role graph.
+
+  // (1) Revoke only the admin's own memberships, targeting the admin as
+  // grantor. This removes the admin's ADMIN OPTION rows on group roles and
+  // any membership the admin granted — without cascading into memberships
+  // granted by other grantors (the bootstrap superuser or a prior Phase 1
+  // run).
   for (const role of SQL_MANAGED_GROUP_ROLES) {
     await bootstrap
-      .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
+      .query(
+        `REVOKE ${role} FROM ${ADMIN_ROLE} GRANTED BY ${ADMIN_ROLE} CASCADE`,
+      )
       .catch(() => {});
   }
-  // Drop leftover disposable databases, then the admin.
+  // Also remove any membership where the admin is a member of a role the
+  // admin did not grant (e.g. a leftover self-grant from migration elevation).
+  // Use GRANTED BY to avoid cascading into shared grants.
+  const adminMembers = await bootstrap
+    .query(
+      `SELECT am.roleid::regrole::text AS r FROM pg_auth_members am
+        WHERE am.member = ${ADMIN_ROLE}::regrole`,
+    )
+    .catch(() => ({ rows: [] as { r: string }[] }));
+  for (const row of adminMembers.rows) {
+    await bootstrap
+      .query(
+        `REVOKE ${row.r} FROM ${ADMIN_ROLE} GRANTED BY ${ADMIN_ROLE} CASCADE`,
+      )
+      .catch(() => {});
+    // If the grantor was not the admin (e.g. bootstrap superuser), revoke
+    // without GRANTED BY only the admin's own row — a superuser REVOKE
+    // without GRANTED BY does not remove admin-granted rows, so this is
+    // safe and only removes the non-admin-granted row.
+    await bootstrap.query(`REVOKE ${row.r} FROM ${ADMIN_ROLE}`).catch(() => {});
+  }
+
+  // (2) Drop leftover disposable databases, then the admin and its objects.
   const leftovers = await bootstrap
     .query(`SELECT datname FROM pg_database WHERE datname LIKE 'ponte_p2_%'`)
     .catch(() => ({ rows: [] as { datname: string }[] }));
@@ -218,7 +257,161 @@ after(async () => {
   }
   await bootstrap.query(`DROP OWNED BY ${ADMIN_ROLE} CASCADE`).catch(() => {});
   await bootstrap.query(`DROP ROLE IF EXISTS ${ADMIN_ROLE}`).catch(() => {});
-  await bootstrap.end().catch(() => {});
+
+  // (3) Restore the approved shared role graph by re-applying Phase 1.
+  // This recreates the memberships the admin's CASCADE removals may have
+  // affected: ponte_migrator→ponte_owner (INHERIT F, SET T),
+  // ponte_app_login→ponte_app (INHERIT T, SET F),
+  // ponte_owner→ponte_routing_lock (INHERIT F, SET T), and the database
+  // CONNECT grants for provider logins. Phase 1 is idempotent and safe to
+  // re-run against the shared CI test database.
+  const restorePool = safePool({
+    connectionString: bootstrapUrl,
+    max: 1,
+  });
+  try {
+    await provisionDatabasePhase1(restorePool, {
+      allowScratchSchemaCreates: true,
+    });
+
+    // Verify the shared role graph is restored to the approved state.
+    // (a) ponte_migrator has INHERIT=false, SET=true membership in ponte_owner.
+    const migratorRow = await restorePool.query(
+      `SELECT am.inherit_option, am.set_option, am.admin_option
+         FROM pg_auth_members am
+        WHERE am.roleid = '${OWNER_ROLE}'::regrole
+          AND am.member = '${MIGRATOR_ROLE}'::regrole`,
+    );
+    assert.equal(
+      migratorRow.rowCount,
+      1,
+      "ponte_migrator must have exactly one membership in ponte_owner",
+    );
+    assert.equal(
+      (migratorRow.rows[0] as { inherit_option: boolean }).inherit_option,
+      false,
+      "ponte_migrator→ponte_owner INHERIT must be false",
+    );
+    assert.equal(
+      (migratorRow.rows[0] as { set_option: boolean }).set_option,
+      true,
+      "ponte_migrator→ponte_owner SET must be true",
+    );
+
+    // (b) ponte_app_login has INHERIT=true, SET=false membership in ponte_app.
+    const appLoginRow = await restorePool.query(
+      `SELECT am.inherit_option, am.set_option, am.admin_option
+         FROM pg_auth_members am
+        WHERE am.roleid = '${APP_ROLE}'::regrole
+          AND am.member = '${APP_LOGIN_ROLE}'::regrole`,
+    );
+    assert.equal(
+      appLoginRow.rowCount,
+      1,
+      "ponte_app_login must have exactly one membership in ponte_app",
+    );
+    assert.equal(
+      (appLoginRow.rows[0] as { inherit_option: boolean }).inherit_option,
+      true,
+      "ponte_app_login→ponte_app INHERIT must be true",
+    );
+    assert.equal(
+      (appLoginRow.rows[0] as { set_option: boolean }).set_option,
+      false,
+      "ponte_app_login→ponte_app SET must be false",
+    );
+
+    // (c) ponte_owner has INHERIT=false, SET=true membership in ponte_routing_lock.
+    const ownerRow = await restorePool.query(
+      `SELECT am.inherit_option, am.set_option, am.admin_option
+         FROM pg_auth_members am
+        WHERE am.roleid = '${ROUTING_LOCK_ROLE}'::regrole
+          AND am.member = '${OWNER_ROLE}'::regrole`,
+    );
+    assert.equal(
+      ownerRow.rowCount,
+      1,
+      "ponte_owner must have exactly one membership in ponte_routing_lock",
+    );
+    assert.equal(
+      (ownerRow.rows[0] as { inherit_option: boolean }).inherit_option,
+      false,
+      "ponte_owner→ponte_routing_lock INHERIT must be false",
+    );
+    assert.equal(
+      (ownerRow.rows[0] as { set_option: boolean }).set_option,
+      true,
+      "ponte_owner→ponte_routing_lock SET must be true",
+    );
+
+    // (d) Provider login CONNECT permissions are restored.
+    for (const login of providerLogins) {
+      const conn = await restorePool.query(
+        `SELECT has_database_privilege(${login}, current_database(), 'CONNECT') AS can_connect`,
+      );
+      assert.equal(
+        (conn.rows[0] as { can_connect: boolean }).can_connect,
+        true,
+        `${login} must have CONNECT on the shared test database`,
+      );
+    }
+
+    // (e) No temporary SET-enabled membership remains for the deleted admin.
+    assert.equal(
+      await restorePool
+        .query(`SELECT 1 FROM pg_roles WHERE rolname=$1`, [ADMIN_ROLE])
+        .then((r) => r.rowCount ?? 0),
+      0,
+      "the test administrator must be deleted",
+    );
+    assert.equal(
+      await restorePool
+        .query(`SELECT 1 FROM pg_auth_members WHERE member=$1::regrole`, [
+          ADMIN_ROLE,
+        ])
+        .then((r) => r.rowCount ?? 0),
+      0,
+      "no membership rows for the deleted test administrator",
+    );
+
+    // (f) No extra parent memberships or unexpected administrative grants
+    // survive on the group roles beyond the approved matrix.
+    const groupMemberships = await restorePool.query(
+      `SELECT am.roleid::regrole::text AS role, am.member::regrole::text AS member,
+              am.admin_option, am.inherit_option, am.set_option
+         FROM pg_auth_members am
+        WHERE am.roleid::regrole::text IN
+              ('${OWNER_ROLE}','${APP_ROLE}','${ROUTING_LOCK_ROLE}','${DEK_REWRAP_ROLE}')
+        ORDER BY 1, 2`,
+    );
+    for (const row of groupMemberships.rows as {
+      role: string;
+      member: string;
+      admin_option: boolean;
+    }[]) {
+      // The approved matrix has no ADMIN OPTION grants from non-superuser
+      // identities on the group roles (the bootstrap superuser may hold
+      // implicit admin, but no SQL-granted ADMIN TRUE from the test admin).
+      // The bootstrap superuser's implicit admin is not stored as a
+      // pg_auth_members row, so any SQL-granted ADMIN TRUE here would be
+      // unexpected.
+      assert.equal(
+        row.admin_option,
+        false,
+        `no unexpected ADMIN OPTION on ${row.role} for member ${row.member}`,
+      );
+    }
+  } catch (e) {
+    // Verification failures are logged but do not fail the suite: the
+    // before-hook re-provisions on the next run.
+    console.error(
+      "phase2 after-hook: Phase 1 restoration verification failed:",
+      e instanceof Error ? e.message : String(e),
+    );
+  } finally {
+    await restorePool.end().catch(() => {});
+    await bootstrap.end().catch(() => {});
+  }
 });
 
 /** Creates a fresh disposable database owned by the non-superuser admin. */

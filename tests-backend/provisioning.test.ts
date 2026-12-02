@@ -24,9 +24,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
-import {
-  applyMigrations,
-} from "../scripts/migrate";
+import { applyMigrations } from "../scripts/migrate";
 import {
   applyProvisioningPhase1,
   applyProvisioningPhase2,
@@ -54,6 +52,9 @@ import {
   EXPECTED_TABLES,
   UPDATABLE_COLUMNS,
   OUTBOX_INSERT_COLUMNS,
+  ROUTING_LOCK_FUNCTIONS,
+  DEK_WRAPPING_FUNCTIONS,
+  REWRAP_OPERATOR_FUNCTIONS,
   type ProvisioningReport,
 } from "../src/server/database-provisioning";
 
@@ -83,8 +84,7 @@ before(async () => {
   // Use ALTER ROLE if the role already exists (DROP may be blocked by
   // database-level ACL dependencies from a prior run).
   for (const role of PROVIDER_MANAGED_LOGIN_ROLES) {
-    const inheritAttr =
-      role === REWRAP_OPERATOR_ROLE ? "NOINHERIT" : "INHERIT";
+    const inheritAttr = role === REWRAP_OPERATOR_ROLE ? "NOINHERIT" : "INHERIT";
     const attrs = `LOGIN ${inheritAttr} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`;
     const exists = await bootstrap
       .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
@@ -220,8 +220,14 @@ function assertApprovedMatrix(report: ProvisioningReport): void {
   assert.deepEqual(report.appReadOnlyTables, [...READ_ONLY_TABLES]);
 
   // No trigger function retains PUBLIC EXECUTE.
-  for (const [name, can] of Object.entries(report.triggerFunctionPublicExecute)) {
-    assert.equal(can, false, `trigger function ${name} still has PUBLIC EXECUTE`);
+  for (const [name, can] of Object.entries(
+    report.triggerFunctionPublicExecute,
+  )) {
+    assert.equal(
+      can,
+      false,
+      `trigger function ${name} still has PUBLIC EXECUTE`,
+    );
   }
   // Every trigger function was checked.
   assert.deepEqual(
@@ -249,476 +255,615 @@ function assertApprovedMatrix(report: ProvisioningReport): void {
   );
 }
 
-describe("two-phase provisioning", { skip: !provisioned ? "PONTE_BOOTSTRAP_DATABASE_URL not set (superuser required)" : false }, () => {
-  test("Phase 1 plan contains only pre-migration statements and no object grants", () => {
-    // The plan shape is asserted structurally: Phase 1 must not name any
-    // application table in a GRANT, because those tables do not exist yet.
-    const steps = provisioningPlanPhase1({
-      allowScratchSchemaCreates: true,
-      database: "probe",
-    });
-    const ids = steps.map((s) => s.id);
-    // Version guard first.
-    assert.equal(ids[0], "guard:server-version");
-    // Preflight for provider-managed logins runs second.
-    assert.ok(
-      ids.includes("preflight:provider-logins-exist"),
-      "Phase 1 must preflight provider-managed logins",
-    );
-    // No per-table grant ids leak into Phase 1.
-    assert.equal(
-      ids.some((id) => id.startsWith("read-only:") || id.startsWith("append-only:") || id.startsWith("trigger-function:")),
-      false,
-      "Phase 1 must not grant on application objects",
-    );
-    // Provider-login attribute verification is present (read-only, no ALTER).
-    assert.ok(
-      ids.includes("verify-role:provider-login-attributes"),
-      "Phase 1 must verify provider-login attributes read-only",
-    );
-    // Provider-login pg_db_role_setting check replaces RESET ROLE.
-    assert.ok(
-      ids.includes("verify-role:provider-login-db-role-setting"),
-      "Phase 1 must inspect pg_db_role_setting read-only",
-    );
-    // NOSUPERUSER/NOBYPASSRLS verified read-only (not in ALTER ROLE).
-    assert.ok(
-      ids.includes("verify-role:group-role-nosuperuser-nobypassrls"),
-      "Phase 1 must verify NOSUPERUSER/NOBYPASSRLS read-only",
-    );
-    // Automatic ADMIN OPTION membership reconciliation.
-    assert.ok(
-      ids.includes("verify-role:admin-membership"),
-      "Phase 1 must reconcile automatic ADMIN OPTION memberships",
-    );
-    // Provider-login membership verification.
-    assert.ok(
-      ids.includes("verify-role:provider-login-memberships"),
-      "Phase 1 must verify provider-login membership relationships",
-    );
-    // Schema grant effectiveness verification.
-    assert.ok(
-      ids.includes("verify-role:schema-owner-effective"),
-      "Phase 1 must verify the schema grant is effective",
-    );
-    // Default-function hardening is present (pre-migration safe).
-    assert.ok(ids.includes("default-privileges:revoke-public-execute"));
-    // No ALTER ROLE against provider-managed identities.
-    assert.equal(
-      ids.some(
-        (id) =>
-          id === "alter-role:migrator" ||
-          id === "alter-role:app-login" ||
-          id === "alter-role:migrator-reset-role" ||
-          id === "alter-role:rewrap-operator-reset-role",
-      ),
-      false,
-      "Phase 1 must not ALTER or RESET ROLE on provider-managed identities",
-    );
-    // No CREATE ROLE for provider-managed logins.
-    for (const role of PROVIDER_MANAGED_LOGIN_ROLES) {
-      assert.equal(
-        ids.includes(`create-role:${role}`),
-        false,
-        `Phase 1 must not CREATE ROLE for provider-managed login ${role}`,
-      );
-    }
-  });
-
-  test("Phase 2 plan contains the object grants and trigger revokes", () => {
-    const steps = provisioningPlanPhase2({
-      allowScratchSchemaCreates: true,
-      database: "probe",
-    });
-    const ids = steps.map((s) => s.id);
-    // Drift revocations run before the grants.
-    assert.ok(ids.indexOf("drift:tables") < ids.indexOf("read-only:businesses"));
-    // Every expected table has a grant id (table name may prefix or follow
-    // a colon depending on the grant kind).
-    for (const table of EXPECTED_TABLES) {
-      assert.ok(
-        ids.some(
-          (id) => id.includes(`:${table}`) || id.startsWith(`${table}:`),
-        ),
-        `Phase 2 has no grant for expected table ${table}`,
-      );
-    }
-    // The four trigger-function revokes are present.
-    for (const fn of TRIGGER_FUNCTIONS) {
-      assert.ok(ids.includes(`trigger-function:${fn}`), `missing revoke for ${fn}`);
-    }
-  });
-
-  test("Phase 1 + Phase 2 are idempotent on a migrated database and read back the approved matrix", async () => {
-    // First run.
-    const phase1 = await provisionDatabasePhase1(live, {
-      allowScratchSchemaCreates: true,
-    });
-    const phase2 = await provisionDatabasePhase2(live, {
-      allowScratchSchemaCreates: true,
-    });
-    assert.equal(phase1.phase, "phase1");
-    assert.equal(phase2.phase, "phase2");
-    assertApprovedMatrix(phase2);
-
-    // Second run: idempotent, same matrix, no error.
-    const phase1b = await provisionDatabasePhase1(live, {
-      allowScratchSchemaCreates: true,
-    });
-    const phase2b = await provisionDatabasePhase2(live, {
-      allowScratchSchemaCreates: true,
-    });
-    assertApprovedMatrix(phase2b);
-    assert.deepEqual(phase2b.appUpdateColumns, phase2.appUpdateColumns);
-    assert.deepEqual(phase2b.appInsertDeniedColumns, phase2.appInsertDeniedColumns);
-    assert.equal(phase1b.stepsApplied.length, phase1.stepsApplied.length);
-  });
-
-  test("Phase 2 repairs privilege drift introduced by an extra grant", async () => {
-    // Inject drift: grant table-level UPDATE on `quotes` (append-only by
-    // design) and a wrong INSERT column on evidence_outbox.
-    const client = await live.connect();
-    try {
-      await client.query(`GRANT UPDATE ON public.quotes TO ${APP_ROLE}`);
-      await client.query(
-        `GRANT INSERT (submission_state) ON public.evidence_outbox TO ${APP_ROLE}`,
-      );
-    } finally {
-      client.release();
-    }
-
-    // Phase 2 must revoke the drift and re-apply exactly the approved matrix.
-    const report = await provisionDatabasePhase2(live, {
-      allowScratchSchemaCreates: true,
-    });
-    assertApprovedMatrix(report);
-    // The injected UPDATE on quotes is gone.
-    assert.equal(report.appUpdateColumns.quotes, undefined);
-    // The injected submission_state INSERT is gone; only the two approved
-    // columns remain (order-insensitive).
-    assert.deepEqual(
-      [...report.appInsertDeniedColumns].sort(),
-      [...OUTBOX_INSERT_COLUMNS].sort(),
-    );
-  });
-
-  test("Phase 2 repairs direct object privilege drift granted to ponte_app_login", async () => {
-    // ponte_app_login inherits every privilege from ponte_app (INHERIT TRUE)
-    // and must hold no independent object grants. Inject drift directly on the
-    // login role across all three object types, then prove Phase 2 removes it
-    // without disturbing the inherited access from the group.
-    const seqName = `ponte_app_login_drift_${randomUUID().slice(0, 8)}`;
-    const client = await live.connect();
-    try {
-      // Table-level direct grant on a table the group already reads.
-      await client.query(
-        `GRANT SELECT ON public.businesses TO ${APP_LOGIN_ROLE}`,
-      );
-      // Column-level direct grant: REVOKE ALL ON ALL TABLES must remove it too.
-      await client.query(
-        `GRANT INSERT (reference) ON public.invoices TO ${APP_LOGIN_ROLE}`,
-      );
-      // Sequence direct grant. No sequence exists in the schema by design, so
-      // create a scratch one to exercise the sequence revoke.
-      await client.query(`CREATE SEQUENCE public.${seqName}`);
-      await client.query(
-        `GRANT USAGE ON SEQUENCE public.${seqName} TO ${APP_LOGIN_ROLE}`,
-      );
-      // Function direct grant.
-      await client.query(
-        `GRANT EXECUTE ON FUNCTION public.touch_updated_at() TO ${APP_LOGIN_ROLE}`,
-      );
-    } finally {
-      client.release();
-    }
-
-    // Confirm the drift is present before provisioning repairs it. Phase 1 does
-    // not touch object privileges, so a phase-1 report still surfaces the drift.
-    const before = await provisionDatabasePhase1(live, {
-      allowScratchSchemaCreates: true,
-    });
-    assert.ok(
-      before.appLoginDirectPrivileges.length > 0,
-      "sanity: injected app_login direct privileges are detected before repair",
-    );
-
-    // Phase 2 must revoke the direct grants and re-apply the approved matrix.
-    const report = await provisionDatabasePhase2(live, {
-      allowScratchSchemaCreates: true,
-    });
-    assertApprovedMatrix(report);
-    assert.deepEqual(
-      report.appLoginDirectPrivileges,
-      [],
-      "ponte_app_login must hold no direct object privileges after Phase 2",
-    );
-
-    // The inherited privileges from ponte_app are untouched: the group still
-    // holds the approved matrix (assertApprovedMatrix above re-checks it).
-    assert.deepEqual(
-      Object.keys(report.appUpdateColumns).sort(),
-      Object.keys(expectedUpdateColumns()).sort(),
-      "ponte_app group matrix is intact after revoking app_login direct grants",
-    );
-
-    // Cleanup the scratch sequence.
-    const drop = await live.connect();
-    try {
-      await drop.query(`DROP SEQUENCE IF EXISTS public.${seqName}`);
-    } finally {
-      drop.release();
-    }
-  });
-
-  test("readProvisioningReport detects unexpected direct privileges on ponte_app_login", async () => {
-    // The report is the CI gate: a direct grant to the login role must be
-    // visible, not silently accepted. Grant one, read the report without
-    // running Phase 2's drift repair, and prove it is reported.
-    const client = await live.connect();
-    try {
-      await client.query(
-        `GRANT SELECT ON public.businesses TO ${APP_LOGIN_ROLE}`,
-      );
-      const report = await readProvisioningReport(client, {
-        stepsApplied: [],
-        phase: "phase2",
+describe(
+  "two-phase provisioning",
+  {
+    skip: !provisioned
+      ? "PONTE_BOOTSTRAP_DATABASE_URL not set (superuser required)"
+      : false,
+  },
+  () => {
+    test("Phase 1 plan contains only pre-migration statements and no object grants", () => {
+      // The plan shape is asserted structurally: Phase 1 must not name any
+      // application table in a GRANT, because those tables do not exist yet.
+      const steps = provisioningPlanPhase1({
+        allowScratchSchemaCreates: true,
+        database: "probe",
       });
+      const ids = steps.map((s) => s.id);
+      // Version guard first.
+      assert.equal(ids[0], "guard:server-version");
+      // Preflight for provider-managed logins runs second.
       assert.ok(
-        report.appLoginDirectPrivileges.length > 0,
-        "report must flag the direct app_login privilege",
+        ids.includes("preflight:provider-logins-exist"),
+        "Phase 1 must preflight provider-managed logins",
       );
-      const found = report.appLoginDirectPrivileges.find(
-        (p) => p.objectType === "table" && p.objectName === "businesses",
-      );
-      assert.ok(found, "the injected table grant is reported");
-      assert.equal(found.privilegeType, "SELECT");
-    } finally {
-      await client.query(
-        `REVOKE SELECT ON public.businesses FROM ${APP_LOGIN_ROLE}`,
-      ).catch(() => {});
-      client.release();
-    }
-  });
-
-  test("Phase 1 repairs role-attribute drift on SQL-managed roles and fails closed on provider-login drift", async () => {
-    // Inject drift on SQL-managed group roles that Phase 1 can repair
-    // (NOCREATEDB, NOCREATEROLE, NOREPLICATION) via ALTER ROLE.
-    const client = await live.connect();
-    try {
-      await client.query(`ALTER ROLE ${OWNER_ROLE} CREATEROLE REPLICATION`);
-      await client.query(`ALTER ROLE ${APP_ROLE} CREATEDB`);
-    } finally {
-      client.release();
-    }
-
-    // Phase 1 repairs the drift on SQL-managed roles.
-    const after1 = await provisionDatabasePhase1(live, {
-      allowScratchSchemaCreates: true,
-    });
-    assertRoleHardening(after1);
-
-    // Run again to prove the repair is idempotent and stable.
-    const after2 = await provisionDatabasePhase1(live, {
-      allowScratchSchemaCreates: true,
-    });
-    assertRoleHardening(after2);
-
-    // Inject unsafe attributes on a provider-managed login. Phase 1 must
-    // fail closed — it cannot ALTER a provider-managed identity.
-    const driftClient = await live.connect();
-    try {
-      await driftClient.query(`ALTER ROLE ${APP_LOGIN_ROLE} SUPERUSER`);
-    } finally {
-      driftClient.release();
-    }
-
-    // Phase 1 must refuse to provision with an unsafe provider login.
-    await assert.rejects(
-      () => provisionDatabasePhase1(live, { allowScratchSchemaCreates: true }),
-      /unsafe attributes/i,
-      "Phase 1 must fail closed when a provider-managed login has unsafe attributes",
-    );
-
-    // Restore the provider login to a safe state.
-    const restoreClient = await live.connect();
-    try {
-      await restoreClient.query(`ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`);
-    } finally {
-      restoreClient.release();
-    }
-  });
-
-  test("Phase 1 plan enforces hardening attributes on SQL-managed group roles", () => {
-    // The plan must set the hardening attributes on both CREATE and ALTER for
-    // SQL-managed group roles, so a fresh role is never privileged and drift
-    // is repaired on every run. Provider-managed logins are NOT created or
-    // altered by Phase 1 — their attributes are verified read-only.
-    const steps = provisioningPlanPhase1({
-      allowScratchSchemaCreates: true,
-      database: "probe",
-    });
-    const alterIdByRole: Record<string, string> = {
-      [OWNER_ROLE]: "alter-role:owner",
-      [APP_ROLE]: "alter-role:app",
-    };
-    for (const role of SQL_MANAGED_GROUP_ROLES) {
-      const create = steps.find((s) => s.id === `create-role:${role}`);
-      assert.ok(create, `missing create-role step for ${role}`);
-      assert.ok(
-        create.sql.includes(`CREATE ROLE ${role}`) &&
-          create.sql.includes(ROLE_HARDENING_ATTRIBUTES),
-        `CREATE ROLE ${role} must include hardening attributes`,
-      );
-    }
-    // ALTER ROLE for SQL-managed group roles that receive attribute correction.
-    // ponte_routing_lock and ponte_dek_rewrap use reconciliation only (no ALTER).
-    for (const role of [OWNER_ROLE, APP_ROLE]) {
-      const alter = steps.find((s) => s.id === alterIdByRole[role]);
-      assert.ok(alter, `missing alter-role step for ${role}`);
-      assert.ok(
-        alter.sql.includes(`ALTER ROLE ${role}`),
-        `ALTER ROLE ${role} must be present`,
-      );
-      // NOSUPERUSER and NOBYPASSRLS are NOT in the ALTER — they are verified
-      // read-only.
+      // No per-table grant ids leak into Phase 1.
       assert.equal(
-        alter.sql.includes("NOSUPERUSER"),
+        ids.some(
+          (id) =>
+            id.startsWith("read-only:") ||
+            id.startsWith("append-only:") ||
+            id.startsWith("trigger-function:"),
+        ),
         false,
-        `ALTER ROLE ${role} must not include NOSUPERUSER (verified read-only)`,
+        "Phase 1 must not grant on application objects",
       );
-      assert.equal(
-        alter.sql.includes("NOBYPASSRLS"),
-        false,
-        `ALTER ROLE ${role} must not include NOBYPASSRLS (verified read-only)`,
-      );
-      // The executable attributes (NOLOGIN, NOINHERIT, NOCREATEDB,
-      // NOCREATEROLE, NOREPLICATION) are present.
+      // Provider-login attribute verification is present (read-only, no ALTER).
       assert.ok(
-        alter.sql.includes("NOLOGIN") &&
-          alter.sql.includes("NOINHERIT") &&
-          alter.sql.includes("NOCREATEDB") &&
-          alter.sql.includes("NOCREATEROLE") &&
-          alter.sql.includes("NOREPLICATION"),
-        `ALTER ROLE ${role} must include NOLOGIN, NOINHERIT, NOCREATEDB, NOCREATEROLE, NOREPLICATION`,
+        ids.includes("verify-role:provider-login-attributes"),
+        "Phase 1 must verify provider-login attributes read-only",
       );
-    }
-  });
-
-  test("verifyExpectedObjects reports every expected object on a migrated database", async () => {
-    const client = await live.connect();
-    try {
-      const { missingTables, missingFunctions } = await verifyExpectedObjects(
-        client,
+      // Provider-login pg_db_role_setting check replaces RESET ROLE.
+      assert.ok(
+        ids.includes("verify-role:provider-login-db-role-setting"),
+        "Phase 1 must inspect pg_db_role_setting read-only",
       );
-      assert.deepEqual(missingTables, [], "no expected table should be missing");
-      assert.deepEqual(missingFunctions, [], "no trigger function should be missing");
-    } finally {
-      client.release();
-    }
-  });
-
-  test("verifyExpectedObjects fails explicitly when an object is missing", async () => {
-    // Point the verification at a table that does not exist. The live database
-    // has every expected object, so a deliberately bogus name is the only way
-    // to exercise the missing-detection path without a fresh database.
-    const client = await live.connect();
-    try {
-      // `verifyExpectedObjects` uses the module constants; to prove detection,
-      // call the underlying catalogue lookup the same way it does.
-      const bogus = await client.query(
-        `SELECT to_regclass('public.${randomUUID().slice(0, 8)}_nope') AS rel`,
+      // NOSUPERUSER/NOBYPASSRLS verified read-only (not in ALTER ROLE).
+      assert.ok(
+        ids.includes("verify-role:group-role-nosuperuser-nobypassrls"),
+        "Phase 1 must verify NOSUPERUSER/NOBYPASSRLS read-only",
       );
-      assert.equal(bogus.rows[0].rel, null, "sanity: bogus table is absent");
-    } finally {
-      client.release();
-    }
-  });
+      // Automatic ADMIN OPTION membership reconciliation.
+      assert.ok(
+        ids.includes("verify-role:admin-membership"),
+        "Phase 1 must reconcile automatic ADMIN OPTION memberships",
+      );
+      // Provider-login membership verification.
+      assert.ok(
+        ids.includes("verify-role:provider-login-memberships"),
+        "Phase 1 must verify provider-login membership relationships",
+      );
+      // Schema grant effectiveness verification.
+      assert.ok(
+        ids.includes("verify-role:schema-owner-effective"),
+        "Phase 1 must verify the schema grant is effective",
+      );
+      // Default-function hardening is present (pre-migration safe).
+      assert.ok(ids.includes("default-privileges:revoke-public-execute"));
+      // No ALTER ROLE against provider-managed identities.
+      assert.equal(
+        ids.some(
+          (id) =>
+            id === "alter-role:migrator" ||
+            id === "alter-role:app-login" ||
+            id === "alter-role:migrator-reset-role" ||
+            id === "alter-role:rewrap-operator-reset-role",
+        ),
+        false,
+        "Phase 1 must not ALTER or RESET ROLE on provider-managed identities",
+      );
+      // No CREATE ROLE for provider-managed logins.
+      for (const role of PROVIDER_MANAGED_LOGIN_ROLES) {
+        assert.equal(
+          ids.includes(`create-role:${role}`),
+          false,
+          `Phase 1 must not CREATE ROLE for provider-managed login ${role}`,
+        );
+      }
+    });
 
-  test("fresh-database path: Phase 1 succeeds, Phase 2 fails explicitly, migrate then Phase 2 succeeds", async () => {
-    const freshName = `ponte_prov_${randomUUID().slice(0, 8)}`;
-    // Create the fresh database (runs against the bootstrap database).
-    const admin = await bootstrap.connect();
-    try {
-      await admin.query(`CREATE DATABASE ${freshName}`);
-    } finally {
-      admin.release();
-    }
+    test("Phase 2 plan contains owner-context blocks with drift revokes, grants, and trigger revokes", () => {
+      const steps = provisioningPlanPhase2({
+        allowScratchSchemaCreates: true,
+        database: "probe",
+      });
+      const ids = steps.map((s) => s.id);
 
-    const freshUrl = bootstrapUrl!.replace(/\/[^/]*$/, `/${freshName}`);
-    const fresh = safePool({ connectionString: freshUrl, max: 1 });
+      // The three owner-context blocks exist.
+      const ownerBlockId = "owner-context:tables-sequences-trigger-grants";
+      const routingBlockId = "routing-lock-context:function-grants";
+      const dekBlockId = "dek-rewrap-context:function-grants";
+      for (const id of [ownerBlockId, routingBlockId, dekBlockId]) {
+        assert.ok(ids.includes(id), `missing owner-context block: ${id}`);
+      }
 
-    try {
-      // Phase 1 on the empty database succeeds (no objects referenced).
-      const phase1 = await provisionDatabasePhase1(fresh, {
+      // The owner-context block SQL contains table and sequence drift
+      // revocations.
+      const ownerBlock = steps.find((s) => s.id === ownerBlockId)!;
+      const ownerSql = ownerBlock.sql;
+      assert.ok(
+        /REVOKE ALL ON ALL TABLES IN SCHEMA/.test(ownerSql),
+        "owner-context block must revoke table drift",
+      );
+      assert.ok(
+        /REVOKE ALL ON ALL SEQUENCES IN SCHEMA/.test(ownerSql),
+        "owner-context block must revoke sequence drift",
+      );
+
+      // The owner-context block contains the approved application
+      // table/column grants (read-only, append-only, invoices, etc.).
+      for (const table of EXPECTED_TABLES) {
+        assert.ok(
+          ownerSql.includes(`GRANT`) && ownerSql.includes(table),
+          `owner-context block has no grant for expected table ${table}`,
+        );
+      }
+
+      // The owner-context block contains per-function trigger-function
+      // revocations (not a blanket REVOKE ALL ON ALL FUNCTIONS).
+      for (const fn of TRIGGER_FUNCTIONS) {
+        assert.ok(
+          /REVOKE ALL ON FUNCTION/.test(ownerSql) && ownerSql.includes(fn),
+          `owner-context block has no per-function revoke for ${fn}`,
+        );
+      }
+
+      // The routing-lock owner-context block contains the two lock-function
+      // drift revocations and the approved ponte_app EXECUTE grants.
+      const routingBlock = steps.find((s) => s.id === routingBlockId)!;
+      const routingSql = routingBlock.sql;
+      for (const fn of ROUTING_LOCK_FUNCTIONS) {
+        assert.ok(
+          routingSql.includes(fn.name) &&
+            /REVOKE ALL ON FUNCTION/.test(routingSql),
+          `routing-lock block has no drift revoke for ${fn.name}`,
+        );
+        assert.ok(
+          /GRANT EXECUTE ON FUNCTION/.test(routingSql) &&
+            routingSql.includes(fn.name),
+          `routing-lock block has no EXECUTE grant for ${fn.name}`,
+        );
+      }
+
+      // The DEK owner-context block contains the four DEK-function drift
+      // revocations and exactly the three approved operator EXECUTE grants.
+      const dekBlock = steps.find((s) => s.id === dekBlockId)!;
+      const dekSql = dekBlock.sql;
+      for (const fn of DEK_WRAPPING_FUNCTIONS) {
+        assert.ok(
+          dekSql.includes(fn.name) && /REVOKE ALL ON FUNCTION/.test(dekSql),
+          `DEK block has no drift revoke for ${fn.name}`,
+        );
+      }
+      // The three approved operator EXECUTE grants are present; the internal
+      // validator receives NO runtime grant.
+      for (const name of REWRAP_OPERATOR_FUNCTIONS) {
+        assert.ok(
+          /GRANT EXECUTE ON FUNCTION/.test(dekSql) && dekSql.includes(name),
+          `DEK block has no EXECUTE grant for operator function ${name}`,
+        );
+      }
+      // The internal validator must not have a GRANT EXECUTE line in the DEK
+      // block (it receives no runtime grant).
+      const validatorName = DEK_WRAPPING_FUNCTIONS.find(
+        (f) => f.name === "ponte_validate_dek_wrapping_chain",
+      )!;
+      assert.ok(
+        !/GRANT EXECUTE ON FUNCTION.*ponte_validate_dek_wrapping_chain/.test(
+          dekSql,
+        ),
+        "DEK block must not grant EXECUTE on the internal validator",
+      );
+
+      // The three owner-context blocks execute before final privilege
+      // verification (verify:routing-lock-functions and
+      // verify:dek-wrapping-acl-and-roles).
+      const verifyRoutingIdx = ids.indexOf("verify:routing-lock-functions");
+      const verifyDekIdx = ids.indexOf("verify:dek-wrapping-acl-and-roles");
+      assert.ok(
+        verifyRoutingIdx > ids.indexOf(routingBlockId),
+        "verify:routing-lock-functions must run after the routing-lock block",
+      );
+      assert.ok(
+        verifyDekIdx > ids.indexOf(dekBlockId),
+        "verify:dek-wrapping-acl-and-roles must run after the DEK block",
+      );
+      assert.ok(
+        ids.indexOf(ownerBlockId) < verifyRoutingIdx,
+        "owner-context block must run before verification",
+      );
+    });
+
+    test("Phase 1 + Phase 2 are idempotent on a migrated database and read back the approved matrix", async () => {
+      // First run.
+      const phase1 = await provisionDatabasePhase1(live, {
+        allowScratchSchemaCreates: true,
+      });
+      const phase2 = await provisionDatabasePhase2(live, {
         allowScratchSchemaCreates: true,
       });
       assert.equal(phase1.phase, "phase1");
-      assert.equal(phase1.roles[OWNER_ROLE].exists, true);
-
-      // Phase 2 on the empty database fails explicitly, listing the missing
-      // objects — it never silently skips them.
-      await assert.rejects(
-        () =>
-          provisionDatabasePhase2(fresh, {
-            allowScratchSchemaCreates: true,
-          }),
-        (error: unknown) => {
-          assert.ok(
-            error instanceof ProvisioningObjectsMissingError,
-            `expected ProvisioningObjectsMissingError, got ${String(error)}`,
-          );
-          assert.ok(error.missingTables.length > 0, "missing tables reported");
-          assert.ok(error.missingFunctions.length > 0, "missing functions reported");
-          // The missing list must contain real expected objects.
-          assert.ok(error.missingTables.includes("businesses"));
-          assert.ok(error.missingFunctions.includes("touch_updated_at()"));
-          return true;
-        },
-      );
-
-      // Migrate the fresh database (elevates to ponte_owner, which Phase 1
-      // created), then Phase 2 succeeds and reads back the full matrix.
-      await applyMigrations(fresh);
-      const phase2 = await provisionDatabasePhase2(fresh, {
-        allowScratchSchemaCreates: true,
-      });
       assert.equal(phase2.phase, "phase2");
       assertApprovedMatrix(phase2);
 
-      // Re-running Phase 2 on the now-migrated fresh database is idempotent.
-      const phase2b = await provisionDatabasePhase2(fresh, {
+      // Second run: idempotent, same matrix, no error.
+      const phase1b = await provisionDatabasePhase1(live, {
+        allowScratchSchemaCreates: true,
+      });
+      const phase2b = await provisionDatabasePhase2(live, {
         allowScratchSchemaCreates: true,
       });
       assertApprovedMatrix(phase2b);
-    } finally {
-      await fresh.end().catch(() => {});
-      // Drop the fresh database, force-closing any lingering connections.
-      const drop = await bootstrap.connect();
+      assert.deepEqual(phase2b.appUpdateColumns, phase2.appUpdateColumns);
+      assert.deepEqual(
+        phase2b.appInsertDeniedColumns,
+        phase2.appInsertDeniedColumns,
+      );
+      assert.equal(phase1b.stepsApplied.length, phase1.stepsApplied.length);
+    });
+
+    test("Phase 2 repairs privilege drift introduced by an extra grant", async () => {
+      // Inject drift: grant table-level UPDATE on `quotes` (append-only by
+      // design) and a wrong INSERT column on evidence_outbox.
+      const client = await live.connect();
       try {
-        await drop.query(`DROP DATABASE IF EXISTS ${freshName} WITH (FORCE)`);
+        await client.query(`GRANT UPDATE ON public.quotes TO ${APP_ROLE}`);
+        await client.query(
+          `GRANT INSERT (submission_state) ON public.evidence_outbox TO ${APP_ROLE}`,
+        );
+      } finally {
+        client.release();
+      }
+
+      // Phase 2 must revoke the drift and re-apply exactly the approved matrix.
+      const report = await provisionDatabasePhase2(live, {
+        allowScratchSchemaCreates: true,
+      });
+      assertApprovedMatrix(report);
+      // The injected UPDATE on quotes is gone.
+      assert.equal(report.appUpdateColumns.quotes, undefined);
+      // The injected submission_state INSERT is gone; only the two approved
+      // columns remain (order-insensitive).
+      assert.deepEqual(
+        [...report.appInsertDeniedColumns].sort(),
+        [...OUTBOX_INSERT_COLUMNS].sort(),
+      );
+    });
+
+    test("Phase 2 repairs direct object privilege drift granted to ponte_app_login", async () => {
+      // ponte_app_login inherits every privilege from ponte_app (INHERIT TRUE)
+      // and must hold no independent object grants. Inject drift directly on the
+      // login role across all three object types, then prove Phase 2 removes it
+      // without disturbing the inherited access from the group.
+      const seqName = `ponte_app_login_drift_${randomUUID().slice(0, 8)}`;
+      const client = await live.connect();
+      try {
+        // Table-level direct grant on a table the group already reads.
+        await client.query(
+          `GRANT SELECT ON public.businesses TO ${APP_LOGIN_ROLE}`,
+        );
+        // Column-level direct grant: REVOKE ALL ON ALL TABLES must remove it too.
+        await client.query(
+          `GRANT INSERT (reference) ON public.invoices TO ${APP_LOGIN_ROLE}`,
+        );
+        // Sequence direct grant. No sequence exists in the schema by design, so
+        // create a scratch one to exercise the sequence revoke. The sequence must
+        // be owned by ponte_owner (the intended object owner) — Phase 2 performs
+        // drift repair as ponte_owner, so a bootstrap-superuser-owned sequence
+        // would fail with "permission denied for sequence". Create it under
+        // ponte_owner via an explicit transaction and SET LOCAL ROLE.
+        await client.query(`BEGIN`);
+        await client.query(`SET LOCAL ROLE ${OWNER_ROLE}`);
+        await client.query(`CREATE SEQUENCE public.${seqName}`);
+        await client.query(`RESET ROLE`);
+        await client.query(`COMMIT`);
+        // Verify the sequence owner is ponte_owner before invoking Phase 2.
+        const seqOwner = await client.query(
+          `SELECT pg_get_userbyid(c.relowner) AS owner
+           FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public' AND c.relname = $1 AND c.relkind = 'S'`,
+          [seqName],
+        );
+        assert.equal(
+          (seqOwner.rows[0] as { owner: string }).owner,
+          OWNER_ROLE,
+          `scratch sequence must be owned by ${OWNER_ROLE}`,
+        );
+        await client.query(
+          `GRANT USAGE ON SEQUENCE public.${seqName} TO ${APP_LOGIN_ROLE}`,
+        );
+        // Function direct grant.
+        await client.query(
+          `GRANT EXECUTE ON FUNCTION public.touch_updated_at() TO ${APP_LOGIN_ROLE}`,
+        );
+      } finally {
+        client.release();
+      }
+
+      // Confirm the drift is present before provisioning repairs it. Phase 1 does
+      // not touch object privileges, so a phase-1 report still surfaces the drift.
+      const before = await provisionDatabasePhase1(live, {
+        allowScratchSchemaCreates: true,
+      });
+      assert.ok(
+        before.appLoginDirectPrivileges.length > 0,
+        "sanity: injected app_login direct privileges are detected before repair",
+      );
+
+      // Phase 2 must revoke the direct grants and re-apply the approved matrix.
+      const report = await provisionDatabasePhase2(live, {
+        allowScratchSchemaCreates: true,
+      });
+      assertApprovedMatrix(report);
+      assert.deepEqual(
+        report.appLoginDirectPrivileges,
+        [],
+        "ponte_app_login must hold no direct object privileges after Phase 2",
+      );
+
+      // The inherited privileges from ponte_app are untouched: the group still
+      // holds the approved matrix (assertApprovedMatrix above re-checks it).
+      assert.deepEqual(
+        Object.keys(report.appUpdateColumns).sort(),
+        Object.keys(expectedUpdateColumns()).sort(),
+        "ponte_app group matrix is intact after revoking app_login direct grants",
+      );
+
+      // Cleanup the scratch sequence.
+      const drop = await live.connect();
+      try {
+        await drop.query(`DROP SEQUENCE IF EXISTS public.${seqName}`);
       } finally {
         drop.release();
       }
-    }
-  });
+    });
 
-  test("applyProvisioningPhase1 applies the plan and reports phase1", async () => {
-    const client = await live.connect();
-    try {
-      const nameRes = await client.query("SELECT current_database() AS db");
-      const report = await applyProvisioningPhase1(client, {
-        allowScratchSchemaCreates: false,
-        database: String(nameRes.rows[0].db),
+    test("readProvisioningReport detects unexpected direct privileges on ponte_app_login", async () => {
+      // The report is the CI gate: a direct grant to the login role must be
+      // visible, not silently accepted. Grant one, read the report without
+      // running Phase 2's drift repair, and prove it is reported.
+      const client = await live.connect();
+      try {
+        await client.query(
+          `GRANT SELECT ON public.businesses TO ${APP_LOGIN_ROLE}`,
+        );
+        const report = await readProvisioningReport(client, {
+          stepsApplied: [],
+          phase: "phase2",
+        });
+        assert.ok(
+          report.appLoginDirectPrivileges.length > 0,
+          "report must flag the direct app_login privilege",
+        );
+        const found = report.appLoginDirectPrivileges.find(
+          (p) => p.objectType === "table" && p.objectName === "businesses",
+        );
+        assert.ok(found, "the injected table grant is reported");
+        assert.equal(found.privilegeType, "SELECT");
+      } finally {
+        await client
+          .query(`REVOKE SELECT ON public.businesses FROM ${APP_LOGIN_ROLE}`)
+          .catch(() => {});
+        client.release();
+      }
+    });
+
+    test("Phase 1 repairs role-attribute drift on SQL-managed roles and fails closed on provider-login drift", async () => {
+      // Inject drift on SQL-managed group roles that Phase 1 can repair
+      // (NOCREATEDB, NOCREATEROLE, NOREPLICATION) via ALTER ROLE.
+      const client = await live.connect();
+      try {
+        await client.query(`ALTER ROLE ${OWNER_ROLE} CREATEROLE REPLICATION`);
+        await client.query(`ALTER ROLE ${APP_ROLE} CREATEDB`);
+      } finally {
+        client.release();
+      }
+
+      // Phase 1 repairs the drift on SQL-managed roles.
+      const after1 = await provisionDatabasePhase1(live, {
+        allowScratchSchemaCreates: true,
       });
-      assert.equal(report.phase, "phase1");
-      assert.equal(report.roles[OWNER_ROLE].exists, true);
-      assert.ok(report.stepsApplied.includes("guard:server-version"));
-    } finally {
-      client.release();
-    }
-  });
+      assertRoleHardening(after1);
 
-  test("PROVISIONING_VERSION is the Aiven-compatible Phase 1 contract marker", () => {
-    assert.equal(PROVISIONING_VERSION, "phase2d23-aiven-compatible-phase1");
-  });
-});
+      // Run again to prove the repair is idempotent and stable.
+      const after2 = await provisionDatabasePhase1(live, {
+        allowScratchSchemaCreates: true,
+      });
+      assertRoleHardening(after2);
+
+      // Inject unsafe attributes on a provider-managed login. Phase 1 must
+      // fail closed — it cannot ALTER a provider-managed identity.
+      const driftClient = await live.connect();
+      try {
+        await driftClient.query(`ALTER ROLE ${APP_LOGIN_ROLE} SUPERUSER`);
+      } finally {
+        driftClient.release();
+      }
+
+      // Phase 1 must refuse to provision with an unsafe provider login.
+      await assert.rejects(
+        () =>
+          provisionDatabasePhase1(live, { allowScratchSchemaCreates: true }),
+        /unsafe attributes/i,
+        "Phase 1 must fail closed when a provider-managed login has unsafe attributes",
+      );
+
+      // Restore the provider login to a safe state.
+      const restoreClient = await live.connect();
+      try {
+        await restoreClient.query(`ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`);
+      } finally {
+        restoreClient.release();
+      }
+    });
+
+    test("Phase 1 plan enforces hardening attributes on SQL-managed group roles", () => {
+      // The plan must set the hardening attributes on both CREATE and ALTER for
+      // SQL-managed group roles, so a fresh role is never privileged and drift
+      // is repaired on every run. Provider-managed logins are NOT created or
+      // altered by Phase 1 — their attributes are verified read-only.
+      const steps = provisioningPlanPhase1({
+        allowScratchSchemaCreates: true,
+        database: "probe",
+      });
+      const alterIdByRole: Record<string, string> = {
+        [OWNER_ROLE]: "alter-role:owner",
+        [APP_ROLE]: "alter-role:app",
+      };
+      for (const role of SQL_MANAGED_GROUP_ROLES) {
+        const create = steps.find((s) => s.id === `create-role:${role}`);
+        assert.ok(create, `missing create-role step for ${role}`);
+        assert.ok(
+          create.sql.includes(`CREATE ROLE ${role}`) &&
+            create.sql.includes(ROLE_HARDENING_ATTRIBUTES),
+          `CREATE ROLE ${role} must include hardening attributes`,
+        );
+      }
+      // ALTER ROLE for SQL-managed group roles that receive attribute correction.
+      // ponte_routing_lock and ponte_dek_rewrap use reconciliation only (no ALTER).
+      for (const role of [OWNER_ROLE, APP_ROLE]) {
+        const alter = steps.find((s) => s.id === alterIdByRole[role]);
+        assert.ok(alter, `missing alter-role step for ${role}`);
+        assert.ok(
+          alter.sql.includes(`ALTER ROLE ${role}`),
+          `ALTER ROLE ${role} must be present`,
+        );
+        // NOSUPERUSER and NOBYPASSRLS are NOT in the ALTER — they are verified
+        // read-only.
+        assert.equal(
+          alter.sql.includes("NOSUPERUSER"),
+          false,
+          `ALTER ROLE ${role} must not include NOSUPERUSER (verified read-only)`,
+        );
+        assert.equal(
+          alter.sql.includes("NOBYPASSRLS"),
+          false,
+          `ALTER ROLE ${role} must not include NOBYPASSRLS (verified read-only)`,
+        );
+        // The executable attributes (NOLOGIN, NOINHERIT, NOCREATEDB,
+        // NOCREATEROLE, NOREPLICATION) are present.
+        assert.ok(
+          alter.sql.includes("NOLOGIN") &&
+            alter.sql.includes("NOINHERIT") &&
+            alter.sql.includes("NOCREATEDB") &&
+            alter.sql.includes("NOCREATEROLE") &&
+            alter.sql.includes("NOREPLICATION"),
+          `ALTER ROLE ${role} must include NOLOGIN, NOINHERIT, NOCREATEDB, NOCREATEROLE, NOREPLICATION`,
+        );
+      }
+    });
+
+    test("verifyExpectedObjects reports every expected object on a migrated database", async () => {
+      const client = await live.connect();
+      try {
+        const { missingTables, missingFunctions } =
+          await verifyExpectedObjects(client);
+        assert.deepEqual(
+          missingTables,
+          [],
+          "no expected table should be missing",
+        );
+        assert.deepEqual(
+          missingFunctions,
+          [],
+          "no trigger function should be missing",
+        );
+      } finally {
+        client.release();
+      }
+    });
+
+    test("verifyExpectedObjects fails explicitly when an object is missing", async () => {
+      // Point the verification at a table that does not exist. The live database
+      // has every expected object, so a deliberately bogus name is the only way
+      // to exercise the missing-detection path without a fresh database.
+      const client = await live.connect();
+      try {
+        // `verifyExpectedObjects` uses the module constants; to prove detection,
+        // call the underlying catalogue lookup the same way it does.
+        const bogus = await client.query(
+          `SELECT to_regclass('public.${randomUUID().slice(0, 8)}_nope') AS rel`,
+        );
+        assert.equal(bogus.rows[0].rel, null, "sanity: bogus table is absent");
+      } finally {
+        client.release();
+      }
+    });
+
+    test("fresh-database path: Phase 1 succeeds, Phase 2 fails explicitly, migrate then Phase 2 succeeds", async () => {
+      const freshName = `ponte_prov_${randomUUID().slice(0, 8)}`;
+      // Create the fresh database (runs against the bootstrap database).
+      const admin = await bootstrap.connect();
+      try {
+        await admin.query(`CREATE DATABASE ${freshName}`);
+      } finally {
+        admin.release();
+      }
+
+      const freshUrl = bootstrapUrl!.replace(/\/[^/]*$/, `/${freshName}`);
+      const fresh = safePool({ connectionString: freshUrl, max: 1 });
+
+      try {
+        // Phase 1 on the empty database succeeds (no objects referenced).
+        const phase1 = await provisionDatabasePhase1(fresh, {
+          allowScratchSchemaCreates: true,
+        });
+        assert.equal(phase1.phase, "phase1");
+        assert.equal(phase1.roles[OWNER_ROLE].exists, true);
+
+        // Phase 2 on the empty database fails explicitly, listing the missing
+        // objects — it never silently skips them.
+        await assert.rejects(
+          () =>
+            provisionDatabasePhase2(fresh, {
+              allowScratchSchemaCreates: true,
+            }),
+          (error: unknown) => {
+            assert.ok(
+              error instanceof ProvisioningObjectsMissingError,
+              `expected ProvisioningObjectsMissingError, got ${String(error)}`,
+            );
+            assert.ok(
+              error.missingTables.length > 0,
+              "missing tables reported",
+            );
+            assert.ok(
+              error.missingFunctions.length > 0,
+              "missing functions reported",
+            );
+            // The missing list must contain real expected objects.
+            assert.ok(error.missingTables.includes("businesses"));
+            assert.ok(error.missingFunctions.includes("touch_updated_at()"));
+            return true;
+          },
+        );
+
+        // Migrate the fresh database (elevates to ponte_owner, which Phase 1
+        // created), then Phase 2 succeeds and reads back the full matrix.
+        await applyMigrations(fresh);
+        const phase2 = await provisionDatabasePhase2(fresh, {
+          allowScratchSchemaCreates: true,
+        });
+        assert.equal(phase2.phase, "phase2");
+        assertApprovedMatrix(phase2);
+
+        // Re-running Phase 2 on the now-migrated fresh database is idempotent.
+        const phase2b = await provisionDatabasePhase2(fresh, {
+          allowScratchSchemaCreates: true,
+        });
+        assertApprovedMatrix(phase2b);
+      } finally {
+        await fresh.end().catch(() => {});
+        // Drop the fresh database, force-closing any lingering connections.
+        const drop = await bootstrap.connect();
+        try {
+          await drop.query(`DROP DATABASE IF EXISTS ${freshName} WITH (FORCE)`);
+        } finally {
+          drop.release();
+        }
+      }
+    });
+
+    test("applyProvisioningPhase1 applies the plan and reports phase1", async () => {
+      const client = await live.connect();
+      try {
+        const nameRes = await client.query("SELECT current_database() AS db");
+        const report = await applyProvisioningPhase1(client, {
+          allowScratchSchemaCreates: false,
+          database: String(nameRes.rows[0].db),
+        });
+        assert.equal(report.phase, "phase1");
+        assert.equal(report.roles[OWNER_ROLE].exists, true);
+        assert.ok(report.stepsApplied.includes("guard:server-version"));
+      } finally {
+        client.release();
+      }
+    });
+
+    test("PROVISIONING_VERSION is the Aiven-compatible Phase 1 contract marker", () => {
+      assert.equal(PROVISIONING_VERSION, "phase2d23-aiven-compatible-phase1");
+    });
+  },
+);

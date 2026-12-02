@@ -804,8 +804,12 @@ END $$;`,
   //     guarded. These four roles are created by the non-superuser CREATEROLE
   //     administrator and are the ONLY roles Phase 1 creates through SQL.
   //     Provider-managed logins are never created here.
-  steps.push(createRoleStatement(OWNER_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`));
-  steps.push(createRoleStatement(APP_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`));
+  steps.push(
+    createRoleStatement(OWNER_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`),
+  );
+  steps.push(
+    createRoleStatement(APP_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`),
+  );
   steps.push(
     createRoleStatement(
       ROUTING_LOCK_ROLE,
