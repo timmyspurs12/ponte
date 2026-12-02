@@ -207,48 +207,59 @@ after(async () => {
   // for several shared memberships (ponte_owner→ponte_routing_lock,
   // ponte_app_login→ponte_app, ponte_migrator→ponte_owner, etc.). A plain
   // `REVOKE ... CASCADE` would cascade into those shared grants and damage
-  // the role graph for subsequent test suites. Instead:
-  //   1. Revoke the admin's memberships WITHOUT cascade, using GRANTED BY
-  //      to target only the admin's own grantor rows.
-  //   2. Drop the admin's owned objects and the role itself.
-  //   3. Re-apply Phase 1 to restore the approved shared role graph.
-  //   4. Verify the complete expected membership graph. Any failure to
+  // the role graph for subsequent test suites. Instead, revoke in
+  // dependency order WITHOUT CASCADE:
+  //   1. Revoke every membership where the admin is the grantor. This
+  //      removes admin-granted rows (including migration-elevation
+  //      self-grants) without cascading into memberships granted by other
+  //      grantors (the bootstrap superuser or a prior Phase 1 run).
+  //   2. Revoke every remaining membership where the admin is the member.
+  //      This removes the admin's own ADMIN OPTION rows granted by the
+  //      bootstrap superuser. By this point no admin-grantor rows remain,
+  //      so there is nothing to cascade into.
+  //   3. Drop the admin's owned objects and the role itself.
+  //   4. Re-apply Phase 1 to restore the approved shared role graph.
+  //   5. Verify the complete expected membership graph. Any failure to
   //      restore or verify MUST fail the test run — incomplete
   //      shared-fixture restoration is a real defect, not a log line.
 
   let restorePool: Pool | undefined;
   try {
-    // (1) Revoke only the admin's own memberships, targeting the admin as
-    // grantor. This removes the admin's ADMIN OPTION rows on group roles
-    // and any membership the admin granted — without cascading into
-    // memberships granted by other grantors (the bootstrap superuser or a
-    // prior Phase 1 run).
-    for (const role of SQL_MANAGED_GROUP_ROLES) {
+    // (1a) Revoke every membership where the admin is the grantor. This
+    // removes admin-granted rows (e.g. migration-elevation self-grants
+    // where the admin granted a role to itself) without cascading into
+    // memberships granted by other grantors.
+    const adminGrants = await bootstrap
+      .query(
+        `SELECT am.roleid::regrole::text AS role,
+                am.member::regrole::text AS member
+           FROM pg_auth_members am
+           JOIN pg_roles g ON g.oid = am.grantor
+          WHERE g.rolname = $1`,
+        [ADMIN_ROLE],
+      )
+      .catch(() => ({
+        rows: [] as { role: string; member: string }[],
+      }));
+    for (const row of adminGrants.rows) {
       await bootstrap
-        .query(
-          `REVOKE ${role} FROM ${ADMIN_ROLE} GRANTED BY ${ADMIN_ROLE} CASCADE`,
-        )
+        .query(`REVOKE ${row.role} FROM ${row.member} GRANTED BY ${ADMIN_ROLE}`)
         .catch(() => {});
     }
-    // Also remove any membership where the admin is a member of a role the
-    // admin did not grant (e.g. a leftover self-grant from migration
-    // elevation). Use GRANTED BY to avoid cascading into shared grants.
+
+    // (1b) Revoke every remaining membership where the admin is the
+    // member. After step (1a), no admin-grantor rows remain, so a plain
+    // non-CASCADE revoke is safe — there are no dependent grants left to
+    // cascade into. This removes the admin's own ADMIN OPTION rows
+    // granted by the bootstrap superuser.
     const adminMembers = await bootstrap
       .query(
         `SELECT am.roleid::regrole::text AS r FROM pg_auth_members am
-          WHERE am.member = ${ADMIN_ROLE}::regrole`,
+          WHERE am.member = $1::regrole`,
+        [ADMIN_ROLE],
       )
       .catch(() => ({ rows: [] as { r: string }[] }));
     for (const row of adminMembers.rows) {
-      await bootstrap
-        .query(
-          `REVOKE ${row.r} FROM ${ADMIN_ROLE} GRANTED BY ${ADMIN_ROLE} CASCADE`,
-        )
-        .catch(() => {});
-      // If the grantor was not the admin (e.g. bootstrap superuser), revoke
-      // without GRANTED BY only the admin's own row — a superuser REVOKE
-      // without GRANTED BY does not remove admin-granted rows, so this is
-      // safe and only removes the non-admin-granted row.
       await bootstrap
         .query(`REVOKE ${row.r} FROM ${ADMIN_ROLE}`)
         .catch(() => {});
@@ -415,19 +426,32 @@ after(async () => {
     }
 
     // (g) No unexpected memberships survive on managed roles. Enumerate
-    // every membership on the four group roles and assert the complete
-    // expected graph — not merely the absence of ADMIN OPTION rows.
+    // every membership edge where a managed role appears as EITHER the
+    // granted role (roleid) OR the member (member), and assert the
+    // complete expected graph — not merely the absence of ADMIN OPTION
+    // rows. This catches any stray membership in either direction.
+    const managedRoles = [
+      OWNER_ROLE,
+      APP_ROLE,
+      ROUTING_LOCK_ROLE,
+      DEK_REWRAP_ROLE,
+    ];
     const groupMemberships = await restorePool.query(
       `SELECT am.roleid::regrole::text AS role,
                am.member::regrole::text AS member,
                am.inherit_option, am.set_option, am.admin_option
          FROM pg_auth_members am
-        JOIN pg_roles r ON r.oid = am.roleid
-        JOIN pg_roles m ON m.oid = am.member
-        WHERE r.rolname IN
-              ('${OWNER_ROLE}','${APP_ROLE}','${ROUTING_LOCK_ROLE}','${DEK_REWRAP_ROLE}')
+         JOIN pg_roles r ON r.oid = am.roleid
+         JOIN pg_roles m ON m.oid = am.member
+        WHERE r.rolname = ANY($1::text[])
+           OR m.rolname = ANY($1::text[])
         ORDER BY 1, 2`,
+      [managedRoles],
     );
+    // The approved graph has exactly three edges, all with the managed
+    // role as the granted role (roleid). The bidirectional query also
+    // returns any edge where a managed role is the member — there should
+    // be none beyond the three expected.
     const expectedMemberships = [
       `${OWNER_ROLE}:${MIGRATOR_ROLE}`,
       `${APP_ROLE}:${APP_LOGIN_ROLE}`,
@@ -439,11 +463,12 @@ after(async () => {
         member: string;
       }[]
     ).map((r) => `${r.role}:${r.member}`);
-    // No unexpected memberships on managed group roles.
+    // No unexpected memberships on managed group roles in either
+    // direction.
     assert.deepEqual(
       actualMemberships.sort(),
       expectedMemberships.sort(),
-      `managed role graph must match the approved matrix exactly. Got: ${actualMemberships.join(", ")}`,
+      `managed role graph must match the approved matrix exactly (bidirectional). Got: ${actualMemberships.join(", ")}`,
     );
   } finally {
     await restorePool?.end().catch(() => {});
