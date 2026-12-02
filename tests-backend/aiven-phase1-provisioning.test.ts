@@ -244,8 +244,7 @@ after(async () => {
   // part of the provisioning invariant. Then drop the test admin and
   // unexpected_member. Provider logins and SQL-managed group roles are
   // shared cluster-wide fixtures needed by other backend tests — do NOT
-  // drop them here. Run cleanup BEFORE ending the bootstrap pool so the
-  // queries execute on an open connection.
+  // drop them here.
   if (bootstrap) {
     // Revoke the admin's membership in each group role (CASCADE handles
     // any dependent grants). This targets only the test admin, not the
@@ -261,6 +260,68 @@ after(async () => {
       } catch {
         // Ignore — dependencies may prevent the drop.
       }
+    }
+
+    // Restore the shared CI database's Phase 1 state. The before hook
+    // revokes cluster-wide memberships and database ACLs to give the
+    // Aiven tests a clean slate. Because PostgreSQL role memberships are
+    // cluster-wide, that cleanup also removes permanent relationships used
+    // by other backend tests. Re-run Phase 1 on the bootstrap (CI
+    // superuser) connection to restore the approved membership graph,
+    // CONNECT grants, and schema ownership.
+    await provisionDatabasePhase1(bootstrap, {
+      allowScratchSchemaCreates: true,
+    }).catch(() => {});
+
+    // Verify the permanent PONTE membership relationships with their exact
+    // options. These are the invariants other backend tests depend on.
+    const dbname = new URL(bootstrapUrl!).pathname.slice(1);
+
+    // ponte_app_login → ponte_app: INHERIT=true, SET=false
+    const appMem = await bootstrap
+      .query(
+        `SELECT inherit_option, set_option FROM pg_auth_members
+          WHERE roleid = '${APP_ROLE}'::regrole
+            AND member = '${APP_LOGIN_ROLE}'::regrole`,
+      )
+      .catch(() => ({ rowCount: 0, rows: [] as { inherit_option: boolean; set_option: boolean }[] }));
+    assert.equal(appMem.rowCount, 1, "ponte_app_login→ponte_app membership must exist");
+    assert.equal(appMem.rows[0].inherit_option, true, "ponte_app_login→ponte_app INHERIT must be true");
+    assert.equal(appMem.rows[0].set_option, false, "ponte_app_login→ponte_app SET must be false");
+
+    // ponte_migrator → ponte_owner: INHERIT=false, SET=true
+    const migMem = await bootstrap
+      .query(
+        `SELECT inherit_option, set_option FROM pg_auth_members
+          WHERE roleid = '${OWNER_ROLE}'::regrole
+            AND member = '${MIGRATOR_ROLE}'::regrole`,
+      )
+      .catch(() => ({ rowCount: 0, rows: [] as { inherit_option: boolean; set_option: boolean }[] }));
+    assert.equal(migMem.rowCount, 1, "ponte_migrator→ponte_owner membership must exist");
+    assert.equal(migMem.rows[0].inherit_option, false, "ponte_migrator→ponte_owner INHERIT must be false");
+    assert.equal(migMem.rows[0].set_option, true, "ponte_migrator→ponte_owner SET must be true");
+
+    // ponte_owner → ponte_routing_lock: INHERIT=false, SET=true
+    const lockMem = await bootstrap
+      .query(
+        `SELECT inherit_option, set_option FROM pg_auth_members
+          WHERE roleid = '${ROUTING_LOCK_ROLE}'::regrole
+            AND member = '${OWNER_ROLE}'::regrole`,
+      )
+      .catch(() => ({ rowCount: 0, rows: [] as { inherit_option: boolean; set_option: boolean }[] }));
+    assert.equal(lockMem.rowCount, 1, "ponte_owner→ponte_routing_lock membership must exist");
+    assert.equal(lockMem.rows[0].inherit_option, false, "ponte_owner→ponte_routing_lock INHERIT must be false");
+    assert.equal(lockMem.rows[0].set_option, true, "ponte_owner→ponte_routing_lock SET must be true");
+
+    // Verify CONNECT for all three provider-managed login identities.
+    for (const role of providerLogins) {
+      const acl = await bootstrap
+        .query(
+          `SELECT 1 FROM pg_database WHERE datname = $1 AND (datacl::text LIKE '%${role}=%')`,
+          [dbname],
+        )
+        .catch(() => ({ rowCount: 0 }));
+      assert.equal(acl.rowCount, 1, `${role} must have CONNECT on ${dbname}`);
     }
   }
   await adminPool?.end().catch(() => {});
@@ -775,8 +836,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     try {
       // After successful provisioning, the exact membership graph for the
       // admin in ponte_owner must be:
-      //   grantor=postgres (bootstrap superuser), ADMIN=true, INH=false, SET=false
+      //   grantor=<bootstrap user> (bootstrap superuser), ADMIN=true, INH=false, SET=false
       // The explicit self-grant row (grantor=admin) must be gone.
+      // The grantor is the bootstrap connection's actual username — in CI
+      // this is ponte, locally it may be postgres. It is NOT the temporary
+      // test administrator (ADMIN_ROLE).
+      const expectedGrantor = bootstrapParams!.user;
       const adminCheck = await bootstrap.query(
         `SELECT grantor::regrole::text AS grantor,
                 admin_option, inherit_option, set_option
@@ -795,19 +860,19 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       assert.equal(adminCheck.rows[0].admin_option, true, "ADMIN OPTION must be true");
       assert.equal(adminCheck.rows[0].inherit_option, false, "INHERIT must be false");
       assert.equal(adminCheck.rows[0].set_option, false, "SET must be false");
-      // The grantor is the bootstrap superuser (postgres), NOT the admin
-      // itself — the explicit self-grant was revoked.
+      // The grantor is the bootstrap superuser (bootstrapParams.user), NOT
+      // the admin itself — the explicit self-grant was revoked.
       assert.equal(
         adminCheck.rows[0].grantor,
-        "postgres",
-        "grantor must be postgres (automatic ADMIN OPTION), not the admin self-grant",
+        expectedGrantor,
+        `grantor must be the bootstrap administrator (${expectedGrantor}), not the admin self-grant`,
       );
 
       // The report's adminMemberships must reflect the same graph.
       const reportRows = report.adminMemberships.filter((r) => r.roleid === OWNER_ROLE);
       assert.equal(reportRows.length, 1, "report must show exactly 1 row for ponte_owner");
       assert.equal(reportRows[0].adminOption, true);
-      assert.equal(reportRows[0].grantor, "postgres");
+      assert.equal(reportRows[0].grantor, expectedGrantor);
 
       // The admin can no longer SET ROLE ponte_owner after cleanup.
       const adminClient = await pool.connect();

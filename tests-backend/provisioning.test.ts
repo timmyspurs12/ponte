@@ -73,65 +73,13 @@ before(async () => {
   if (!provisioned) return;
   bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
 
-  const dbname = bootstrapUrl
-    ? new URL(bootstrapUrl).pathname.slice(1)
-    : "postgres";
-  const bootstrapUser = bootstrapUrl
-    ? new URL(bootstrapUrl).username || "postgres"
-    : "postgres";
-  const allManaged = [
-    ...PROVIDER_MANAGED_LOGIN_ROLES,
-    ...SQL_MANAGED_GROUP_ROLES,
-  ];
-
-  // Clean up SQL-managed group roles so Phase 1 starts from a known
-  // state. The provisioning code uses IF NOT EXISTS guards for CREATE ROLE
-  // and ALTER ROLE, so existing roles are handled — but leftover memberships
-  // from a previous test suite (e.g. the Aiven suite) would fail the
-  // reconciliation checks. Revoke all memberships in both directions.
+  // Create or reset provider logins (cluster-wide, idempotent). These are
+  // shared fixtures — other backend tests depend on them existing. We do
+  // NOT revoke database ACLs or memberships on the shared database: those
+  // belong to other test suites and destroying them breaks them.
+  // The provisioning test creates its own disposable database (ponte_live_*)
+  // and runs provisioning + migrations entirely on that database.
   //
-  // Provider logins are reset below; group roles are NOT dropped
-  // (pg_default_acl dependencies from the ADP step block DROP ROLE).
-  for (const role of allManaged) {
-    await bootstrap
-      .query(`REVOKE ALL ON DATABASE ${dbname} FROM ${role}`)
-      .catch(() => {});
-  }
-  await bootstrap
-    .query(`ALTER SCHEMA ${PONTE_SCHEMA} OWNER TO ${bootstrapUser}`)
-    .catch(() => {});
-  // Revoke all memberships for managed roles in both directions.
-  // PostgreSQL has no "REVOKE role FROM ALL members" syntax — query the
-  // members and revoke the role from each one.
-  for (const role of allManaged) {
-    try {
-      const members = await bootstrap.query(
-        `SELECT am.member::regrole::text AS member FROM pg_auth_members am WHERE am.roleid = '${role}'::regrole`,
-      );
-      for (const m of members.rows) {
-        await bootstrap
-          .query(`REVOKE ${role} FROM ${m.member} CASCADE`)
-          .catch(() => {});
-      }
-    } catch {
-      // Role may not exist yet; nothing to revoke.
-    }
-    // Reverse: role is a member of other roles.
-    try {
-      const granted = await bootstrap.query(
-        `SELECT am.roleid::regrole::text AS granted FROM pg_auth_members am WHERE am.member = '${role}'::regrole`,
-      );
-      for (const m of granted.rows) {
-        await bootstrap
-          .query(`REVOKE ${m.granted} FROM ${role} CASCADE`)
-          .catch(() => {});
-      }
-    } catch {
-      // Role may not exist yet; nothing to revoke.
-    }
-  }
-
-  // Create or reset provider logins (group roles are left in place).
   // Use ALTER ROLE if the role already exists (DROP may be blocked by
   // database-level ACL dependencies from a prior run).
   for (const role of PROVIDER_MANAGED_LOGIN_ROLES) {
@@ -149,11 +97,11 @@ before(async () => {
     }
   }
 
-  // Create a fresh disposable database for the `live` pool. The `postgres`
+  // Create a fresh disposable database for the `live` pool. The shared
   // database is not migrated in this environment, so tests that need
-  // migrated tables must run against a fresh database with migrations
-  // applied. Phase 1 provisioning runs first (creates the roles migrations
-  // need), then migrations, then the tests use `live`.
+  // migrated tables run against a fresh database with migrations applied.
+  // Phase 1 provisioning runs first (creates the roles migrations need),
+  // then migrations, then the tests use `live`.
   liveDbName = `ponte_live_${randomUUID().slice(0, 8)}`;
   const admin = await bootstrap.connect();
   try {
