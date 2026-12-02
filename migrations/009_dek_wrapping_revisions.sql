@@ -34,12 +34,15 @@
 -- `applyMigrations()` runs this file inside one transaction with
 -- `SET LOCAL ROLE ponte_owner`, so the statements that create the table, the
 -- functions and the trigger execute as `ponte_owner`. The file DOES issue its
--- own role switches for the ownership transfer: `SET LOCAL ROLE NONE` drops
--- to the bootstrap superuser for the `ALTER FUNCTION ... OWNER TO` statements
--- and the explicit schema USAGE grant, and `SET LOCAL ROLE ponte_owner`
--- restores the runner's role immediately afterwards. Both switches are
--- transaction-scoped (`SET LOCAL`), so the connection is never left elevated
--- and the ledger INSERT still runs as `ponte_owner`.
+-- own role switches for the ownership transfer: it temporarily drops to the
+-- connecting administrator to grant the target the CREATE and the temporary
+-- SET-enabled membership the transfer needs, returns to `ponte_owner` to run
+-- the `ALTER FUNCTION ... OWNER TO` statements, then drops to the administrator
+-- again to remove both temporary grants. All switches are transaction-scoped
+-- (`SET LOCAL`), so the connection is never left elevated and the ledger
+-- INSERT still runs as `ponte_owner`. This is the tested non-superuser
+-- ownership transfer; it works whether the connecting identity is the bootstrap
+-- superuser or a non-superuser CREATEROLE administrator.
 --
 -- The roles `ponte_dek_rewrap` (NOLOGIN function owner) and
 -- `ponte_rewrap_operator` (LOGIN NOINHERIT worker identity) are created by
@@ -62,11 +65,21 @@
 --      exactly the three public worker functions (the active read, the
 --      history read and the append). The internal validator receives NO
 --      runtime grant: it is callable only by the owner (the append function).
---   4. Grant `ponte_dek_rewrap` explicit `USAGE ON SCHEMA public` and
---      transfer ownership of the four functions to it. Both run as the
---      bootstrap superuser (`SET LOCAL ROLE NONE`). After the transfer,
---      PostgreSQL's `aclnewowner()` rewrites every ACL entry so the grantor
---      of all seven entries is `ponte_dek_rewrap`.
+--   4. Grant `ponte_dek_rewrap` explicit `USAGE ON SCHEMA public` (permanent),
+--      a TEMPORARY `CREATE` on the functions' actual schema (resolved from the
+--      catalogue, not hardcoded to `public`, so the transfer works whether the
+--      functions live in `public` or a scratch schema), and a TEMPORARY
+--      SET-enabled membership in `ponte_dek_rewrap` for `ponte_owner`, then
+--      transfer ownership of the four functions to it. The temporary CREATE,
+--      the USAGE grant and the temporary membership are issued by the
+--      connecting administrator (`SET LOCAL ROLE NONE`, the database owner);
+--      the `ALTER FUNCTION ... OWNER TO` statements run as `ponte_owner`
+--      (`SET LOCAL ROLE ponte_owner`), which owns the functions and now holds
+--      the SET-enabled membership in the target. After the transfer, the
+--      temporary CREATE and the temporary membership are removed, and
+--      PostgreSQL's `aclnewowner()` has rewritten every ACL entry so the
+--      grantor of all seven entries is `ponte_dek_rewrap`, which is left a
+--      leaf role with zero members in both directions.
 --
 -- Atomicity: the runner applies this file inside its single migration
 -- transaction; any failure rolls back the whole file, so a half-applied
@@ -706,18 +719,93 @@ GRANT EXECUTE ON FUNCTION ponte_append_dek_wrapping_revision(
   uuid, uuid, bytea, smallint, bytea, bytea, text, text, text, text, text, text
 ) TO ponte_rewrap_operator;
 
--- (11) Ownership transfer and explicit schema USAGE. The bootstrap superuser
--- performs both statements (`SET LOCAL ROLE NONE`): as `ponte_owner` the
--- ALTER fails with 42501 `permission denied for schema public` (the ALTER
--- OWNER privilege check does not observe schema grants). The explicit
+-- (11) Ownership transfer and explicit schema USAGE — NON-SUPERUSER sequence.
+--
+-- `ALTER FUNCTION ... OWNER TO` is NOT inherently superuser-only. A
+-- non-superuser function owner can transfer ownership when all three
+-- PostgreSQL conditions hold: (a) it owns the function, (b) it can `SET ROLE`
+-- to the new owner, and (c) the new owner holds `CREATE` on the function's
+-- schema. This section satisfies all three without a superuser.
+--
+-- Unlike migration 008, `ponte_owner` does NOT hold a permanent SET-enabled
+-- membership in `ponte_dek_rewrap`: that role is a leaf with zero members in
+-- both directions, a load-bearing invariant. Condition (b) is therefore met by
+-- a TEMPORARY SET-enabled membership (`GRANT ponte_dek_rewrap TO ponte_owner
+-- WITH INHERIT FALSE, SET TRUE`), granted by the administrator (which holds
+-- ADMIN OPTION on the role) and removed immediately after the transfer. The
+-- final state preserves the leaf invariant — no permanent membership is
+-- granted to `ponte_dek_rewrap` merely to make the migration work.
+--
+-- Condition (c) is met by a TEMPORARY `CREATE` grant on the schema, issued by
+-- the connecting administrator (the database owner, which on PostgreSQL 15+
+-- holds `CREATE WITH GRANT OPTION` on `public` via `pg_database_owner`);
+-- `ponte_owner` itself holds CREATE on the schema without grant option and
+-- cannot issue the grant. A preflight fails explicitly if the connecting
+-- identity lacks the authority.
+--
+-- The `ALTER FUNCTION ... OWNER TO` statements run as `ponte_owner` (step
+-- 11d), NOT after a `SET LOCAL ROLE NONE`. Running them as the administrator
+-- — which does not own the functions — fails with 42501 `must be owner of
+-- function`. After the transfer, `aclnewowner()` rewrites every ACL entry so
+-- all seven entries carry grantor `ponte_dek_rewrap`. The explicit
 -- `GRANT USAGE ON SCHEMA public` gives the function owner a permanent, direct
--- schema reachability that does not depend on the default PUBLIC USAGE —
--- CREATE is deliberately NOT granted. After the transfer, `aclnewowner()`
--- rewrites every ACL entry so all seven entries carry grantor
--- `ponte_dek_rewrap`.
+-- schema reachability that does not depend on the default PUBLIC USAGE;
+-- CREATE is temporary and removed in step (11e). All role switches are
+-- transaction-scoped (`SET LOCAL`), so the connection is never left elevated
+-- and neither the temporary CREATE grant nor the temporary membership survives
+-- COMMIT.
 SET LOCAL ROLE NONE;
 
+-- (11a) Preflight and temporary CREATE on the functions' ACTUAL schema,
+--       resolved from the catalogue (where the functions were created) rather
+--       than hardcoded to `public`. The migration runner may place the
+--       functions in a scratch schema (the migration test suite sets
+--       `search_path` to a disposable schema), so the CREATE grant must target
+--       the schema the functions live in — that is the schema PostgreSQL checks
+--       for the `ALTER FUNCTION ... OWNER TO` privilege. `public` is still
+--       granted USAGE below (the function bodies' `public.` references
+--       resolve there).
+DO $$
+DECLARE
+  v_schema text;
+BEGIN
+  SELECT n.nspname::text INTO v_schema
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+   WHERE p.proname = 'ponte_validate_dek_wrapping_chain';
+  IF v_schema IS NULL THEN
+    RAISE EXCEPTION 'ponte_validate_dek_wrapping_chain not found; cannot transfer ownership';
+  END IF;
+  IF NOT has_schema_privilege(current_user, v_schema, 'CREATE WITH GRANT OPTION') THEN
+    RAISE EXCEPTION
+      'DEK function ownership transfer requires the connecting administrator to hold CREATE WITH GRANT OPTION on schema % (database owner); current_user (%) does not',
+      v_schema, current_user;
+  END IF;
+  EXECUTE format('GRANT CREATE ON SCHEMA %I TO ponte_dek_rewrap', v_schema);
+END $$;
+
+-- (11b) Permanent USAGE on `public` (the function bodies' `public.`
+--       references resolve there). This grant is permanent and direct; it does
+--       not depend on the default PUBLIC USAGE.
 GRANT USAGE ON SCHEMA public TO ponte_dek_rewrap;
+
+-- (11c) Temporary SET-enabled membership so `ponte_owner` can satisfy
+--       PostgreSQL's requirement that the transferring owner can `SET ROLE`
+--       to the new owner. `ponte_dek_rewrap` is a leaf role with NO permanent
+--       members, so this membership is temporary and removed in step (11f) —
+--       it is NOT a permanent grant, and the final state leaves
+--       `ponte_dek_rewrap` with zero members in both directions. It is
+--       granted by the administrator, which holds ADMIN OPTION on the role
+--       (Phase 1), and its grantor is `current_user`, so the grantor-specific
+--       REVOKE below removes exactly this row.
+GRANT ponte_dek_rewrap TO ponte_owner WITH INHERIT FALSE, SET TRUE;
+
+-- (11d) Transfer ownership as `ponte_owner` (the function owner). `ponte_owner`
+--       owns all four functions, now holds the temporary SET-enabled
+--       membership in `ponte_dek_rewrap`, and the target holds CREATE on the
+--       functions' schema (granted in 11a). `aclnewowner()` rewrites every ACL
+--       entry so all seven entries carry grantor `ponte_dek_rewrap`.
+SET LOCAL ROLE ponte_owner;
 
 ALTER FUNCTION ponte_validate_dek_wrapping_chain(uuid)
   OWNER TO ponte_dek_rewrap;
@@ -728,6 +816,27 @@ ALTER FUNCTION ponte_get_dek_wrapping_history(uuid)
 ALTER FUNCTION ponte_append_dek_wrapping_revision(
   uuid, uuid, bytea, smallint, bytea, bytea, text, text, text, text, text, text
 ) OWNER TO ponte_dek_rewrap;
+
+-- (11e) Remove the temporary CREATE grant as the administrator, targeting the
+--       same schema resolved in (11a).
+SET LOCAL ROLE NONE;
+
+DO $$
+DECLARE
+  v_schema text;
+BEGIN
+  SELECT n.nspname::text INTO v_schema
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+   WHERE p.proname = 'ponte_validate_dek_wrapping_chain';
+  EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM ponte_dek_rewrap', v_schema);
+END $$;
+
+-- (11f) Remove the temporary SET-enabled membership, restoring `ponte_dek_rewrap`
+--       to a leaf role with zero members. `GRANTED BY current_user` targets
+--       exactly the row created in step (11c) (grantor = administrator), so no
+--       other membership is touched.
+REVOKE ponte_dek_rewrap FROM ponte_owner GRANTED BY current_user;
 
 -- Restore the runner's execution context so subsequent statements in this
 -- transaction (the migration-ledger INSERT) run as `ponte_owner`.

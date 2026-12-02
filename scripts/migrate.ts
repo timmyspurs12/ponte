@@ -56,6 +56,26 @@ export async function listMigrationFiles(
  *   partially applied migration file.
  * - Only `INSERT`s into `schema_migrations` and the migration SQL itself are
  *   executed. This function never seeds, resets, or deletes anything.
+ *
+ * Non-superuser compatibility (Phase 2 qualification):
+ *
+ * - The connecting identity may be the bootstrap superuser, the Aiven-like
+ *   non-superuser CREATEROLE administrator, or the `ponte_migrator` login.
+ *   All three must be able to run the batch as `ponte_owner`.
+ * - `SET LOCAL ROLE ponte_owner` is only permitted when the connecting role
+ *   either is a superuser or holds a SET-enabled membership in `ponte_owner`.
+ *   A non-superuser administrator holds automatic ADMIN OPTION on `ponte_owner`
+ *   (granted by the bootstrap superuser), but ADMIN OPTION alone does **not**
+ *   permit `SET ROLE`. This function therefore creates a *temporary*
+ *   SET-enabled self-grant (`GRANT ponte_owner TO current_user WITH SET TRUE`)
+ *   when no SET-enabled path already exists — the same Phase 1 pattern — and
+ *   removes it again before COMMIT. The temporary grant is a distinct
+ *   `pg_auth_members` row whose grantor is `current_user`, so the grantor-
+ *   specific `REVOKE ... GRANTED BY current_user` removes only it and leaves
+ *   the automatic ADMIN OPTION row (grantor = bootstrap superuser) intact.
+ * - The temporary grant lives inside the migration transaction. A failure
+ *   rolls it back with the rest of the batch; a success removes it explicitly
+ *   before COMMIT, so no temporary membership survives a completed run.
  */
 export async function applyMigrations(
   pool: Pool,
@@ -68,6 +88,31 @@ export async function applyMigrations(
   try {
     await db.query("BEGIN");
     /**
+     * Non-superuser elevation: ensure the connecting identity can `SET ROLE` to
+     * `ponte_owner` before the role switch below.
+     *
+     * A superuser, or a role that already holds a SET-enabled membership in
+     * `ponte_owner` (e.g. `ponte_migrator`), needs nothing. A non-superuser
+     * administrator that holds only the automatic ADMIN OPTION membership gets
+     * a temporary SET-enabled self-grant, created here and removed before
+     * COMMIT. The grant is idempotent: re-running an already-applied batch
+     * finds no SET-enabled row only if the previous run cleaned up correctly,
+     * in which case this recreates and removes it again.
+     */
+    await db.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper)
+           AND NOT EXISTS (
+             SELECT 1 FROM pg_auth_members
+             WHERE roleid = '${MIGRATION_OWNER_ROLE}'::regrole
+               AND member = current_user::regrole
+               AND set_option = true
+           ) THEN
+          GRANT ${MIGRATION_OWNER_ROLE} TO current_user WITH INHERIT FALSE, SET TRUE;
+        END IF;
+      END $$;`);
+    /**
      * Phase 2C.2B: every object is created by `ponte_owner`, not by whichever
      * login happened to hold the migration credential.
      *
@@ -78,8 +123,9 @@ export async function applyMigrations(
      * but sees nothing, which fails as a bare `42501` far from its cause.
      *
      * `SET LOCAL` is transaction-scoped, so the connection is never returned to
-     * the pool elevated. It is issued *after* BEGIN and before the advisory
-     * lock, so the lock and every migration statement run as the owner.
+     * the pool elevated. It is issued *after* the temporary elevation grant
+     * and before the advisory lock, so the lock and every migration statement
+     * run as the owner.
      *
      * On a database where `ponte_owner` does not exist, the statement fails and
      * the whole batch rolls back: provisioning is a documented prerequisite, and
@@ -105,6 +151,19 @@ export async function applyMigrations(
       await db.query("INSERT INTO schema_migrations(name) VALUES($1)", [name]);
       applied.push(name);
     }
+    /**
+     * Remove the temporary SET-enabled self-grant before COMMIT so no
+     * temporary membership survives a completed run. `RESET ROLE` reverts to
+     * the connecting identity so the grantor-specific `REVOKE ... GRANTED BY
+     * current_user` targets exactly the row this function created, leaving the
+     * automatic ADMIN OPTION membership (grantor = bootstrap superuser)
+     * untouched. The migration files end in the `ponte_owner` context, so the
+     * `RESET ROLE` here is the transition back to the connecting identity.
+     */
+    await db.query("RESET ROLE");
+    await db.query(
+      `REVOKE ${MIGRATION_OWNER_ROLE} FROM current_user GRANTED BY current_user`,
+    );
     await db.query("COMMIT");
     return { applied, alreadyApplied };
   } catch (error) {
