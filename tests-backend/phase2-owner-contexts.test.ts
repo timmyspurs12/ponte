@@ -228,44 +228,72 @@ after(async () => {
     // (1a) Revoke every membership where the admin is the grantor. This
     // removes admin-granted rows (e.g. migration-elevation self-grants
     // where the admin granted a role to itself) without cascading into
-    // memberships granted by other grantors.
-    const adminGrants = await bootstrap
-      .query(
-        `SELECT am.roleid::regrole::text AS role,
-                am.member::regrole::text AS member
-           FROM pg_auth_members am
-           JOIN pg_roles g ON g.oid = am.grantor
-          WHERE g.rolname = $1`,
-        [ADMIN_ROLE],
-      )
-      .catch(() => ({
-        rows: [] as { role: string; member: string }[],
-      }));
-    for (const row of adminGrants.rows) {
-      await bootstrap
-        .query(`REVOKE ${row.role} FROM ${row.member} GRANTED BY ${ADMIN_ROLE}`)
-        .catch(() => {});
+    // memberships granted by other grantors. Failures here MUST fail the
+    // run — silently suppressing a REVOKE error could leave admin-grantor
+    // rows behind, which would corrupt the shared role graph.
+    const adminGrants = await bootstrap.query(
+      `SELECT am.roleid::regrole::text AS role,
+              am.member::regrole::text AS member
+         FROM pg_auth_members am
+         JOIN pg_roles g ON g.oid = am.grantor
+        WHERE g.rolname = $1`,
+      [ADMIN_ROLE],
+    );
+    for (const row of adminGrants.rows as {
+      role: string;
+      member: string;
+    }[]) {
+      // Non-CASCADE REVOKE: if a dependent grant prevents this revoke,
+      // PostgreSQL raises an error and the test fails explicitly.
+      await bootstrap.query(
+        `REVOKE ${row.role} FROM ${row.member} GRANTED BY ${ADMIN_ROLE}`,
+      );
     }
+    // Assert that zero rows remain with the admin as grantor. If any
+    // dependent grant blocked a REVOKE, it would have thrown above. This
+    // check catches any row the loop may have missed.
+    const grantorLeftovers = await bootstrap.query(
+      `SELECT 1 FROM pg_auth_members am
+        JOIN pg_roles g ON g.oid = am.grantor
+       WHERE g.rolname = $1`,
+      [ADMIN_ROLE],
+    );
+    assert.equal(
+      grantorLeftovers.rowCount,
+      0,
+      "no membership rows may remain with the test administrator as grantor",
+    );
 
     // (1b) Revoke every remaining membership where the admin is the
     // member. After step (1a), no admin-grantor rows remain, so a plain
     // non-CASCADE revoke is safe — there are no dependent grants left to
     // cascade into. This removes the admin's own ADMIN OPTION rows
     // granted by the bootstrap superuser.
-    const adminMembers = await bootstrap
-      .query(
-        `SELECT am.roleid::regrole::text AS r FROM pg_auth_members am
-          WHERE am.member = $1::regrole`,
-        [ADMIN_ROLE],
-      )
-      .catch(() => ({ rows: [] as { r: string }[] }));
-    for (const row of adminMembers.rows) {
-      await bootstrap
-        .query(`REVOKE ${row.r} FROM ${ADMIN_ROLE}`)
-        .catch(() => {});
+    const adminMembers = await bootstrap.query(
+      `SELECT am.roleid::regrole::text AS r FROM pg_auth_members am
+        WHERE am.member = $1::regrole`,
+      [ADMIN_ROLE],
+    );
+    for (const row of adminMembers.rows as { r: string }[]) {
+      // Non-CASCADE REVOKE: any failure fails the run explicitly.
+      await bootstrap.query(`REVOKE ${row.r} FROM ${ADMIN_ROLE}`);
     }
+    // Assert that zero memberships remain where the admin is the member
+    // before dropping the role. This is the last gate before DROP OWNED.
+    const memberLeftovers = await bootstrap.query(
+      `SELECT 1 FROM pg_auth_members am
+        WHERE am.member = $1::regrole`,
+      [ADMIN_ROLE],
+    );
+    assert.equal(
+      memberLeftovers.rowCount,
+      0,
+      "no membership rows may remain with the test administrator as member",
+    );
 
     // (2) Drop leftover disposable databases, then the admin and its objects.
+    // Membership revocation (stage 1) is complete and verified above; the
+    // separation between membership cleanup and DROP OWNED is preserved.
     const leftovers = await bootstrap
       .query(`SELECT datname FROM pg_database WHERE datname LIKE 'ponte_p2_%'`)
       .catch(() => ({ rows: [] as { datname: string }[] }));
