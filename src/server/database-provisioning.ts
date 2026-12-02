@@ -68,7 +68,8 @@ export const MIGRATOR_ROLE = "ponte_migrator";
 export const ROUTING_LOCK_ROLE = "ponte_routing_lock";
 
 /** The exact identity arguments of the membership lock function. */
-export const ROUTING_LOCK_MEMBERSHIP_ARGS = "p_business_id uuid, p_user_id uuid";
+export const ROUTING_LOCK_MEMBERSHIP_ARGS =
+  "p_business_id uuid, p_user_id uuid";
 
 /**
  * The two Phase 2D.2.3 rewrap roles.
@@ -124,13 +125,14 @@ export const DEK_WRAPPING_ACTIVE_ARGS = "p_evidence_record_id uuid";
 export const DEK_WRAPPING_HISTORY_ARGS = "p_evidence_record_id uuid";
 /** The exact identity arguments of the append function. */
 export const DEK_WRAPPING_APPEND_ARGS =
-  "p_evidence_record_id uuid, p_business_id uuid, p_operation_key bytea,"
-  + " p_source_revision smallint, p_source_wrapped_dek_digest bytea,"
-  + " p_wrapped_dek bytea, p_kms_provider text, p_kms_key_reference text,"
-  + " p_kms_key_version text, p_wrapped_dek_algorithm text,"
-  + " p_wrapped_dek_format text, p_supersedes_kms_key_version text";
+  "p_evidence_record_id uuid, p_business_id uuid, p_operation_key bytea," +
+  " p_source_revision smallint, p_source_wrapped_dek_digest bytea," +
+  " p_wrapped_dek bytea, p_kms_provider text, p_kms_key_reference text," +
+  " p_kms_key_version text, p_wrapped_dek_algorithm text," +
+  " p_wrapped_dek_format text, p_supersedes_kms_key_version text";
 /** The shared `SET` configuration all four functions must carry. */
-export const DEK_WRAPPING_SEARCH_PATH = "search_path=pg_catalog, public, pg_temp";
+export const DEK_WRAPPING_SEARCH_PATH =
+  "search_path=pg_catalog, public, pg_temp";
 
 /**
  * The four Phase 2D.2.3 SECURITY DEFINER functions, with their exact
@@ -149,39 +151,39 @@ export const DEK_WRAPPING_FUNCTIONS = [
     name: "ponte_get_active_dek_wrapping",
     args: DEK_WRAPPING_ACTIVE_ARGS,
     result:
-      "TABLE(revision smallint, operation_key bytea, source_revision smallint,"
-      + " source_wrapped_dek_digest bytea, wrapped_dek bytea, kms_provider text,"
-      + " kms_key_reference text, kms_key_version text,"
-      + " wrapped_dek_algorithm text, wrapped_dek_format text,"
-      + " supersedes_kms_key_version text, previous_revision_id uuid,"
-      + " business_id uuid, invoice_id uuid, quote_id uuid,"
-      + " public_evidence_id bytea, evidence_schema_version smallint,"
-      + " chain_id numeric, registry_address bytea)",
+      "TABLE(revision smallint, operation_key bytea, source_revision smallint," +
+      " source_wrapped_dek_digest bytea, wrapped_dek bytea, kms_provider text," +
+      " kms_key_reference text, kms_key_version text," +
+      " wrapped_dek_algorithm text, wrapped_dek_format text," +
+      " supersedes_kms_key_version text, previous_revision_id uuid," +
+      " business_id uuid, invoice_id uuid, quote_id uuid," +
+      " public_evidence_id bytea, evidence_schema_version smallint," +
+      " chain_id numeric, registry_address bytea)",
     volatile: "s",
   },
   {
     name: "ponte_get_dek_wrapping_history",
     args: DEK_WRAPPING_HISTORY_ARGS,
     result:
-      "TABLE(revision smallint, operation_key bytea, source_revision smallint,"
-      + " source_wrapped_dek_digest bytea, wrapped_dek bytea, kms_provider text,"
-      + " kms_key_reference text, kms_key_version text,"
-      + " wrapped_dek_algorithm text, wrapped_dek_format text,"
-      + " supersedes_kms_key_version text, previous_revision_id uuid,"
-      + " business_id uuid, invoice_id uuid, quote_id uuid,"
-      + " public_evidence_id bytea, evidence_schema_version smallint,"
-      + " chain_id numeric, registry_address bytea)",
+      "TABLE(revision smallint, operation_key bytea, source_revision smallint," +
+      " source_wrapped_dek_digest bytea, wrapped_dek bytea, kms_provider text," +
+      " kms_key_reference text, kms_key_version text," +
+      " wrapped_dek_algorithm text, wrapped_dek_format text," +
+      " supersedes_kms_key_version text, previous_revision_id uuid," +
+      " business_id uuid, invoice_id uuid, quote_id uuid," +
+      " public_evidence_id bytea, evidence_schema_version smallint," +
+      " chain_id numeric, registry_address bytea)",
     volatile: "s",
   },
   {
     name: "ponte_append_dek_wrapping_revision",
     args: DEK_WRAPPING_APPEND_ARGS,
     result:
-      "TABLE(outcome text, operation_revision smallint, operation_key bytea,"
-      + " source_revision smallint, target_kms_key_reference text,"
-      + " target_kms_key_version text, current_active_revision smallint,"
-      + " current_active_wrapped_dek bytea,"
-      + " current_active_kms_key_version text)",
+      "TABLE(outcome text, operation_revision smallint, operation_key bytea," +
+      " source_revision smallint, target_kms_key_reference text," +
+      " target_kms_key_version text, current_active_revision smallint," +
+      " current_active_wrapped_dek bytea," +
+      " current_active_kms_key_version text)",
     volatile: "v",
   },
 ] as const;
@@ -205,7 +207,8 @@ export const ROUTING_LOCK_MEMBERSHIP_RESULT = "text";
 export const ROUTING_LOCK_QUOTE_RESULT =
   "TABLE(id uuid, business_id uuid, invoice_id uuid, source text, simulated boolean, data jsonb, expires_at timestamp with time zone)";
 /** The `SET` configuration both lock functions must carry. */
-export const ROUTING_LOCK_SEARCH_PATH = "search_path=pg_catalog, public, pg_temp";
+export const ROUTING_LOCK_SEARCH_PATH =
+  "search_path=pg_catalog, public, pg_temp";
 
 /**
  * The two Phase 2C.3 lock functions, with their exact signatures. Phase 2
@@ -400,11 +403,7 @@ export const OUTBOX_READ_COLUMNS = [
 export const OUTBOX_INSERT_COLUMNS = ["id", "evidence_record_id"] as const;
 
 /** `rate_limits` is small enough that every column is app-owned and app-read. */
-export const RATE_LIMIT_COLUMNS = [
-  "identity",
-  "window_start",
-  "hits",
-] as const;
+export const RATE_LIMIT_COLUMNS = ["identity", "window_start", "hits"] as const;
 
 export type ProvisioningStep = {
   /** Stable identifier, safe to print in a CI log. */
@@ -438,7 +437,10 @@ export type ProvisioningReport = {
       bypassrls: boolean;
     }
   >;
-  memberships: Record<string, { inheritOption: boolean; setOption: boolean; adminOption: boolean }>;
+  memberships: Record<
+    string,
+    { inheritOption: boolean; setOption: boolean; adminOption: boolean }
+  >;
   /**
    * Phase 2C.3: the dedicated lock-owner role, read back from the catalogue.
    * Same shape as a single `roles` entry; `exists` is false only on a
@@ -641,8 +643,7 @@ export class ProvisioningObjectsMissingError extends Error {
     readonly missingFunctions: string[],
   ) {
     const parts: string[] = [];
-    if (missingTables.length)
-      parts.push(`tables: ${missingTables.join(", ")}`);
+    if (missingTables.length) parts.push(`tables: ${missingTables.join(", ")}`);
     if (missingFunctions.length)
       parts.push(`functions: ${missingFunctions.join(", ")}`);
     super(
@@ -803,8 +804,12 @@ END $$;`,
   //     guarded. These four roles are created by the non-superuser CREATEROLE
   //     administrator and are the ONLY roles Phase 1 creates through SQL.
   //     Provider-managed logins are never created here.
-  steps.push(createRoleStatement(OWNER_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`));
-  steps.push(createRoleStatement(APP_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`));
+  steps.push(
+    createRoleStatement(OWNER_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`),
+  );
+  steps.push(
+    createRoleStatement(APP_ROLE, `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`),
+  );
   steps.push(
     createRoleStatement(
       ROUTING_LOCK_ROLE,
@@ -1240,12 +1245,23 @@ REVOKE ${OWNER_ROLE} FROM current_user GRANTED BY CURRENT_USER;`,
 /**
  * Phase 2 plan — the post-migration object privileges.
  *
- * Ordering is load-bearing: the drift `REVOKE`s run before the grants.
- * `GRANT` is additive; without the revokes a database provisioned by an earlier,
- * broader design keeps every extra privilege. The trigger-function revokes run
- * after the drift revokes, and target `PUBLIC` rather than `ponte_app`.
- * Revoking `ALL` from the owner would remove the owner's own `EXECUTE` and
- * break trigger firing.
+ * Ordering is load-bearing: within each owner-context block the drift
+ * `REVOKE`s run before the grants. `GRANT` is additive; without the revokes a
+ * database provisioned by an earlier, broader design keeps every extra
+ * privilege. The trigger-function revokes run after the drift revokes, and
+ * target `PUBLIC` rather than `ponte_app`. Revoking `ALL` from the owner would
+ * remove the owner's own `EXECUTE` and break trigger firing.
+ *
+ * Every drift revocation and grant runs in the context of the role that OWNS
+ * the object (see `ownerBlock` below): `ponte_owner` owns the tables,
+ * sequences and trigger functions; `ponte_routing_lock` owns the two lock
+ * functions; `ponte_dek_rewrap` owns the four DEK functions. Splitting by
+ * owner is mandatory, not stylistic: a single blanket `REVOKE ALL ON ALL
+ * TABLES IN SCHEMA` executed by a non-owner fails on every table owned by
+ * another role (42501), and a blanket function revoke silently skips functions
+ * owned by other roles, leaving drift unrepaired. The only schema-level grant
+ * (`USAGE` to `ponte_app`) runs as the connecting administrator, the database
+ * owner, because `ponte_owner` holds USAGE without grant option.
  *
  * The caller must run `verifyExpectedObjects` before applying this plan; the
  * plan itself assumes the objects exist.
@@ -1258,11 +1274,65 @@ export function provisioningPlanPhase2(
 
   const steps: ProvisioningStep[] = [];
 
-  // (1) Drift repair. `GRANT` is additive, so an earlier design's table-level
-  //     `UPDATE` would survive every grant below. Revoke everything from the
+  /**
+   * Wraps a set of statements in a temporary, owner-specific role context.
+   *
+   * Phase 2 must run each privilege operation as the role that OWNS the
+   * object: a role can only revoke or grant on objects it owns (or holds
+   * grant option on). Running a blanket `REVOKE ALL ON ALL TABLES IN SCHEMA`
+   * as the connecting administrator fails on every table owned by
+   * `ponte_owner` (including `schema_migrations`) with 42501, because the
+   * administrator owns none of them. The same silent-skip applies to
+   * functions owned by a different role.
+   *
+   * Each block therefore:
+   *   1. creates a TEMPORARY SET-enabled self-grant to the owning role
+   *      (`GRANT <role> TO current_user WITH SET TRUE`) — a distinct
+   *      `pg_auth_members` row whose grantor is `current_user`;
+   *   2. `SET LOCAL ROLE <role>` so the inner statements run as the owner;
+   *   3. runs the inner statements;
+   *   4. `RESET ROLE` back to the connecting identity;
+   *   5. removes the temporary self-grant with `REVOKE ... GRANTED BY
+   *      current_user`, which targets only the row this block created and
+   *      leaves the automatic ADMIN OPTION membership (grantor = bootstrap
+   *      superuser) intact.
+   *
+   * The whole block is a single multi-statement query, i.e. one implicit
+   * transaction. A failure rolls back the temporary grant with the inner
+   * statements; a success removes it explicitly before COMMIT. No temporary
+   * membership survives a completed or failed Phase 2 run.
+   */
+  const ownerBlock = (
+    role: string,
+    id: string,
+    inner: string,
+  ): ProvisioningStep => ({
+    id,
+    sql: `GRANT ${role} TO current_user WITH INHERIT FALSE, SET TRUE;
+SET LOCAL ROLE ${role};
+${inner}
+RESET ROLE;
+REVOKE ${role} FROM current_user GRANTED BY current_user;`,
+  });
+
+  // (1) Application schema reachability. This is the ONLY schema-level grant
+  //     in Phase 2 and it runs as the connecting administrator (the database
+  //     owner), not as `ponte_owner`: `ponte_owner` holds USAGE on the schema
+  //     without grant option and cannot grant it. On PostgreSQL 15+ the
+  //     `public` schema is owned by `pg_database_owner`, so the database owner
+  //     holds USAGE WITH GRANT OPTION and can issue this grant.
+  steps.push({
+    id: "schema:app",
+    sql: `GRANT USAGE ON SCHEMA ${PONTE_SCHEMA} TO ${app};`,
+  });
+
+  // (2) Drift repair + approved grants, split by object owner.
+  //
+  //     `GRANT` is additive, so an earlier design's table-level `UPDATE`
+  //     would survive every grant below. Revoke everything from the
   //     application first, then re-apply exactly the approved matrix.
-  //     `ponte_owner` is never touched: it owns these objects and must keep its
-  //     own privileges, or its `BEFORE UPDATE` triggers stop firing.
+  //     `ponte_owner` is never revoked from: it owns these objects and must
+  //     keep its own privileges, or its `BEFORE UPDATE` triggers stop firing.
   //
   //     Both application identities are revoked, but for different reasons.
   //     `ponte_app` is the group that holds every approved object grant, so its
@@ -1274,169 +1344,191 @@ export function provisioningPlanPhase2(
   //     removes privileges stored directly on the named role; it does not
   //     touch privileges inherited through role membership, so the login role's
   //     inherited access from `ponte_app` is unaffected.
-  steps.push({
-    id: "drift:tables",
-    sql: `REVOKE ALL ON ALL TABLES IN SCHEMA ${PONTE_SCHEMA} FROM ${app};`,
-  });
-  steps.push({
-    id: "drift:sequences",
-    sql: `REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${PONTE_SCHEMA} FROM ${app};`,
-  });
-  steps.push({
-    id: "drift:functions",
-    sql: `REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ${PONTE_SCHEMA} FROM ${app};`,
-  });
-  steps.push({
-    id: "drift:app-login:tables",
-    sql: `REVOKE ALL ON ALL TABLES IN SCHEMA ${PONTE_SCHEMA} FROM ${APP_LOGIN_ROLE};`,
-  });
-  steps.push({
-    id: "drift:app-login:sequences",
-    sql: `REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${PONTE_SCHEMA} FROM ${APP_LOGIN_ROLE};`,
-  });
-  steps.push({
-    id: "drift:app-login:functions",
-    sql: `REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ${PONTE_SCHEMA} FROM ${APP_LOGIN_ROLE};`,
-  });
+  //
+  //     `ponte_rewrap_operator` is also revoked from every object here: it
+  //     holds no table, sequence or trigger-function privileges by design, so
+  //     any direct grant is drift. (Its approved EXECUTE on the three DEK
+  //     worker functions is re-applied in the `ponte_dek_rewrap` block below,
+  //     and drift on the lock functions is cleared in the `ponte_routing_lock`
+  //     block.)
 
-  // (2) Application schema reachability.
-  steps.push({
-    id: "schema:app",
-    sql: `GRANT USAGE ON SCHEMA ${PONTE_SCHEMA} TO ${app};`,
-  });
+  // (2a) `ponte_owner` block: tables, sequences, trigger functions, the
+  //      application table/column grant matrix, the trigger-function PUBLIC
+  //      revokes, and the evidence-column + sidecar grants to
+  //      `ponte_dek_rewrap`. `ponte_owner` owns every table, sequence and
+  //      trigger function, so all of these run here.
+  const ownerInner: string[] = [
+    // Drift revokes (tables / sequences / functions owned by ponte_owner).
+    `REVOKE ALL ON ALL TABLES IN SCHEMA ${PONTE_SCHEMA} FROM ${app};`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA ${PONTE_SCHEMA} FROM ${APP_LOGIN_ROLE};`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA ${PONTE_SCHEMA} FROM ${REWRAP_OPERATOR_ROLE};`,
+    `REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${PONTE_SCHEMA} FROM ${app};`,
+    `REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${PONTE_SCHEMA} FROM ${APP_LOGIN_ROLE};`,
+    `REVOKE ALL ON ALL SEQUENCES IN SCHEMA ${PONTE_SCHEMA} FROM ${REWRAP_OPERATOR_ROLE};`,
+  ];
+
+  // Function drift on ponte_owner-owned functions (the trigger functions).
+  // Revoked PER-FUNCTION, not with a blanket `REVOKE ALL ON ALL FUNCTIONS
+  // IN SCHEMA`: the blanket form raises 42501 `permission denied for
+  // function` on every function owned by a different role, so it cannot be
+  // run by a non-owner. Each trigger function is owned by `ponte_owner`, so
+  // the explicit per-function revoke is both legal and complete. The
+  // lock/DEK functions are owned by other roles and are handled in their own
+  // blocks below.
+  for (const fn of TRIGGER_FUNCTIONS) {
+    for (const role of [app, APP_LOGIN_ROLE, REWRAP_OPERATOR_ROLE]) {
+      ownerInner.push(
+        `REVOKE ALL ON FUNCTION ${PONTE_SCHEMA}.${fn} FROM ${role};`,
+      );
+    }
+  }
 
   // (3) Read-only table.
   for (const table of READ_ONLY_TABLES) {
-    steps.push({
-      id: `read-only:${table}`,
-      sql: `GRANT SELECT ON ${PONTE_SCHEMA}.${table} TO ${app};`,
-    });
+    ownerInner.push(`GRANT SELECT ON ${PONTE_SCHEMA}.${table} TO ${app};`);
   }
-
   // (4) Append-only tables: SELECT + INSERT, never UPDATE.
   for (const table of APPEND_ONLY_TABLES) {
-    steps.push({
-      id: `append-only:${table}`,
-      sql: `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.${table} TO ${app};`,
-    });
+    ownerInner.push(
+      `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.${table} TO ${app};`,
+    );
   }
-
-  // (5) invoices: append plus four mutable columns. `INSERT` is granted at
-  //     table level; only `UPDATE` is column-scoped. Splitting `INSERT` into
-  //     its six written columns would also break `RETURNING`, which needs
-  //     `SELECT` on the returned columns (already held) and would make the
-  //     grant brittle as the writer evolves.
-  steps.push({
-    id: "invoices:select-insert",
-    sql: `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.invoices TO ${app};`,
-  });
-
+  // (5) invoices: append plus mutable columns. `INSERT` is granted at table
+  //     level; only `UPDATE` is column-scoped.
+  ownerInner.push(
+    `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.invoices TO ${app};`,
+  );
   // (6) Column-scoped UPDATE for every table that has one.
   for (const [table, columns] of Object.entries(UPDATABLE_COLUMNS)) {
-    // `invoices` already received SELECT+INSERT above.
     if (table !== "invoices") {
-      steps.push({
-        id: `${table}:select-insert`,
-        sql: `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.${table} TO ${app};`,
-      });
+      ownerInner.push(
+        `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.${table} TO ${app};`,
+      );
     }
-    steps.push({
-      id: `${table}:update-columns`,
-      sql: `GRANT UPDATE (${columns.join(", ")}) ON ${PONTE_SCHEMA}.${table} TO ${app};`,
-    });
+    ownerInner.push(
+      `GRANT UPDATE (${columns.join(", ")}) ON ${PONTE_SCHEMA}.${table} TO ${app};`,
+    );
   }
-
-  // `invoices` needs its UPDATE separately because it is not in the loop's
-  // "select-insert only" branch above.
-  steps.push({
-    id: "invoices:update-columns",
-    sql: `GRANT UPDATE (${UPDATABLE_COLUMNS.invoices.join(", ")}) ON ${PONTE_SCHEMA}.invoices TO ${app};`,
-  });
-
-  // (7) rate_limits: column-scoped SELECT and INSERT as well. All three
-  //     columns are app-owned, so this is narrow by construction rather than
-  //     by omission.
-  steps.push({
-    id: "rate_limits:select-columns",
-    sql: `GRANT SELECT (${RATE_LIMIT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.rate_limits TO ${app};`,
-  });
-  steps.push({
-    id: "rate_limits:insert-columns",
-    sql: `GRANT INSERT (${RATE_LIMIT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.rate_limits TO ${app};`,
-  });
-
+  ownerInner.push(
+    `GRANT UPDATE (${UPDATABLE_COLUMNS.invoices.join(", ")}) ON ${PONTE_SCHEMA}.invoices TO ${app};`,
+  );
+  // (7) rate_limits: column-scoped SELECT and INSERT.
+  ownerInner.push(
+    `GRANT SELECT (${RATE_LIMIT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.rate_limits TO ${app};`,
+  );
+  ownerInner.push(
+    `GRANT INSERT (${RATE_LIMIT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.rate_limits TO ${app};`,
+  );
   // (8) route_decision_evidence: narrow read projection, full write envelope.
-  steps.push({
-    id: "route_decision_evidence:select-columns",
-    sql: `GRANT SELECT (${EVIDENCE_READ_COLUMNS.join(", ")})
-  ON ${PONTE_SCHEMA}.route_decision_evidence TO ${app};`,
-  });
-  steps.push({
-    id: "route_decision_evidence:insert-columns",
-    sql: `GRANT INSERT (${EVIDENCE_INSERT_COLUMNS.join(", ")})
-  ON ${PONTE_SCHEMA}.route_decision_evidence TO ${app};`,
-  });
-
+  ownerInner.push(
+    `GRANT SELECT (${EVIDENCE_READ_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.route_decision_evidence TO ${app};`,
+  );
+  ownerInner.push(
+    `GRANT INSERT (${EVIDENCE_INSERT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.route_decision_evidence TO ${app};`,
+  );
   // (9) evidence_outbox: three read, two write, never update.
-  steps.push({
-    id: "evidence_outbox:select-columns",
-    sql: `GRANT SELECT (${OUTBOX_READ_COLUMNS.join(", ")})
-  ON ${PONTE_SCHEMA}.evidence_outbox TO ${app};`,
-  });
-  steps.push({
-    id: "evidence_outbox:insert-columns",
-    sql: `GRANT INSERT (${OUTBOX_INSERT_COLUMNS.join(", ")})
-  ON ${PONTE_SCHEMA}.evidence_outbox TO ${app};`,
-  });
-
+  ownerInner.push(
+    `GRANT SELECT (${OUTBOX_READ_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.evidence_outbox TO ${app};`,
+  );
+  ownerInner.push(
+    `GRANT INSERT (${OUTBOX_INSERT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.evidence_outbox TO ${app};`,
+  );
   // (10) Existing trigger functions: remove the unused PUBLIC surface.
   for (const fn of TRIGGER_FUNCTIONS) {
-    steps.push({
-      id: `trigger-function:${fn}`,
-      sql: `REVOKE EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn} FROM PUBLIC;`,
-    });
+    ownerInner.push(
+      `REVOKE EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn} FROM PUBLIC;`,
+    );
   }
-
-  // (11) Phase 2C.3: restore the allowlisted EXECUTE on the two SECURITY
-  //     DEFINER lock functions. The drift revocations above removed every
-  //     function privilege from the application, including any grant on the
-  //     lock functions, so the approved call surface is re-applied here —
-  //     exactly these two functions, to the `ponte_app` group only.
-  for (const fn of ROUTING_LOCK_FUNCTIONS) {
-    steps.push({
-      id: `lock-function:${fn.name}`,
-      sql: `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) TO ${app};`,
-    });
-  }
-
-  // (11b) Phase 2D.2.3: re-assert the rewrap grant surface on every run.
-  //      Migration 009 grants these once; re-applying them here is the same
-  //      drift-repair discipline as the lock-function grants above: the
-  //      approved call surface is exactly the operator's EXECUTE on the three
-  //      public worker functions and the owner's sidecar/evidence-column
-  //      privileges. The internal validator receives no runtime grant, and
-  //      neither application identity receives any EXECUTE on these
-  //      functions.
-  for (const name of REWRAP_OPERATOR_FUNCTIONS) {
-    const fn = DEK_WRAPPING_FUNCTIONS.find((f) => f.name === name)!;
-    steps.push({
-      id: `rewrap-function:${name}`,
-      sql: `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) TO ${REWRAP_OPERATOR_ROLE};`,
-    });
-  }
-  steps.push({
-    id: "dek_wrapping_revision:rewrap-owner",
-    sql: `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.dek_wrapping_revision TO ${DEK_REWRAP_ROLE};`,
-  });
-  steps.push({
-    id: "route_decision_evidence:rewrap-owner-columns",
-    sql: `GRANT SELECT (
+  // (11) Evidence-column and sidecar privileges for the DEK function owner.
+  //      `ponte_owner` owns `route_decision_evidence` and
+  //      `dek_wrapping_revision`, so these grants run in the `ponte_owner`
+  //      block. The DEK function EXECUTE grants (owned by `ponte_dek_rewrap`)
+  //      run in the `ponte_dek_rewrap` block below.
+  ownerInner.push(
+    `GRANT SELECT (
       id, business_id, invoice_id, quote_id, public_evidence_id,
       evidence_schema_version, chain_id, registry_address,
       wrapped_dek, kms_provider, kms_key_reference, kms_key_version,
       wrapped_dek_algorithm, wrapped_dek_format
     ) ON ${PONTE_SCHEMA}.route_decision_evidence TO ${DEK_REWRAP_ROLE};`,
-  });
+  );
+  ownerInner.push(
+    `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.dek_wrapping_revision TO ${DEK_REWRAP_ROLE};`,
+  );
+
+  steps.push(
+    ownerBlock(
+      OWNER_ROLE,
+      "owner-context:tables-sequences-trigger-grants",
+      ownerInner.join("\n"),
+    ),
+  );
+
+  // (2b) `ponte_routing_lock` block: drift repair and the approved EXECUTE
+  //      grants on the two SECURITY DEFINER lock functions. `ponte_routing_lock`
+  //      owns these functions, so both the drift revoke and the grant run here.
+  //      The drift revokes remove every function privilege from the application
+  //      (and the operator) on the lock functions; the grants re-apply exactly
+  //      the approved `ponte_app` EXECUTE.
+  // Drift revokes PER-FUNCTION on the two lock functions (owned by
+  // `ponte_routing_lock`). A blanket `REVOKE ALL ON ALL FUNCTIONS IN SCHEMA`
+  // would raise 42501 on the ponte_owner-owned trigger functions and the
+  // ponte_dek_rewrap-owned DEK functions, so each function is revoked
+  // explicitly.
+  const routingInner: string[] = [];
+  for (const fn of ROUTING_LOCK_FUNCTIONS) {
+    for (const role of [app, APP_LOGIN_ROLE, REWRAP_OPERATOR_ROLE]) {
+      routingInner.push(
+        `REVOKE ALL ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) FROM ${role};`,
+      );
+    }
+    routingInner.push(
+      `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) TO ${app};`,
+    );
+  }
+  steps.push(
+    ownerBlock(
+      ROUTING_LOCK_ROLE,
+      "routing-lock-context:function-grants",
+      routingInner.join("\n"),
+    ),
+  );
+
+  // (2c) `ponte_dek_rewrap` block: drift repair and the approved EXECUTE
+  //      grants on the four DEK functions. `ponte_dek_rewrap` owns these
+  //      functions, so both the drift revoke and the operator grant run here.
+  //      The drift revokes clear every function privilege from the application
+  //      and the operator on the DEK functions (including any drift grant on
+  //      the internal validator); the grants re-apply exactly the operator's
+  //      EXECUTE on the three public worker functions. The internal validator
+  //      receives NO runtime grant.
+  // Drift revokes PER-FUNCTION on all four DEK functions (owned by
+  // `ponte_dek_rewrap`), including the internal validator — any operator
+  // drift on the validator is cleared here and NOT re-granted. A blanket
+  // `REVOKE ALL ON ALL FUNCTIONS IN SCHEMA` would raise 42501 on the
+  // ponte_owner-owned trigger functions and the ponte_routing_lock-owned
+  // lock functions, so each function is revoked explicitly.
+  const dekInner: string[] = [];
+  for (const fn of DEK_WRAPPING_FUNCTIONS) {
+    for (const role of [app, APP_LOGIN_ROLE, REWRAP_OPERATOR_ROLE]) {
+      dekInner.push(
+        `REVOKE ALL ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) FROM ${role};`,
+      );
+    }
+  }
+  for (const name of REWRAP_OPERATOR_FUNCTIONS) {
+    const fn = DEK_WRAPPING_FUNCTIONS.find((f) => f.name === name)!;
+    dekInner.push(
+      `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) TO ${REWRAP_OPERATOR_ROLE};`,
+    );
+  }
+  steps.push(
+    ownerBlock(
+      DEK_REWRAP_ROLE,
+      "dek-rewrap-context:function-grants",
+      dekInner.join("\n"),
+    ),
+  );
 
   // (12) Phase 2C.3: exact-signature and security-property verification.
   //     The grants above assume the migration created the functions with the
@@ -1507,13 +1599,22 @@ BEGIN
     RAISE EXCEPTION 'expected 2 routing lock functions, found %', found;
   END IF;
 
-  -- Membership, both directions, with the member options asserted EXACTLY:
-  -- ponte_owner in ponte_routing_lock must be INHERIT FALSE, SET TRUE,
-  -- ADMIN FALSE.
+  -- Membership, both directions, with the member options asserted EXACTLY.
+  -- ponte_routing_lock may have exactly two kinds of members:
+  --   * ponte_owner: the permanent trusted-migrator membership, INHERIT FALSE,
+  --     SET TRUE, ADMIN FALSE.
+  --   * current_user: the CREATEROLE administrator's automatic ADMIN OPTION
+  --     membership (grantor = bootstrap superuser), INHERIT FALSE, SET FALSE,
+  --     ADMIN TRUE. This is the expected non-superuser state; a superuser
+  --     provisioner has no such row.
+  -- Any other member is a failure. A current_user membership that is NOT the
+  -- plain ADMIN OPTION row (e.g. a leftover temporary SET TRUE elevation
+  -- membership that was not cleaned up) is also a failure.
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
     WHERE am.roleid = '${ROUTING_LOCK_ROLE}'::regrole
       AND am.member <> '${OWNER_ROLE}'::regrole
+      AND am.member <> current_user::regrole
   ) THEN
     RAISE EXCEPTION 'ponte_routing_lock has unexpected members';
   END IF;
@@ -1526,6 +1627,14 @@ BEGIN
       AND am.admin_option = FALSE
   ) THEN
     RAISE EXCEPTION 'ponte_owner membership of ponte_routing_lock must be exactly INHERIT FALSE, SET TRUE, ADMIN FALSE';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    WHERE am.roleid = '${ROUTING_LOCK_ROLE}'::regrole
+      AND am.member = current_user::regrole
+      AND NOT (am.admin_option = TRUE AND am.inherit_option = FALSE AND am.set_option = FALSE)
+  ) THEN
+    RAISE EXCEPTION 'ponte_routing_lock has a non-ADMIN-OPTION membership for current_user; a temporary elevation membership survived Phase 2';
   END IF;
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
@@ -1854,14 +1963,28 @@ BEGIN
     RAISE EXCEPTION 'ponte_rewrap_operator has drifted role attributes';
   END IF;
 
-  -- (H) Exact direct memberships. The two privileged roles are leaves in
-  --     both directions, option-independent. ponte_app_login has exactly
-  --     one membership (ponte_app) with INHERIT TRUE, SET FALSE, ADMIN
-  --     FALSE; ponte_app has no parent memberships.
+  -- (H) Exact direct memberships. ponte_dek_rewrap is a leaf in BOTH
+  --     directions: it is a member of nothing and, apart from the
+  --     non-superuser administrator's automatic ADMIN OPTION row (grantor =
+  --     the bootstrap superuser, INHERIT FALSE, SET FALSE, ADMIN TRUE — the
+  --     same expected state Phase 1 reconciles), nothing is a member of it.
+  --     ponte_rewrap_operator is a leaf in both directions with no admin row
+  --     at all (it is a provider-created LOGIN role the administrator never
+  --     granted ADMIN OPTION on). ponte_app_login has exactly one membership
+  --     (ponte_app) with INHERIT TRUE, SET FALSE, ADMIN FALSE; ponte_app has
+  --     no parent memberships.
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
-    WHERE am.roleid = '${DEK_REWRAP_ROLE}'::regrole) THEN
+    WHERE am.roleid = '${DEK_REWRAP_ROLE}'::regrole
+      AND am.member <> current_user::regrole) THEN
     RAISE EXCEPTION 'ponte_dek_rewrap has unexpected members';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    WHERE am.roleid = '${DEK_REWRAP_ROLE}'::regrole
+      AND am.member = current_user::regrole
+      AND NOT (am.admin_option = TRUE AND am.inherit_option = FALSE AND am.set_option = FALSE)) THEN
+    RAISE EXCEPTION 'ponte_dek_rewrap has a non-ADMIN-OPTION membership for current_user; a temporary elevation membership survived Phase 2';
   END IF;
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
@@ -1984,9 +2107,9 @@ END $$;`,
  * `to_regproc` are catalogue lookups that do not depend on the caller's
  * privileges on the objects themselves.
  */
-export async function verifyExpectedObjects(
-  client: { query: (sql: string) => Promise<{ rows: unknown[] }> },
-): Promise<{ missingTables: string[]; missingFunctions: string[] }> {
+export async function verifyExpectedObjects(client: {
+  query: (sql: string) => Promise<{ rows: unknown[] }>;
+}): Promise<{ missingTables: string[]; missingFunctions: string[] }> {
   const missingTables: string[] = [];
   const missingFunctions: string[] = [];
 
@@ -2003,15 +2126,15 @@ export async function verifyExpectedObjects(
   // present function as missing. The `proname || '()'` comparison is the same
   // one `readProvisioningReport` uses, so existence is checked consistently.
   const present = new Set(
-    ((
-      await client.query(
+    (
+      (await client.query(
         `SELECT p.proname
            FROM pg_proc p
            JOIN pg_namespace n ON n.oid = p.pronamespace
           WHERE n.nspname = '${PONTE_SCHEMA}'
             AND (p.proname || '()') = ANY(${arrayLiteral([...TRIGGER_FUNCTIONS])})`,
-      )
-    ) as { rows: { proname: string }[] }).rows.map((row) => row.proname),
+      )) as { rows: { proname: string }[] }
+    ).rows.map((row) => row.proname),
   );
   for (const fn of TRIGGER_FUNCTIONS) {
     if (!present.has(fn.replace("()", ""))) missingFunctions.push(fn);
@@ -2022,8 +2145,8 @@ export async function verifyExpectedObjects(
   // with the right name but the wrong signature would pass a name-only check
   // and then fail the call site; reporting it as missing here is the
   // explicit, early failure the two-phase design promises.
-  const lockFunctions = ((
-    await client.query(
+  const lockFunctions = (
+    (await client.query(
       `SELECT p.proname,
               pg_get_function_identity_arguments(p.oid) AS args,
               pg_get_function_result(p.oid) AS result
@@ -2033,8 +2156,8 @@ export async function verifyExpectedObjects(
           AND p.proname = ANY(${arrayLiteral([
             ...ROUTING_LOCK_FUNCTIONS.map((fn) => fn.name),
           ])})`,
-    )
-  ) as { rows: { proname: string; args: string; result: string }[] }).rows;
+    )) as { rows: { proname: string; args: string; result: string }[] }
+  ).rows;
   for (const expected of ROUTING_LOCK_FUNCTIONS) {
     const found = lockFunctions.find((row) => row.proname === expected.name);
     if (
@@ -2051,8 +2174,8 @@ export async function verifyExpectedObjects(
   // Phase 2D.2.3: the four SECURITY DEFINER DEK-wrapping functions are matched
   // by exact signature (identity arguments and return type), not by name, on
   // the same principle as the lock functions above.
-  const dekWrappingFunctions = ((
-    await client.query(
+  const dekWrappingFunctions = (
+    (await client.query(
       `SELECT p.proname,
               pg_get_function_identity_arguments(p.oid) AS args,
               pg_get_function_result(p.oid) AS result
@@ -2062,8 +2185,8 @@ export async function verifyExpectedObjects(
           AND p.proname = ANY(${arrayLiteral([
             ...DEK_WRAPPING_FUNCTIONS.map((fn) => fn.name),
           ])})`,
-    )
-  ) as { rows: { proname: string; args: string; result: string }[] }).rows;
+    )) as { rows: { proname: string; args: string; result: string }[] }
+  ).rows;
   for (const expected of DEK_WRAPPING_FUNCTIONS) {
     const found = dekWrappingFunctions.find(
       (row) => row.proname === expected.name,
@@ -2082,7 +2205,9 @@ export async function verifyExpectedObjects(
   return { missingTables, missingFunctions };
 }
 
-type Queryable = { query: (sql: string, values?: unknown[]) => Promise<{ rows: unknown[] }> };
+type Queryable = {
+  query: (sql: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
+};
 
 /**
  * Applies the Phase 1 plan on an already-connected client.
@@ -2116,22 +2241,31 @@ export async function applyProvisioningPhase1(
  *
  * First verifies every expected table and trigger function exists, failing
  * explicitly (`ProvisioningObjectsMissingError`) if any are absent. Then
- * applies the drift revocations and the approved privilege matrix. Runs as the
- * bootstrap superuser; the drift revokes must *not* execute as the object
- * owner.
+ * applies the drift revocations and the approved privilege matrix.
+ *
+ * Phase 2 runs as the connecting identity (bootstrap superuser OR a
+ * non-superuser CREATEROLE administrator). Each drift revocation and grant is
+ * executed in the context of the role that OWNS the object — via a temporary
+ * SET-enabled self-grant created and removed inside each owner-context block —
+ * because a role can only revoke or grant on objects it owns. Running a
+ * blanket `REVOKE ALL ON ALL TABLES IN SCHEMA` as a non-owner fails on every
+ * table owned by another role (42501), and a blanket function revoke silently
+ * skips functions owned by other roles. The owner-context blocks split the
+ * operations by actual object owner: `ponte_owner` (tables, sequences,
+ * trigger functions, evidence/sidecar grants), `ponte_routing_lock` (lock
+ * functions), and `ponte_dek_rewrap` (DEK functions). Temporary memberships
+ * and schema grants never survive a completed or failed run: each block is a
+ * single implicit transaction that creates and removes its own temporary
+ * grant.
  */
 export async function applyProvisioningPhase2(
   client: Queryable,
   options: ProvisioningOptions,
 ): Promise<ProvisioningReport> {
-  const { missingTables, missingFunctions } = await verifyExpectedObjects(
-    client,
-  );
+  const { missingTables, missingFunctions } =
+    await verifyExpectedObjects(client);
   if (missingTables.length || missingFunctions.length) {
-    throw new ProvisioningObjectsMissingError(
-      missingTables,
-      missingFunctions,
-    );
+    throw new ProvisioningObjectsMissingError(missingTables, missingFunctions);
   }
 
   const steps = provisioningPlanPhase2(options);
@@ -2427,7 +2561,11 @@ export async function readProvisioningReport(
           ) sub
        ORDER BY object_type, object_name, privilege_type`,
   )) as {
-    rows: { object_type: string; object_name: string; privilege_type: string }[];
+    rows: {
+      object_type: string;
+      object_name: string;
+      privilege_type: string;
+    }[];
   };
 
   const appUpdateColumns: Record<string, string[]> = {};
@@ -2728,5 +2866,8 @@ export async function provisionDatabase(
   const phase2 = await provisionDatabasePhase2(pool, options);
   // The combined report reflects the final (Phase 2) object state, while the
   // applied-step lists from both phases are preserved for the log.
-  return { ...phase2, stepsApplied: [...phase1.stepsApplied, ...phase2.stepsApplied] };
+  return {
+    ...phase2,
+    stepsApplied: [...phase1.stepsApplied, ...phase2.stepsApplied],
+  };
 }
