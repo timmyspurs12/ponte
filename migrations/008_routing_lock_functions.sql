@@ -241,9 +241,10 @@ BEGIN
   SELECT n.nspname::text INTO v_schema
     FROM pg_proc p
     JOIN pg_namespace n ON n.oid = p.pronamespace
-   WHERE p.proname = 'ponte_lock_routing_membership';
+   WHERE p.proname = 'ponte_lock_routing_membership'
+     AND n.nspname = current_schema();
   IF v_schema IS NULL THEN
-    RAISE EXCEPTION 'ponte_lock_routing_membership not found; cannot transfer ownership';
+    RAISE EXCEPTION 'ponte_lock_routing_membership not found in current schema; cannot transfer ownership';
   END IF;
   IF NOT has_schema_privilege(current_user, v_schema, 'CREATE WITH GRANT OPTION') THEN
     RAISE EXCEPTION
@@ -278,7 +279,8 @@ BEGIN
   SELECT n.nspname::text INTO v_schema
     FROM pg_proc p
     JOIN pg_namespace n ON n.oid = p.pronamespace
-   WHERE p.proname = 'ponte_lock_routing_membership';
+   WHERE p.proname = 'ponte_lock_routing_membership'
+     AND n.nspname = current_schema();
   EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM ponte_routing_lock', v_schema);
 END $$;
 
