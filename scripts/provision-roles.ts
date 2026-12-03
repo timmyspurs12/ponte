@@ -32,6 +32,11 @@
 
 import { Pool } from "pg";
 import {
+  adminTransportFailureText,
+  adminPoolOptions,
+  resolveAdminTransport,
+} from "./admin-transport";
+import {
   provisionDatabase,
   PROVISIONING_VERSION,
   type ProvisioningPhase,
@@ -52,10 +57,13 @@ function parsePhase(argv: string[]): ProvisioningPhase {
 }
 
 async function main(): Promise<void> {
-  const connectionString = process.env.DATABASE_URL;
-  if (!connectionString) {
+  // Resolve the administrative connection through the shared fail-closed
+  // transport helper. Production must set PONTE_ADMIN_DATABASE_URL; local
+  // dev and CI use their recognised profile exceptions.
+  const resolved = resolveAdminTransport(process.env);
+  if (!resolved.ok) {
     console.error(
-      "Provisioning refused: DATABASE_URL is not set. Run this with the bootstrap superuser connection.",
+      `Provisioning refused: ${adminTransportFailureText[resolved.failure]}`,
     );
     process.exitCode = 1;
     return;
@@ -69,7 +77,7 @@ async function main(): Promise<void> {
     return;
   }
   const allowScratchSchemaCreates = argv.includes("--test");
-  const pool = new Pool({ connectionString, max: 1 });
+  const pool = new Pool(adminPoolOptions(resolved.transport));
   try {
     const report = await provisionDatabase(pool, {
       allowScratchSchemaCreates,

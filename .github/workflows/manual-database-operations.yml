@@ -154,17 +154,41 @@ jobs:
           PONTE_PUBLIC_DEMO_BUSINESS_ID: ${{ vars.PONTE_PUBLIC_DEMO_BUSINESS_ID }}
         run: npm run db:ops:validate
 
+      - name: Write CA certificate for administrative operation
+        env:
+          CA_FILE: "$RUNNER_TEMP/aiven-ca.pem"
+          AIVEN_CA_CERT: ${{ secrets.AIVEN_CA_CERT }}
+          PONTE_DATABASE_CA_CERT_PATH: "$RUNNER_TEMP/aiven-ca.pem"
+        run: |
+          set -euo pipefail
+          if [ -n "${AIVEN_CA_CERT:-}" ]; then
+            # Write the CA PEM to a runner-local temp file. printf with %s
+            # prevents shell history expansion. umask 077 ensures the file
+            # is readable only by the owner. The file is in $RUNNER_TEMP,
+            # which is ephemeral and destroyed when the job finishes.
+            umask 077
+            printf '%s' "$AIVEN_CA_CERT" > "$CA_FILE"
+          else
+            echo "No AIVEN_CA_CERT secret set; CA file not written."
+          fi
+
       - name: Run database operation
         env:
-          # The direct (non-pooler) Neon endpoint. This secret is never given to
-          # the Render service; the runtime uses the pooled endpoint instead.
-          # It reaches this step's environment only, and only after the guard
-          # above has accepted the actor, ref, operation and inputs.
-          DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL_DIRECT }}
+          # The direct (non-pooler) administrative endpoint. This secret is
+          # never given to the Render service; the runtime uses DATABASE_URL
+          # instead. It reaches this step's environment only, and only after
+          # the guard above has accepted the actor, ref, operation and inputs.
+          # PONTE_ADMIN_DATABASE_URL is the explicit administrative variable;
+          # administrative scripts never fall back to DATABASE_URL for remote
+          # endpoints.
+          PONTE_ADMIN_DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL_DIRECT }}
           # Set explicitly so the provisioning modules' own production
           # preflights (NODE_ENV, non-loopback URL, no local-only settings)
           # run under the same conditions as the deployed service.
           NODE_ENV: production
+          # The CA file path is set by the previous step. It is only present
+          # when PONTE_DATABASE_POOLING=aiven-direct is active.
+          PONTE_DATABASE_CA_CERT_PATH: ${{ env.PONTE_DATABASE_CA_CERT_PATH }}
           # An unset repository variable resolves to the EMPTY STRING, not to
           # `undefined`. All three values below are therefore optional and are
           # normalised by scripts/optional-environment.ts: absent and "" mean

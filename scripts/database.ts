@@ -1,8 +1,9 @@
 import { Pool } from "pg";
 import {
-  adminDatabaseFailureText,
-  adminDatabaseTransport,
-} from "../src/server/admin-database";
+  adminTransportFailureText,
+  adminPoolOptions,
+  resolveAdminTransport,
+} from "./admin-transport";
 import { applyMigrations, verifyMigrations } from "./migrate";
 
 /**
@@ -21,6 +22,11 @@ import { applyMigrations, verifyMigrations } from "./migrate";
  *    deployed database by a migration command, and the deployment workflow
  *    must not have a reachable "migrate and seed" switch.
  *
+ * Aiven direct mode: the `PONTE_DATABASE_POOLING=aiven-direct` selector enables
+ * the Aiven direct PostgreSQL Service path. The Pool is built from explicit
+ * parameters with no `connectionString` key when the endpoint is an Aiven
+ * direct host, so no URL parameter can override the TLS configuration.
+ *
  * Migration SQL itself now lives in `./migrate` so the test suite can assert
  * the advisory-lock and single-transaction guarantees without a database.
  */
@@ -37,25 +43,20 @@ async function main(): Promise<void> {
     return;
   }
 
-  let connectionString = process.env.DATABASE_URL;
-  let poolOptions: ConstructorParameters<typeof Pool>[0] = {
-    connectionString,
-  };
-
-  if (hosted) {
-    const resolved = adminDatabaseTransport(connectionString);
-    if (!resolved.ok) {
-      console.error(
-        `Migration refused: ${adminDatabaseFailureText[resolved.failure]}`,
-      );
-      process.exitCode = 1;
-      return;
-    }
-    connectionString = resolved.transport.connectionString;
-    poolOptions = resolved.transport;
+  // Resolve the administrative connection through the shared fail-closed
+  // transport helper. On a hosted runtime the endpoint must be remote and
+  // pass strict validation. On local/CI the recognised profile exceptions
+  // apply.
+  const resolved = resolveAdminTransport(process.env);
+  if (!resolved.ok) {
+    console.error(
+      `Migration refused: ${adminTransportFailureText[resolved.failure]}`,
+    );
+    process.exitCode = 1;
+    return;
   }
 
-  const pool = new Pool(poolOptions);
+  const pool = new Pool(adminPoolOptions(resolved.transport));
   try {
     if (verifyOnly) {
       const result = await verifyMigrations(pool);
@@ -69,8 +70,7 @@ async function main(): Promise<void> {
 
     const result = await applyMigrations(pool);
 
-    if (seed) {
-      // Local and CI only: this branch is unreachable when RENDER=true.
+    if (seed && !hosted) {
       await pool.query(
         "INSERT INTO businesses(id,name) VALUES('00000000-0000-4000-8000-000000000001','PONTE local simulation') ON CONFLICT DO NOTHING",
       );

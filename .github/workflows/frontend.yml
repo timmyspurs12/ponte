@@ -79,6 +79,15 @@ jobs:
       # (provision / migrate / seed / test:migrations), which must run as the
       # schema owner. Passed inline so DATABASE_URL stays the app identity.
       PONTE_BOOTSTRAP_DATABASE_URL: postgres://ponte:ci-only-password@localhost:5432/ponte_test
+      # Explicit administrative connection for CI. The CI test exception
+      # requires GITHUB_ACTIONS=true (set by GitHub Actions automatically),
+      # PONTE_TEST_DATABASE=1, and the recognised CI endpoint (localhost:5432
+      # / ponte_test). All three conditions must hold.
+      PONTE_ADMIN_DATABASE_URL: postgres://ponte:ci-only-password@localhost:5432/ponte_test
+      # Declares this environment as a recognised CI test database. Required
+      # for the administrative transport helper to permit the raw Pool on the
+      # CI endpoint. Without it, the CI endpoint fails closed.
+      PONTE_TEST_DATABASE: '1'
       # Phase 2D.2.5A: superuser URL for the isolated PostgreSQL cluster used
       # by the real password-authentication test for ponte_rewrap_operator.
       # This is a separate cluster with SCRAM-SHA-256 authentication, so the

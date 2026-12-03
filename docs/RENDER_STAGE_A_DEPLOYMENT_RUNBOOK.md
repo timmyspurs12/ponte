@@ -677,12 +677,15 @@ In **Settings → Secrets and variables → Actions**:
 | `PONTE_AUTH_BUSINESS_ID` | `<private-business-uuid>` (**may start unset**) | The private administrator tenant. `business-bootstrap` must name exactly this UUID once it is set. |
 | `PONTE_PUBLIC_DEMO_BUSINESS_ID` | `<demo-business-uuid>` | The synthetic demo tenant. Both demo operations must name exactly this UUID when it is set. Optional before the demo exists. |
 | `PONTE_PUBLIC_DEMO_READ_ONLY` | `0` (leave unset until §21) | **A mirror, not a source of truth.** GitHub cannot read Render's environment. Set it to the same value the service runs with, and change it at the same time you change the service; a drift is refused with `DEMO_CONFIG_MISMATCH`/`DEMO_ALREADY_ENABLED` rather than silently ignored. |
+| `PONTE_DATABASE_POOLING` | `neon-pooler` (default) or `aiven-direct` | Provider/pooling selector. Omit for the existing Neon pooled path. Set to `aiven-direct` for the Aiven direct PostgreSQL Service connection (see §28). |
+| `PONTE_TEST_DATABASE` | `0` (omit in production) | Declares the CI environment as a recognised test database. Set to `1` only inside GitHub Actions. Required for the CI raw-connection exception. |
 
 **Secrets:**
 
 | Name | Value |
 | --- | --- |
-| `PONTE_DATABASE_URL_DIRECT` | The Neon **direct** connection string from §15 |
+| `PONTE_DATABASE_URL_DIRECT` | The direct (Neon direct or Aiven direct) administrative connection string. Mapped to `PONTE_ADMIN_DATABASE_URL` in the workflow operating step. |
+| `AIVEN_CA_CERT` | **(Aiven direct only)** The Aiven project CA PEM file contents. Written to a runner-local temp file before each administrative operation. |
 
 `PONTE_DB_OPERATORS` is the authorization boundary. A login not on the list
 fails the first workflow step, and the same check runs again inside the CLI.
@@ -769,7 +772,9 @@ Set these in **Render → Environment**. Mark every secret as a secret.
 | --- | --- |
 | `NODE_VERSION` | `24.22.1` |
 | `NEXT_TELEMETRY_DISABLED` | `1` |
-| `DATABASE_URL` | Neon **pooled** URL, `sslmode=verify-full` |
+| `DATABASE_URL` | Neon **pooled** URL, `sslmode=verify-full` (or Aiven direct Service URI with `PONTE_DATABASE_POOLING=aiven-direct`) |
+| `PONTE_DATABASE_POOLING` | **omit** (defaults to `neon-pooler`) or `aiven-direct` |
+| `PONTE_DATABASE_CA_CERT_PATH` | **omit** on Neon; on Aiven, `/etc/secrets/aiven-ca.pem` |
 | `AUTH_SECRET` | 32+ character random secret |
 | `NEXTAUTH_URL` | `https://<service-name>.onrender.com` |
 | `AUTH_GITHUB_ID` | GitHub OAuth App client id |
@@ -1357,3 +1362,147 @@ change or move to a paid plan — which the zero-cost constraint forbids.
 **No provider was contacted, no account was created, and no deployment was
 attempted for this comparison.** Every figure above is quoted from provider
 documentation dated 2026-11; none is a measurement of PONTE on either host.
+
+## 28. Aiven direct PostgreSQL Service deployment
+
+This section documents the **Aiven direct** connection path, an alternative to
+the Neon pooled deployment described in §3–§27. It is opt-in and preserves the
+Neon path unchanged.
+
+### 28a. When to use Aiven direct
+
+Use the Aiven direct path when the database provider is an Aiven PostgreSQL
+Service that **does not offer PgBouncer** (all Aiven plans, including the
+current 1 CPU / 1 GB / 15 max-connections plan). The Aiven direct Service URI
+connects directly with full TLS verification — no pooler is involved.
+
+### 28b. Provider selector
+
+The `PONTE_DATABASE_POOLING` environment variable selects the provider/pooling
+mode:
+
+| Value | Behaviour |
+| --- | --- |
+| *(omit)* or `neon-pooler` | Existing Neon pooled path. The `-pooler.` hostname suffix is required. |
+| `aiven-direct` | Aiven direct path. The `.aivencloud.com` hostname is required. The Pool is built from explicit parameters with no `connectionString` key. |
+
+Any other value fails closed at startup.
+
+### 28c. Runtime environment variables (Aiven)
+
+| Variable | Value |
+| --- | --- |
+| `DATABASE_URL` | Aiven direct Service URI: `postgres://ponte_app_login:password@pg-<project>.aivencloud.com:<port>/<database>?sslmode=verify-full` |
+| `PONTE_DATABASE_POOLING` | `aiven-direct` |
+| `PONTE_DATABASE_CA_CERT_PATH` | `/etc/secrets/aiven-ca.pem` |
+
+### 28d. CA certificate deployment
+
+The Aiven project CA certificate must be available as a PEM file at the path
+specified by `PONTE_DATABASE_CA_CERT_PATH`.
+
+**Render web service:** Upload the CA PEM as a **Render secret file** named
+`aiven-ca.pem` in the web service's Environment → Secret Files. Render mounts
+it at **`/etc/secrets/aiven-ca.pem`** at runtime. The file is re-mounted on
+every deploy/restart, so it survives the ephemeral filesystem. Set
+`PONTE_DATABASE_CA_CERT_PATH=/etc/secrets/aiven-ca.pem`.
+
+**GitHub Actions administrative operations:** Store the CA PEM as a GitHub
+Actions secret named `AIVEN_CA_CERT`. The workflow writes it to a temporary
+file under `$RUNNER_TEMP` before running the administrative command:
+
+```yaml
+- name: Write CA certificate
+  env:
+    CA_FILE: "$RUNNER_TEMP/aiven-ca.pem"
+    AIVEN_CA_CERT: ${{ secrets.AIVEN_CA_CERT }}
+    PONTE_DATABASE_CA_CERT_PATH: "$RUNNER_TEMP/aiven-ca.pem"
+  run: |
+    set -euo pipefail
+    if [ -n "${AIVEN_CA_CERT:-}" ]; then
+      umask 077
+      printf '%s' "$AIVEN_CA_CERT" > "$CA_FILE"
+    fi
+```
+
+The `printf '%s'` form prevents shell history expansion. `umask 077` ensures
+the file is readable only by the owner. `$RUNNER_TEMP` is ephemeral and
+destroyed when the job finishes. The PEM contents are never printed to logs.
+
+**CA rotation:** Replace the CA PEM in all environments, restart the
+application, verify the readiness probe, then remove the old CA.
+`rejectUnauthorized: true` and `sslmode=verify-full` are always maintained.
+
+### 28e. Administrative connection
+
+Production administrative operations (migrations, provisioning, bootstrap)
+use the explicit `PONTE_ADMIN_DATABASE_URL` variable. The GitHub Actions
+manual workflow maps the `PONTE_DATABASE_URL_DIRECT` secret to
+`PONTE_ADMIN_DATABASE_URL` in the operating step. Administrative scripts
+never fall back to `DATABASE_URL` for remote endpoints — a missing
+`PONTE_ADMIN_DATABASE_URL` fails closed.
+
+### 28f. Connection budget
+
+| Connection | Maximum |
+| --- | --- |
+| Runtime application pool | 5 (`RUNTIME_POOL_MAX`) |
+| Administrative pool | 1 |
+| Rewrap worker (dormant) | 1 |
+| **Total (one instance)** | **5** (or 6 with an admin operation, 7 with worker) |
+
+Aiven's `max_connections` is 15 on the current plan, with up to 6 reserved
+for service management. The conservative application budget is 9 concurrent
+connections.
+
+**Single-instance constraint:** The deployment must remain at **one
+application instance**. Adding a second instance would require 10 runtime
+connections (2 × 5), exceeding the 9-connection budget. Do not add replicas
+or additional workers without recalculating the connection budget against the
+Aiven service's `max_connections` minus the reserved allowance.
+
+**Post-deployment checks:** Verify actual connection usage (`pg_stat_activity`),
+RAM, CPU, query latency, and connection exhaustion. Static pool sizing does
+not prove performance safety.
+
+### 28g. Credential separation
+
+| Variable | Consumer | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | Runtime application only | Application login (`ponte_app_login`) |
+| `PONTE_ADMIN_DATABASE_URL` | Administrative scripts only | Bootstrap superuser / schema owner |
+| `PONTE_REWRAP_DATABASE_URL` | Rewrap worker only (dormant) | Background worker login |
+
+The runtime application never reads `PONTE_ADMIN_DATABASE_URL` or
+`PONTE_REWRAP_DATABASE_URL`. Administrative scripts read
+`PONTE_ADMIN_DATABASE_URL` first and never silently fall back to
+`DATABASE_URL` for remote endpoints.
+
+### 28h. Provider-specific endpoint matching
+
+In `aiven-direct` mode, the runtime and administrative URLs must point at the
+**same Aiven service** — matching hostname, port, and database name — with
+**distinct usernames**. The runtime uses `ponte_app_login`; the
+administrative connection uses the provider-managed administrator or
+`ponte_migrator`.
+
+In `neon-pooler` mode, the existing pooled-runtime/direct-admin relationship
+is preserved. The runtime uses the `-pooler` endpoint and the admin uses the
+direct endpoint — these have different hostnames, which is expected and
+valid. No exact hostname or port equality is required.
+
+### 28i. Local and CI exceptions
+
+The administrative transport helper classifies endpoints by shape:
+
+- **Local development** (`localhost:54329/ponte` with `NODE_ENV=development`
+  and `PONTE_DEV_AUTH=1`): raw Pool permitted.
+- **CI test** (`localhost:5432/ponte_test` or `localhost:5433/ponte_isolated`
+  with `GITHUB_ACTIONS=true` and `PONTE_TEST_DATABASE=1`): raw Pool permitted.
+  All three conditions must hold.
+- **Remote**: strict `adminDatabaseTransport` validation always. A production
+  Aiven URL can never reach a raw Pool through an omitted environment
+  variable, regardless of `NODE_ENV` or other flags.
+
+Arbitrary loopback URLs do NOT match the local-dev profile and fail closed
+through strict validation.
