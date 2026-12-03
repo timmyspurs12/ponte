@@ -244,20 +244,27 @@ before(async () => {
     await bootstrap.query(`CREATE ROLE postgres SUPERUSER LOGIN`);
     createdPostgresGrantor = true;
   }
-  // The grantor recorded in pg_auth_members for a role membership
-  // grant is the ROLE OWNER, not the GRANT executor. Critically, when
-  // a superuser executes GRANT for role membership, PostgreSQL records
-  // the grant as having been done by the BOOTSTRAP SUPERUSER — even
-  // after SET ROLE postgres. In CI the bootstrap superuser is `ponte`,
-  // so SET ROLE postgres + GRANT records grantor=ponte, failing the
-  // production grantor policy (which requires grantor=postgres,
-  // rolsuper=true).
+  // How PostgreSQL records the grantor for role membership grants:
+  //
+  // (1) DEFAULT (no GRANTED BY): when a superuser executes GRANT for
+  //     role membership, PostgreSQL records the grant as having been
+  //     done by the BOOTSTRAP SUPERUSER — NOT the role owner and NOT
+  //     the GRANT executor. Even SET ROLE postgres does not change
+  //     this: the grantor is still the bootstrap superuser. In CI the
+  //     bootstrap superuser is `ponte`, so SET ROLE postgres + GRANT
+  //     records grantor=ponte, failing the production grantor policy
+  //     (which requires grantor=postgres, rolsuper=true).
+  //
+  // (2) EXPLICIT (GRANTED BY): the GRANTED BY clause overrides the
+  //     default and records the specified role as the grantor in
+  //     pg_auth_members. This is the ONLY way to record grantor=postgres
+  //     when postgres is not the bootstrap superuser.
   //
   // ALTER ROLE OWNER TO is unsupported in this PG build (42601 syntax
-  // error near OWNER), so we cannot change role ownership. Instead, we
-  // use PostgreSQL's GRANTED BY clause, which explicitly records the
-  // grantor in pg_auth_members. The GRANTED BY grantor must have ADMIN
-  // OPTION on the target role (unless it is the bootstrap superuser).
+  // error near OWNER), so we cannot change role ownership to influence
+  // the default grantor. Instead, we use GRANTED BY. The GRANTED BY
+  // grantor must have ADMIN OPTION on the target role (unless it is
+  // the bootstrap superuser).
   //
   // PG 16 constraint: "the specified grantor must be the current user"
   // for GRANTED BY. PG 18 relaxes this to "possesses the privileges of
@@ -1812,6 +1819,90 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       }
     } finally {
       await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
+    }
+  });
+
+  test("26. Non-superuser postgres membership on ponte_rewrap_operator is rejected", async () => {
+    // Regression test: the AIVEN_GRANTOR_ROLE (postgres) exception in
+    // the membership checks must ONLY accept postgres as a member when
+    // postgres is a superuser. A non-superuser postgres membership is
+    // anomalous — it would indicate a misconfigured or compromised
+    // fixture — and Phase 1 must fail closed.
+    //
+    // Valid cases that must continue to pass:
+    //  - postgres is the grantor of the avnadmin membership but has no
+    //    membership row of its own (real Aiven-compatible state).
+    //  - postgres is a superuser with an ADMIN OPTION membership row
+    //    (CI fixture state, set up by the before hook).
+    //
+    // This test temporarily demotes postgres to non-superuser and
+    // verifies Phase 1 rejects the membership.
+    //
+    // Skip when postgres IS the bootstrap superuser (local postgres
+    // bootstrap): PostgreSQL does not permit demoting the bootstrap
+    // superuser, so ALTER ROLE postgres NOSUPERUSER would fail. In CI
+    // the bootstrap superuser is ponte, and postgres is an artificial
+    // superuser created by the before hook, so demotion is permitted.
+    const bootstrapUsername = new URL(bootstrapUrl!).username || "postgres";
+    if (bootstrapUsername === AIVEN_GRANTOR_ROLE) {
+      return;
+    }
+    const { name, pool } = await createFreshDb();
+    try {
+      // Temporarily demote postgres to non-superuser. The ADMIN OPTION
+      // membership row (set up by the before hook) remains in place.
+      await bootstrap.query(`ALTER ROLE ${AIVEN_GRANTOR_ROLE} NOSUPERUSER`);
+      try {
+        await assert.rejects(
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
+          /unexpected members/i,
+          "Phase 1 must reject a non-superuser postgres membership on ponte_rewrap_operator",
+        );
+      } finally {
+        // Restore postgres to superuser so the fixture is consistent
+        // for subsequent tests and the after hook.
+        await bootstrap
+          .query(`ALTER ROLE ${AIVEN_GRANTOR_ROLE} SUPERUSER`)
+          .catch(() => {});
+      }
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(name);
+    }
+  });
+
+  test("27. Superuser postgres membership on ponte_rewrap_operator is accepted", async () => {
+    // Regression test: the AIVEN_GRANTOR_ROLE exception accepts postgres
+    // as a member ONLY when postgres is a superuser. This test verifies
+    // that the CI fixture state (postgres as superuser with an ADMIN
+    // OPTION membership row) passes Phase 1 reconciliation.
+    //
+    // This is the complement of test 26: same membership row, but
+    // postgres is a superuser, so the check must pass.
+    const { name, pool } = await createFreshDb();
+    try {
+      // Verify precondition: postgres is a superuser and a member.
+      const pre = await bootstrap.query(
+        `SELECT r.rolsuper, am.admin_option
+           FROM pg_roles r
+           LEFT JOIN pg_auth_members am
+             ON am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+            AND am.member = r.oid
+          WHERE r.rolname = '${AIVEN_GRANTOR_ROLE}'`,
+      );
+      assert.equal(pre.rows[0].rolsuper, true, "precondition: postgres must be a superuser");
+      assert.equal(pre.rows[0].admin_option, true, "precondition: postgres must have ADMIN OPTION");
+
+      // Phase 1 must succeed — the superuser postgres membership is
+      // the expected CI fixture state.
+      const report = await provisionDatabasePhase1(pool, {
+        allowScratchSchemaCreates: false,
+        aivenDirect: true,
+      });
+      assert.ok(report.stepsApplied.includes("reconcile-role:rewrap-operator"));
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(name);
     }
   });
 });

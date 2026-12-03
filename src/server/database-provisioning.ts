@@ -1173,17 +1173,18 @@ DO $$ BEGIN
     -- gets this on ponte_rewrap_operator when it creates the fixture).
     -- The provisioner's own ADMIN OPTION row is safe and expected.
     -- The Aiven bootstrap superuser (postgres) is also permitted as a
-    -- member: it holds ADMIN OPTION on each provider login as the
-    -- prerequisite for the GRANTED BY grantor identity, and in production
-    -- it is the current_user (bootstrap superuser) that the check above
-    -- already allows.
+    -- member ONLY when it is a superuser: it holds ADMIN OPTION on each
+    -- provider login as the prerequisite for the GRANTED BY grantor
+    -- identity, and in production it is the current_user (bootstrap
+    -- superuser) that the check above already allows. A non-superuser
+    -- postgres membership is anomalous and must be rejected.
     IF EXISTS (
       SELECT 1 FROM pg_auth_members am
       JOIN pg_roles m ON m.oid = am.member
       WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
         AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
         AND m.rolname <> current_user
-        AND m.rolname <> '${AIVEN_GRANTOR_ROLE}'
+        AND NOT (m.rolname = '${AIVEN_GRANTOR_ROLE}' AND m.rolsuper)
     ) THEN
       RAISE EXCEPTION
         'ponte_rewrap_operator has unexpected members; reconcile the role manually';
@@ -1372,7 +1373,7 @@ DO $$ BEGIN
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
       AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
       AND m.rolname <> current_user
-      AND m.rolname <> '${AIVEN_GRANTOR_ROLE}'
+      AND NOT (m.rolname = '${AIVEN_GRANTOR_ROLE}' AND m.rolsuper)
   ) THEN
     RAISE EXCEPTION
       'ponte_rewrap_operator has unexpected members; reconcile the role manually';
@@ -2284,7 +2285,7 @@ BEGIN
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
       AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
       AND m.rolname <> current_user
-      AND m.rolname <> '${AIVEN_GRANTOR_ROLE}') THEN
+      AND NOT (m.rolname = '${AIVEN_GRANTOR_ROLE}' AND m.rolsuper)) THEN
     RAISE EXCEPTION 'ponte_rewrap_operator has unexpected members';
   END IF;
   IF EXISTS (
