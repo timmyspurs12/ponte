@@ -20,6 +20,7 @@ import {
 
 const AIVEN = "pg-myproject.aivencloud.com";
 const AIVEN_URL = "postgresql://ponte_app:pw@pg-myproject.aivencloud.com:13039/ponte?sslmode=verify-full";
+const AIVEN_RUNTIME_URL = "postgresql://admin:admin-pw@pg-myproject.aivencloud.com:13039/ponte?sslmode=verify-full";
 const LOCAL_DEV_URL = "postgresql://ponte:local-only@localhost:54329/ponte";
 const CI_MAIN_URL = "postgresql://ponte:ci-only-password@localhost:5432/ponte_test";
 const CI_ISOLATED_URL = "postgresql://ponte:ci-only-isolated-password@localhost:5433/ponte_isolated";
@@ -284,6 +285,7 @@ test("local dev endpoint fails closed without PONTE_DEV_AUTH", () => {
 test("production Aiven URL with NODE_ENV unset requires strict validation", () => {
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_URL,
+    DATABASE_URL: AIVEN_RUNTIME_URL,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
   try {
@@ -299,6 +301,7 @@ test("production Aiven URL with NODE_ENV unset requires strict validation", () =
 test("Aiven URL with NODE_ENV=development still requires strict validation", () => {
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_URL,
+    DATABASE_URL: AIVEN_RUNTIME_URL,
     NODE_ENV: "development",
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
@@ -316,6 +319,7 @@ test("invalid Aiven URL fails closed", () => {
   const invalidAiven = "postgresql://ponte_app:pw@pg-myproject.aivencloud.com:13039/ponte?sslmode=require";
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: invalidAiven,
+    DATABASE_URL: AIVEN_RUNTIME_URL,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
   try {
@@ -339,6 +343,7 @@ test("unrecognised remote database fails closed", () => {
 test("remote URL with CI flags does not grant raw Pool", () => {
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_URL,
+    DATABASE_URL: AIVEN_RUNTIME_URL,
     GITHUB_ACTIONS: "true",
     PONTE_TEST_DATABASE: "1",
     PONTE_DATABASE_POOLING: "aiven-direct",

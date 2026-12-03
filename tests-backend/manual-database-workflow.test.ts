@@ -628,20 +628,31 @@ test("validation runs before the database secret is in scope", () => {
   assert.equal(validateEnv.DATABASE_URL, undefined);
   assert.equal(validateEnv.PONTE_ADMIN_DATABASE_URL, undefined);
   // The operating step receives the admin URL through the explicit
-  // PONTE_ADMIN_DATABASE_URL variable, never through DATABASE_URL.
-  assert.equal(operateEnv.DATABASE_URL, undefined);
+  // PONTE_ADMIN_DATABASE_URL variable. DATABASE_URL is supplied separately
+  // as the runtime endpoint for aiven-direct endpoint matching — it is
+  // never used as an administrative credential.
+  assert.equal(
+    operateEnv.DATABASE_URL,
+    "${{ secrets.PONTE_DATABASE_URL }}",
+  );
   assert.equal(
     operateEnv.PONTE_ADMIN_DATABASE_URL,
     "${{ secrets.PONTE_DATABASE_URL_DIRECT }}",
   );
+  // The runtime and admin secrets are distinct — the admin credential is
+  // never reused as the runtime credential.
+  assert.notEqual(
+    operateEnv.DATABASE_URL,
+    operateEnv.PONTE_ADMIN_DATABASE_URL,
+  );
   // Aiven direct mode is selected explicitly on the operating step.
   assert.equal(operateEnv.PONTE_DATABASE_POOLING, "aiven-direct");
-  // The CA certificate path is set on the operating step (exported by the
-  // previous CA-writing step via GITHUB_ENV).
-  assert.equal(
-    operateEnv.PONTE_DATABASE_CA_CERT_PATH,
-    "${{ env.PONTE_DATABASE_CA_CERT_PATH }}",
-  );
+  // The CA certificate path is NOT overridden on the operating step. The
+  // CA-writing step exported it via $GITHUB_ENV, which the runner injects
+  // into every subsequent step automatically. Overriding it with
+  // ${{ env.PONTE_DATABASE_CA_CERT_PATH }} would clobber the inherited
+  // value with an empty string at step-parse time.
+  assert.equal(operateEnv.PONTE_DATABASE_CA_CERT_PATH, undefined);
   // Inputs reach the shell only as environment variables.
   for (const step of [validateStep, operateStep]) {
     for (const value of Object.values(step.env ?? {})) {
@@ -942,10 +953,16 @@ test("the CA path is propagated to the operation step via GITHUB_ENV", () => {
   assert.ok(caStep && operateStep);
   // The CA-writing step exports the path to GITHUB_ENV.
   assert.match(caStep.run ?? "", /GITHUB_ENV/);
-  // The operation step reads the path from the environment set by GITHUB_ENV.
+  assert.match(caStep.run ?? "", /PONTE_DATABASE_CA_CERT_PATH=\$\{CA_FILE\}/);
+  // The operation step must NOT override the CA path. The runner injects
+  // the GITHUB_ENV value into every subsequent step's environment
+  // automatically. Setting PONTE_DATABASE_CA_CERT_PATH to
+  // ${{ env.PONTE_DATABASE_CA_CERT_PATH }} would resolve to the empty
+  // string at step-parse time and clobber the inherited value.
   assert.equal(
     operateStep.env?.PONTE_DATABASE_CA_CERT_PATH,
-    "${{ env.PONTE_DATABASE_CA_CERT_PATH }}",
+    undefined,
+    "the operation step must not override the CA path inherited from GITHUB_ENV",
   );
   // The operation step selects aiven-direct mode explicitly.
   assert.equal(operateStep.env?.PONTE_DATABASE_POOLING, "aiven-direct");
@@ -957,6 +974,48 @@ test("the CA path is propagated to the operation step via GITHUB_ENV", () => {
     step.run?.includes("db:ops:run"),
   );
   assert.ok(caIndex < opIndex, "CA must be written before the operation");
+});
+
+test("the operation step supplies the runtime endpoint for aiven-direct matching", () => {
+  const job = workflow.jobs.operate;
+  const operateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(operateStep);
+
+  // The operating step must supply DATABASE_URL so that the
+  // aiven-direct endpoint-matching check can validate the admin URL
+  // against the deployed runtime service.
+  assert.equal(
+    operateStep.env?.DATABASE_URL,
+    "${{ secrets.PONTE_DATABASE_URL }}",
+  );
+
+  // The runtime URL must come from a distinct secret, never reused from
+  // the administrative credential.
+  assert.notEqual(
+    operateStep.env?.DATABASE_URL,
+    operateStep.env?.PONTE_ADMIN_DATABASE_URL,
+    "the runtime URL must not reuse the administrative credential",
+  );
+
+  // The provider mode on the operating step must be aiven-direct, matching
+  // the deployed runtime configuration.
+  assert.equal(operateStep.env?.PONTE_DATABASE_POOLING, "aiven-direct");
+
+  // The runtime URL secret must appear exactly once in the workflow —
+  // only on the operating step, never on validation or earlier steps.
+  assert.equal(
+    (workflowSource.match(/secrets\.PONTE_DATABASE_URL\b/g) ?? []).length,
+    1,
+  );
+
+  // Validation step must not receive the runtime URL.
+  const validateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:validate"),
+  );
+  assert.ok(validateStep);
+  assert.equal((validateStep.env ?? {}).DATABASE_URL, undefined);
 });
 
 test("the temporary CA file is deleted in an always() cleanup step", () => {

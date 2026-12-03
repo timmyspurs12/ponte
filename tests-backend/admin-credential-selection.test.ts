@@ -285,6 +285,52 @@ test("aiven-direct: same username for runtime and admin rejected", () => {
   );
 });
 
+test("aiven-direct: missing runtime endpoint fails closed", () => {
+  // In aiven-direct mode, the runtime endpoint (DATABASE_URL) is a
+  // mandatory prerequisite for the endpoint-matching check. A missing
+  // runtime URL means the admin URL cannot be validated against the
+  // deployed service — fail closed rather than silently skipping the
+  // check.
+  assert.equal(
+    failure({
+      PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+      PONTE_DATABASE_POOLING: "aiven-direct",
+    }),
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
+});
+
+test("aiven-direct: percent-encoded username canonicalisation rejects same user", () => {
+  // The Pool builder decodes credentials with pg-connection-string, so
+  // ponte%5Fapp and ponte_app are the same username. The matching check
+  // must canonicalise both through the same parser before comparing, and
+  // reject them as a duplicate username.
+  const encodedAdmin = AIVEN_ADMIN.replace("avnadmin", "ponte%5Fapp");
+  assert.equal(
+    failure({
+      PONTE_ADMIN_DATABASE_URL: encodedAdmin,
+      DATABASE_URL: AIVEN_RUNTIME,
+      PONTE_DATABASE_POOLING: "aiven-direct",
+    }),
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
+});
+
+test("aiven-direct: percent-encoded runtime username matches plain admin username", () => {
+  // The runtime URL uses a percent-encoded username that decodes to the
+  // same value as the admin username. Both must be canonicalised and
+  // compared as equal, then rejected.
+  const encodedRuntime = AIVEN_RUNTIME.replace("ponte_app", "ponte%5Fapp");
+  assert.equal(
+    failure({
+      PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN.replace("avnadmin", "ponte_app"),
+      DATABASE_URL: encodedRuntime,
+      PONTE_DATABASE_POOLING: "aiven-direct",
+    }),
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
+});
+
 test("aiven-direct: runtime and admin use distinct usernames", () => {
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
@@ -337,6 +383,7 @@ test("neon-pooler: same hostname pooled + direct is also valid", () => {
 test("aiven-direct: Pool built without connectionString for Aiven admin", () => {
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+    DATABASE_URL: AIVEN_RUNTIME,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
   try {
@@ -366,9 +413,10 @@ test("neon-pooler: Pool built with connectionString for Neon admin", () => {
 // ---------------------------------------------------------------------------
 
 test("administrative transport always uses max: 1", () => {
-  // The Aiven direct case requires a valid CA file.
+  // The Aiven direct case requires a valid CA file and a runtime endpoint.
   const { env: aivenEnv, cleanup: cleanupAiven } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+    DATABASE_URL: AIVEN_RUNTIME,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
   try {
@@ -509,6 +557,7 @@ test("aiven-direct: percent-encoded username is decoded in Pool options", () => 
     `postgresql://${encodedUser}:pass@pg-myproject.aivencloud.com:13039/ponte?sslmode=verify-full`;
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: connStr,
+    DATABASE_URL: AIVEN_RUNTIME,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
   try {
@@ -530,6 +579,7 @@ test("aiven-direct: percent-encoded password is decoded in Pool options", () => 
     `postgresql://admin:${encodedPw}@pg-myproject.aivencloud.com:13039/ponte?sslmode=verify-full`;
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: connStr,
+    DATABASE_URL: AIVEN_RUNTIME,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
   try {
@@ -550,6 +600,7 @@ test("aiven-direct: mixed percent-encoded credentials decoded correctly", () => 
     `postgresql://${encodedUser}:${encodedPw}@pg-myproject.aivencloud.com:13039/ponte?sslmode=verify-full`;
   const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: connStr,
+    DATABASE_URL: AIVEN_RUNTIME,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
   try {

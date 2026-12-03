@@ -142,12 +142,42 @@ export function classifyAdminEndpoint(
 }
 
 /**
+ * Canonicalises a username from a PostgreSQL connection string using the
+ * same parser (`pg-connection-string`) that the Pool builder uses.
+ *
+ * The WHATWG `URL.username` property does **not** percent-decode, so
+ * `ponte%5Fapp` and `ponte_app` would appear as different raw strings even
+ * though they are the same username. Canonicalising through the parser
+ * ensures the matching check and the Pool builder agree on the identity.
+ *
+ * Returns `null` when the username cannot be determined (malformed URL,
+ * missing or empty user) — the caller must treat that as a mismatch.
+ */
+function canonicaliseUsername(connectionString: string): string | null {
+  try {
+    const parsed = parseConnectionString(connectionString) as {
+      user?: string;
+    };
+    const user = parsed.user;
+    if (!user || user.trim().length === 0) return null;
+    return user;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Provider-specific runtime/admin endpoint matching.
  *
  * In `aiven-direct` mode, the runtime (`DATABASE_URL`) and administrative
  * (`PONTE_ADMIN_DATABASE_URL`) connections must point at the **same Aiven
  * service**: matching hostname, port, and database name, with **distinct
- * usernames**. A mismatch is rejected before any Pool is created.
+ * usernames**. A mismatch — or a missing runtime endpoint — is rejected
+ * before any Pool is created.
+ *
+ * Usernames are compared after canonicalisation through `pg-connection-string`
+ * so that percent-encoded characters (e.g. `ponte%5Fapp`) are decoded and
+ * compared correctly. Malformed credentials fail closed.
  *
  * In `neon-pooler` mode, the existing pooled-runtime/direct-admin
  * relationship is preserved — the runtime uses the `-pooler` endpoint and
@@ -163,7 +193,14 @@ export function checkRuntimeAdminMatch(
   mode: DatabasePoolingMode,
 ): AdminTransportFailure | null {
   if (mode !== "aiven-direct") return null;
-  if (!runtimeConnectionString) return null;
+
+  // In aiven-direct mode the runtime endpoint is a mandatory prerequisite
+  // for the matching check. A missing runtime URL means the admin URL cannot
+  // be validated against the deployed service — fail closed rather than
+  // silently skipping the check.
+  if (!runtimeConnectionString) {
+    return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
+  }
 
   let adminUrl: URL;
   let runtimeUrl: URL;
@@ -187,7 +224,15 @@ export function checkRuntimeAdminMatch(
   if (adminDb !== runtimeDb) {
     return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
   }
-  if (adminUrl.username === runtimeUrl.username) {
+
+  // Compare canonicalised (percent-decoded) usernames. Malformed or missing
+  // credentials on either side fail closed.
+  const adminUser = canonicaliseUsername(adminConnectionString);
+  const runtimeUser = canonicaliseUsername(runtimeConnectionString);
+  if (adminUser === null || runtimeUser === null) {
+    return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
+  }
+  if (adminUser === runtimeUser) {
     return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
   }
 
@@ -373,5 +418,5 @@ export const adminTransportFailureText: Record<AdminTransportFailure, string> = 
   ADMIN_DATABASE_URL_UNCONFIGURED:
     "The administrative database URL is not set. Set PONTE_ADMIN_DATABASE_URL, or use a recognised local development or CI test endpoint.",
   ADMIN_DATABASE_URL_ENDPOINT_MISMATCH:
-    "In aiven-direct mode, the administrative URL must match the runtime URL's hostname, port, and database name, with a distinct administrative username.",
+    "In aiven-direct mode, a runtime endpoint (DATABASE_URL) must be provided, and the administrative URL must match it on hostname, port, and database name, with a distinct administrative username.",
 };

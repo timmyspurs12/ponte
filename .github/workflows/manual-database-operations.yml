@@ -186,6 +186,14 @@ jobs:
           # administrative scripts never fall back to DATABASE_URL for remote
           # endpoints.
           PONTE_ADMIN_DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL_DIRECT }}
+          # The deployed runtime database URL. This is supplied ONLY so that
+          # the aiven-direct endpoint-matching check can validate that the
+          # administrative connection targets the same Aiven service as the
+          # runtime connection. It is never used as an administrative
+          # credential — PONTE_ADMIN_DATABASE_URL remains the sole admin
+          # connection variable. The runtime and admin URLs use distinct
+          # credentials (different roles).
+          DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL }}
           # Set explicitly so the provisioning modules' own production
           # preflights (NODE_ENV, non-loopback URL, no local-only settings)
           # run under the same conditions as the deployed service.
@@ -193,8 +201,11 @@ jobs:
           # Aiven direct mode: the administrative connection is an Aiven
           # direct Service URI and the CA certificate is mandatory.
           PONTE_DATABASE_POOLING: aiven-direct
-          # The CA file path was exported to GITHUB_ENV by the previous step.
-          PONTE_DATABASE_CA_CERT_PATH: ${{ env.PONTE_DATABASE_CA_CERT_PATH }}
+          # The CA certificate path is NOT set here. The previous CA-writing
+          # step wrote the path to $GITHUB_ENV, which the runner injects into
+          # every subsequent step's environment automatically. Overriding it
+          # with ${{ env.PONTE_DATABASE_CA_CERT_PATH }} would resolve to the
+          # empty string at step-parse time and clobber the inherited value.
           # An unset repository variable resolves to the EMPTY STRING, not to
           # `undefined`. All three values below are therefore optional and are
           # normalised by scripts/optional-environment.ts: absent and "" mean
