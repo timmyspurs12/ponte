@@ -104,6 +104,14 @@ let adminPool: Pool;
 /** The three provider-managed logins, created by the bootstrap superuser. */
 const providerLogins = [APP_LOGIN_ROLE, MIGRATOR_ROLE, REWRAP_OPERATOR_ROLE];
 
+/** CREATE ROLE attribute clauses for each provider login, used to create
+ *  them as `postgres` (owner=postgres) in the before hook. */
+const providerLoginSpecs: Array<[string, string]> = [
+  [APP_LOGIN_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+  [MIGRATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+  [REWRAP_OPERATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+];
+
 before(async () => {
   if (!provisioned) return;
   bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
@@ -209,28 +217,10 @@ before(async () => {
       .catch(() => {});
   }
 
-  // Create or reset the three provider-managed logins (Aiven control-plane
-  // simulation). ponte_rewrap_operator is NOINHERIT (strict invariant preserved).
-  // Use ALTER ROLE if the role already exists (DROP may be blocked by
-  // database-level ACL dependencies).
-  const providerLoginSpecs: [string, string][] = [
-    [APP_LOGIN_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
-    [MIGRATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
-    [REWRAP_OPERATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
-  ];
-  for (const [role, attrs] of providerLoginSpecs) {
-    const exists = await bootstrap
-      .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
-      .then((r) => (r.rowCount ?? 0) > 0)
-      .catch(() => false);
-    if (exists) {
-      await bootstrap
-        .query(`ALTER ROLE ${role} ${attrs}`)
-        .catch(() => {});
-    } else {
-      await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
-    }
-  }
+  // Provider login roles are NOT created here as the bootstrap user —
+  // they are created as `postgres` (owner=postgres) in the SET ROLE
+  // postgres section below, which is required for the grantor identity
+  // to match production (grantor = role owner, not GRANT executor).
 
   // Simulate the observed Aiven membership pattern: the provider's service
   // administrator (the test admin, avnadmin) receives an ADMIN OPTION
@@ -257,31 +247,43 @@ before(async () => {
   // created by the bootstrap superuser (`ponte`), so their owner is
   // `ponte` — even a GRANT executed via SET ROLE postgres records
   // grantor=ponte. To match the production Aiven grantor identity
-  // (grantor=postgres), ALTER each provider login role to be owned by
-  // `postgres` before granting. The after hook restores ownership to
-  // the bootstrap user before dropping `postgres`.
-  for (const role of providerLogins) {
-    await bootstrap
-      .query(`ALTER ROLE ${role} OWNER TO postgres`)
-      .catch(() => {});
-  }
-  for (const role of providerLogins) {
-    // Revoke any stale membership first (idempotent setup).
-    await bootstrap
-      .query(`REVOKE ${role} FROM ${ADMIN_ROLE}`)
-      .catch(() => {});
-  }
-  // Grant via the `postgres` superuser so the grantor is recorded as
-  // postgres, matching the observed Aiven membership exactly. SET ROLE
-  // state is session-scoped, so the SET ROLE / GRANT / RESET ROLE
-  // sequence MUST run on a single pinned client — using the Pool's
-  // .query() for each statement may route to different clients and
-  // the GRANT would execute as the pool user (ponte in CI) instead
-  // of postgres, producing a grantor=ponte row that fails the
-  // grantor policy check.
+  // (grantor=postgres), create the provider login roles AS `postgres`
+  // (via SET ROLE postgres on a pinned client), making postgres the
+  // owner. The after hook's DROP ROLE postgres will fail silently if
+  // the provider login roles are still owned by it; the roles remain
+  // functional and Phase 1 provisioning restores the membership graph.
+  //
+  // In local runs the bootstrap superuser IS `postgres`, so SET ROLE
+  // postgres is a no-op and the owner is already postgres.
+  //
+  // SET ROLE state is session-scoped, so ALL of the following must run
+  // on a single pinned client — using the Pool's .query() for each
+  // statement may route to different clients.
   const grantorClient = await bootstrap.connect();
   try {
     await grantorClient.query(`SET ROLE postgres`);
+    // Create or reset provider login roles as `postgres` (owner=postgres).
+    for (const [role, attrs] of providerLoginSpecs) {
+      const exists = await grantorClient
+        .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
+        .then((r) => (r.rowCount ?? 0) > 0)
+        .catch(() => false);
+      if (exists) {
+        await grantorClient
+          .query(`ALTER ROLE ${role} ${attrs}`)
+          .catch(() => {});
+      } else {
+        await grantorClient.query(`CREATE ROLE ${role} ${attrs}`);
+      }
+    }
+    // Revoke any stale membership first (idempotent setup).
+    for (const role of providerLogins) {
+      await grantorClient
+        .query(`REVOKE ${role} FROM ${ADMIN_ROLE}`)
+        .catch(() => {});
+    }
+    // Grant via the `postgres` superuser (owner) so the grantor is
+    // recorded as postgres, matching the observed Aiven membership.
     for (const role of providerLogins) {
       await grantorClient.query(
         `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
@@ -390,21 +392,17 @@ after(async () => {
     // Drop the test-created `postgres` grantor superuser if this suite
     // created it (CI bootstrap superuser is `ponte`). Do NOT drop it when
     // it pre-existed (e.g. local PG 18 bootstrap user is `postgres`).
+    // The provider login roles are owned by `postgres` (created via
+    // SET ROLE postgres in the before hook), so DROP ROLE may fail if
+    // they still reference it — that is expected and harmless. The roles
+    // remain functional and Phase 1 provisioning below restores the
+    // membership graph.
     if (createdPostgresGrantor) {
-      // Restore provider login role ownership to the bootstrap user
-      // before dropping `postgres` — PostgreSQL records the grantor in
-      // pg_auth_members as the role OWNER, and the before hook ALTERed
-      // the provider logins to be owned by `postgres`.
-      const bootstrapUser = new URL(bootstrapUrl!).username || "postgres";
-      for (const role of providerLogins) {
-        await bootstrap
-          .query(`ALTER ROLE ${role} OWNER TO ${bootstrapUser}`)
-          .catch(() => {});
-      }
       try {
         await bootstrap.query(`DROP ROLE IF EXISTS postgres`);
       } catch {
-        // Ignore — dependencies may prevent the drop.
+        // Ignore — dependencies (provider login role ownership) may
+        // prevent the drop. The roles remain functional.
       }
     }
 
