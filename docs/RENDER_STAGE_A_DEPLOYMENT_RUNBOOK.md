@@ -1432,20 +1432,6 @@ The CA-writing step is conditional on the provider mode:
     echo "PONTE_DATABASE_CA_CERT_PATH=${CA_FILE}" >> "$GITHUB_ENV"
 ```
 
-```yaml
-- name: Write CA certificate
-  env:
-    CA_FILE: "$RUNNER_TEMP/aiven-ca.pem"
-    AIVEN_CA_CERT: ${{ secrets.AIVEN_CA_CERT }}
-    PONTE_DATABASE_CA_CERT_PATH: "$RUNNER_TEMP/aiven-ca.pem"
-  run: |
-    set -euo pipefail
-    if [ -n "${AIVEN_CA_CERT:-}" ]; then
-      umask 077
-      printf '%s' "$AIVEN_CA_CERT" > "$CA_FILE"
-    fi
-```
-
 The `printf '%s'` form prevents shell history expansion. `umask 077` ensures
 the file is readable only by the owner. `$RUNNER_TEMP` is ephemeral and
 destroyed when the job finishes. The PEM contents are never printed to logs.
