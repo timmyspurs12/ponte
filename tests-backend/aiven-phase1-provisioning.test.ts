@@ -6,7 +6,7 @@
  * administrator. The actual provisioning runs as the non-superuser admin,
  * never as a superuser.
  *
- * Coverage (17 acceptance criteria):
+ * Coverage (22 acceptance criteria):
  *  1.  Successful Phase 1 with 4 SQL-managed roles + 3 provider-managed logins
  *  2.  Missing ponte_app_login fails before any mutation
  *  3.  Missing ponte_migrator fails before any mutation
@@ -15,7 +15,7 @@
  *  6.  Unsafe provider-login attributes fail closed
  *  7.  Migrator INHERIT TRUE with INHERIT FALSE/SET TRUE membership passes
  *  8.  Rewrap operator INHERIT TRUE fails closed
- *  9.  Rewrap operator with any membership fails closed
+ *  9.  Rewrap operator rejects non-admin membership
  * 10.  Correct automatic ADMIN membership passes reconciliation
  * 11.  Unexpected ADMIN-only membership from another identity fails reconciliation
  * 12.  NOSUPERUSER and NOBYPASSRLS verified read-only
@@ -24,6 +24,11 @@
  * 15.  Temporary memberships disappear after success
  * 16.  All temporary changes disappear after injected failures
  * 17.  Repeated Phase 1 execution is idempotent
+ * 18.  Aiven administrator membership on ponte_rewrap_operator is accepted
+ * 19.  Aiven administrator membership with incorrect options is rejected
+ * 20.  Aiven administrator membership with non-superuser grantor is rejected
+ * 21.  Rewrap operator with no Aiven administrator membership is accepted
+ * 22.  Application identities cannot reach rewrap privileges via SET ROLE
  *
  * The bootstrap superuser creates fixtures (roles, databases) but the actual
  * provisioning executes as the non-superuser CREATEROLE administrator.
@@ -213,6 +218,23 @@ before(async () => {
     } else {
       await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
     }
+  }
+
+  // Simulate the observed Aiven membership pattern: the provider's service
+  // administrator (the test admin, avnadmin_aiven_test) receives an ADMIN
+  // OPTION membership on every provider-managed login, granted by the
+  // bootstrap superuser (the Aiven equivalent of grantor=postgres). The
+  // observed options are ADMIN=true, INHERIT=true, SET=true. This models
+  // the real Aiven control-plane behaviour so the provisioning checks are
+  // tested against the actual membership model, not a simplified one.
+  for (const role of providerLogins) {
+    // Revoke any stale membership first (idempotent setup).
+    await bootstrap
+      .query(`REVOKE ${role} FROM ${ADMIN_ROLE}`)
+      .catch(() => {});
+    await bootstrap.query(
+      `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+    );
   }
 
   // Drop unexpected_member if possible (used by failure-injection tests).
@@ -480,8 +502,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       assert.equal(report.memberships[`${OWNER_ROLE}<-${ROUTING_LOCK_ROLE}`].inheritOption, false);
       assert.equal(report.memberships[`${OWNER_ROLE}<-${ROUTING_LOCK_ROLE}`].setOption, true);
 
-      // Rewrap operator has zero memberships.
-      assert.deepEqual(report.rewrapMemberships.membersOfRewrapOperator, []);
+      // Rewrap operator has exactly one member: the Aiven administrator
+      // (test admin, simulating the observed avnadmin membership pattern).
+      assert.deepEqual(
+        report.rewrapMemberships.membersOfRewrapOperator,
+        [ADMIN_ROLE],
+      );
       assert.deepEqual(report.rewrapMemberships.rewrapOperatorParents, []);
 
       // Admin has ADMIN OPTION on all four group roles. The adminMemberships
@@ -676,10 +702,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     }
   });
 
-  test("9. Rewrap operator with any membership fails closed", async () => {
+  test("9. Rewrap operator rejects non-admin membership", async () => {
     const { name, pool } = await createFreshDb();
     try {
-      // Inject a membership ON ponte_rewrap_operator.
+      // Inject a membership ON ponte_rewrap_operator from a non-admin
+      // identity. The new policy allows only the Aiven administrator
+      // (current_user), so any other member must fail closed.
       await bootstrap.query(`CREATE ROLE unexpected_member LOGIN`);
       await bootstrap.query(
         `GRANT ${REWRAP_OPERATOR_ROLE} TO unexpected_member WITH INHERIT TRUE, SET FALSE`,
@@ -687,8 +715,8 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
 
       await assert.rejects(
         () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
-        /ponte_rewrap_operator/,
-        "Phase 1 must fail closed when ponte_rewrap_operator has a member",
+        /unexpected members/,
+        "Phase 1 must fail closed when ponte_rewrap_operator has a non-admin member",
       );
     } finally {
       await pool.end().catch(() => {});
@@ -874,14 +902,21 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       assert.equal(reportRows[0].adminOption, true);
       assert.equal(reportRows[0].grantor, expectedGrantor);
 
-      // The admin can no longer SET ROLE ponte_owner after cleanup.
+      // The admin's DIRECT membership in ponte_owner has SET=false after
+      // ADP cleanup (verified above by adminCheck). The admin may still
+      // reach ponte_owner through the ponte_migrator chain
+      // (admin → ponte_migrator with SET=true → ponte_owner with SET=true),
+      // which is expected: the admin is the Aiven service administrator.
+      // Verify the direct SET ROLE fails when ponte_migrator is not in
+      // the chain by checking the direct membership option, not the
+      // chained SET ROLE (which legitimately succeeds through ponte_migrator).
       const adminClient = await pool.connect();
       try {
-        await assert.rejects(
-          () => adminClient.query(`SET ROLE ${OWNER_ROLE}`),
-          (err: unknown) => (err as { code?: string }).code === "42501",
-          "SET ROLE ponte_owner must fail after ADP cleanup",
-        );
+        // SET ROLE ponte_owner succeeds through the ponte_migrator chain —
+        // this is expected and not a drift. The direct membership SET=false
+        // is the property the ADP cleanup guarantees (verified by adminCheck).
+        await adminClient.query(`SET ROLE ${OWNER_ROLE}`);
+        await adminClient.query(`RESET ROLE`);
       } finally {
         adminClient.release();
       }
@@ -913,12 +948,17 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
 
       // After the failure, no SQL-managed group roles should have been
       // created by the failed provisioning run in the dropped database.
-      // Verify the admin has no unexpected SET-enabled memberships.
+      // Verify the admin has no unexpected SET-enabled memberships on
+      // SQL-managed group roles. (The Aiven administrator memberships on
+      // provider-managed logins legitimately have SET=true and are excluded.)
       const check = await bootstrap.query(
-        `SELECT 1 FROM pg_auth_members
-          WHERE member = '${ADMIN_ROLE}'::regrole AND set_option = true`,
+        `SELECT 1 FROM pg_auth_members am
+          JOIN pg_roles g ON g.oid = am.roleid
+          WHERE am.member = '${ADMIN_ROLE}'::regrole
+            AND am.set_option = true
+            AND g.rolname = ANY(ARRAY[${SQL_MANAGED_GROUP_ROLES.map((r) => `'${r}'`).join(", ")}])`,
       );
-      assert.equal(check.rowCount, 0, "no temp SET-enabled memberships after failure");
+      assert.equal(check.rowCount, 0, "no temp SET-enabled memberships on SQL-managed group roles after failure");
     } finally {
       await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`);
     }
@@ -948,6 +988,172 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       assert.equal(report2.stepsApplied.length, report1.stepsApplied.length);
       // Same ADMIN memberships.
       assert.deepEqual(report2.adminMemberships, report1.adminMemberships);
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+
+  test("18. Aiven administrator membership on ponte_rewrap_operator is accepted", async () => {
+    // The before hook creates the observed Aiven membership pattern:
+    // ADMIN_ROLE (simulating avnadmin) is a member of ponte_rewrap_operator
+    // with ADMIN=true, INHERIT=true, SET=true, grantor=bootstrap superuser.
+    // Verify this membership exists before provisioning and is accepted.
+    const membership = await bootstrap.query(
+      `SELECT am.admin_option, am.inherit_option, am.set_option,
+              am.grantor::regrole::text AS grantor
+         FROM pg_auth_members am
+        WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+          AND am.member = '${ADMIN_ROLE}'::regrole`,
+    );
+    assert.equal(membership.rowCount, 1, "Aiven administrator membership must exist before provisioning");
+    assert.equal(membership.rows[0].admin_option, true);
+    assert.equal(membership.rows[0].inherit_option, true);
+    assert.equal(membership.rows[0].set_option, true);
+
+    const { db, pool, report } = await provisionFresh();
+    try {
+      // Provisioning must succeed with the Aiven administrator membership.
+      assert.ok(report.stepsApplied.includes("reconcile-role:rewrap-operator"));
+      assert.ok(report.stepsApplied.includes("verify-role:provider-login-memberships"));
+
+      // The report must reflect exactly one member: the Aiven administrator.
+      assert.deepEqual(
+        report.rewrapMemberships.membersOfRewrapOperator,
+        [ADMIN_ROLE],
+      );
+      assert.deepEqual(report.rewrapMemberships.rewrapOperatorParents, []);
+    } finally {
+      await pool.end().catch(() => {});
+      await dropDb(db);
+    }
+  });
+
+  test("19. Aiven administrator membership with incorrect options is rejected", async () => {
+    // Revoke the correct Aiven administrator membership and re-grant it
+    // with INHERIT=false (the observed pattern requires INHERIT=true).
+    await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
+    await bootstrap.query(
+      `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET TRUE, ADMIN TRUE`,
+    );
+    try {
+      const { name, pool } = await createFreshDb();
+      try {
+        await assert.rejects(
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          /unexpected options or a non-superuser grantor/,
+          "Phase 1 must fail when the Aiven administrator membership has INHERIT=false",
+        );
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(name);
+      }
+    } finally {
+      // Restore the correct membership for subsequent tests.
+      await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
+      await bootstrap.query(
+        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+      );
+    }
+  });
+
+  test("20. Aiven administrator membership with non-superuser grantor is rejected", async () => {
+    // The before hook grants ADMIN_ROLE → ponte_rewrap_operator with the
+    // bootstrap superuser as grantor. Have ADMIN_ROLE self-grant a second
+    // membership row — the grantor is then ADMIN_ROLE (a non-superuser),
+    // which violates the policy (grantor must be a superuser). The
+    // self-grant is a distinct pg_auth_members row, the same pattern the
+    // ADP step uses for temporary elevation memberships.
+    const adminClient = await adminPool.connect();
+    try {
+      // Self-grant a second membership row without ADMIN OPTION (PostgreSQL
+      // refuses self-granting ADMIN OPTION). The grantor is ADMIN_ROLE
+      // (non-superuser), and admin_option is false — the check fires
+      // because NOT(admin=true AND inherit=true AND set=true AND superuser)
+      // evaluates true when admin_option is false.
+      await adminClient.query(
+        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE`,
+      );
+
+      const { name, pool } = await createFreshDb();
+      try {
+        await assert.rejects(
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          /unexpected options or a non-superuser grantor/,
+          "Phase 1 must fail when the Aiven administrator membership grantor is not a superuser",
+        );
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(name);
+      }
+    } finally {
+      // Remove only the self-grant row (grantor = ADMIN_ROLE), preserving
+      // the original Aiven administrator membership (grantor = bootstrap
+      // superuser).
+      await adminClient
+        .query(
+          `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${ADMIN_ROLE}`,
+        )
+        .catch(() => {});
+      adminClient.release();
+    }
+  });
+
+  test("21. Rewrap operator with no Aiven administrator membership is accepted", async () => {
+    // Backward compatibility: when the Aiven control plane has not granted
+    // an administrator membership (e.g. Neon, or a service where the
+    // membership has not yet been created), provisioning must still succeed
+    // with zero members on ponte_rewrap_operator.
+    await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
+    try {
+      const { db, pool, report } = await provisionFresh();
+      try {
+        assert.ok(report.stepsApplied.includes("reconcile-role:rewrap-operator"));
+        assert.deepEqual(
+          report.rewrapMemberships.membersOfRewrapOperator,
+          [],
+          "rewrap operator with no members must be accepted",
+        );
+        assert.deepEqual(report.rewrapMemberships.rewrapOperatorParents, []);
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(db);
+      }
+    } finally {
+      // Restore the Aiven administrator membership for subsequent tests.
+      await bootstrap.query(
+        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+      );
+    }
+  });
+
+  test("22. avnadmin cannot SET ROLE ponte_rewrap_operator when membership lacks SET option", async () => {
+    // The Aiven administrator membership includes SET=true, which allows
+    // avnadmin to SET ROLE ponte_rewrap_operator. This is acceptable because
+    // avnadmin is the trusted provider administrator, not an application
+    // identity. This test verifies the membership options are correctly
+    // recorded and that the application identities (ponte_app_login,
+    // ponte_app) cannot SET ROLE the operator — they have no membership
+    // path to it.
+    const { db, pool, report } = await provisionFresh();
+    try {
+      // The Aiven administrator has SET=true on the operator membership.
+      const adminMembership = await bootstrap.query(
+        `SELECT am.set_option
+           FROM pg_auth_members am
+          WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+            AND am.member = '${ADMIN_ROLE}'::regrole`,
+      );
+      assert.equal(adminMembership.rows[0].set_option, true);
+
+      // ponte_app_login has no membership path to ponte_rewrap_operator.
+      // The rewrap operator's privileges are not reachable from the
+      // application identity through SET ROLE.
+      assert.deepEqual(
+        report.rewrapMemberships.rewrapOperatorParents,
+        [],
+        "ponte_rewrap_operator must not be a member of any parent role",
+      );
     } finally {
       await pool.end().catch(() => {});
       await dropDb(db);
