@@ -733,6 +733,15 @@ export type ProvisioningOptions = {
   /** Grants `CREATE ON DATABASE`, needed only by the scratch-schema suite. */
   allowScratchSchemaCreates: boolean;
   database: string;
+  /**
+   * When true, the provisioner enforces the Aiven production identity:
+   * the non-superuser administrator performing the NOINHERIT reconciliation
+   * must be the Aiven service administrator (`avnadmin`). No arbitrary
+   * CREATEROLE administrator satisfies the Aiven-specific identity
+   * condition. When false (Neon superuser path), no identity check is
+   * applied.
+   */
+  aivenDirect?: boolean;
 };
 
 /**
@@ -746,7 +755,7 @@ export type ProvisioningOptions = {
 export function provisioningPlanPhase1(
   options: ProvisioningOptions,
 ): ProvisioningStep[] {
-  const { allowScratchSchemaCreates, database } = options;
+  const { allowScratchSchemaCreates, database, aivenDirect } = options;
 
   const steps: ProvisioningStep[] = [];
 
@@ -792,13 +801,23 @@ DO $$ BEGIN
 END $$;`,
   });
 
-  // (2b) Read-only verification of provider-login attributes. No ALTER ROLE
-  //      or RESET ROLE is issued against provider-managed identities — they
-  //      cannot be altered by a non-superuser CREATEROLE administrator (no
-  //      ADMIN OPTION). Instead, verify the catalogue state read-only and
-  //      fail closed on any unsafe attribute. All three must satisfy:
+  // (2b) Read-only verification of provider-login attributes. Provider-managed
+  //      logins (ponte_app_login, ponte_migrator, ponte_rewrap_operator) are
+  //      created by the provider and PONTE does not alter their login-related
+  //      attributes (LOGIN, SUPERUSER, CREATEDB, CREATEROLE, REPLICATION,
+  //      BYPASSRLS) — they cannot be altered by a non-superuser CREATEROLE
+  //      administrator (no ADMIN OPTION on those roles from the provisioner).
+  //      Instead, verify the catalogue state read-only and fail closed on any
+  //      unsafe attribute. All three must satisfy:
   //      LOGIN=true, SUPERUSER=false, CREATEDB=false, CREATEROLE=false,
   //      REPLICATION=false, BYPASSRLS=false.
+  //
+  //      Narrow exception: `ponte_rewrap_operator` NOINHERIT is established
+  //      by the provisioner (step 2d below) after validating the required
+  //      authority (CREATEROLE + ADMIN OPTION, or superuser, or avnadmin
+  //      identity in aiven-direct mode). NOINHERIT is the ONLY attribute
+  //      PONTE alters on any provider-managed login; no other provider-managed
+  //      login attribute is changed.
   steps.push({
     id: "verify-role:provider-login-attributes",
     sql: `
@@ -825,14 +844,18 @@ END $$;`,
   });
 
   // (2c) Read-only verification of `pg_db_role_setting` for each provider
-  //      login. PONTE deliberately does not ALTER provider-managed logins —
-  //      even though the Aiven service administrator holds ADMIN OPTION on
-  //      them (observed membership: grantor=postgres, ADMIN=true,
-  //      INHERIT=true, SET=true) — because provider-managed identities must
-  //      be reconciled through the provider control plane, not by SQL.
-  //      Instead, inspect the catalogue for role-specific default `role=`
-  //      settings. An unsafe default role setting fails closed; an unrelated
-  //      safe setting (e.g. `search_path`) does not.
+  //      login. PONTE does not alter provider-managed login attributes
+  //      (LOGIN, SUPERUSER, CREATEDB, CREATEROLE, REPLICATION, BYPASSRLS) —
+  //      the only exception is the narrow NOINHERIT reconciliation for
+  //      `ponte_rewrap_operator` (step 2d), which is established after
+  //      validating the required authority. Even though the Aiven service
+  //      administrator holds ADMIN OPTION on provider logins (observed
+  //      membership: grantor=postgres, ADMIN=true, INHERIT=true, SET=true),
+  //      provider-managed identities must be reconciled through the provider
+  //      control plane, not by SQL. Instead, inspect the catalogue for
+  //      role-specific default `role=` settings. An unsafe default role
+  //      setting fails closed; an unrelated safe setting (e.g. `search_path`)
+  //      does not.
   steps.push({
     id: "verify-role:provider-login-db-role-setting",
     sql: `
@@ -872,15 +895,23 @@ END $$;`,
   //      holds ADMIN OPTION, and INHERIT/NOINHERIT is an ALTER ROLE
   //      attribute.
   //
+  //      When `aivenDirect` is true, the non-superuser provisioner must
+  //      be the Aiven service administrator (`avnadmin`) — no arbitrary
+  //      CREATEROLE administrator satisfies the Aiven-specific identity
+  //      condition. The Neon superuser provisioning path (aivenDirect
+  //      false/absent) bypasses the identity check entirely.
+  //
   //      The step: (1) confirms `ponte_rewrap_operator` exists, (2) confirms
   //      it is not SUPERUSER or REPLICATION, (3) confirms the connected
   //      administrator has CREATEROLE (or is a superuser), (4) confirms the
   //      administrator has ADMIN OPTION on `ponte_rewrap_operator` (or is
-  //      a superuser), (5) executes `ALTER ROLE ponte_rewrap_operator
-  //      NOINHERIT`, and (6) reads the catalog back to verify
-  //      `rolinherit=false`. It fails closed if any check fails or the
-  //      ALTER does not take effect. Only NOINHERIT is altered — never
-  //      LOGIN, SUPERUSER, CREATEDB, CREATEROLE, REPLICATION, or BYPASSRLS.
+  //      a superuser), (5) when `aivenDirect`, confirms the non-superuser
+  //      provisioner is `avnadmin`, (6) executes `ALTER ROLE
+  //      ponte_rewrap_operator NOINHERIT`, and (7) reads the catalog back
+  //      to verify `rolinherit=false`. It fails closed if any check fails
+  //      or the ALTER does not take effect. Only NOINHERIT is altered —
+  //      never LOGIN, SUPERUSER, CREATEDB, CREATEROLE, REPLICATION, or
+  //      BYPASSRLS.
   steps.push({
     id: "establish-role:rewrap-operator-noinherit",
     sql: `
@@ -923,12 +954,23 @@ DO $$\nDECLARE\n  is_superuser boolean;\nBEGIN\n  -- (1) Confirm ponte_rewrap_op
       RAISE EXCEPTION
         'connected administrator has no ADMIN OPTION on ponte_rewrap_operator; cannot establish NOINHERIT';
     END IF;
+    ${
+      aivenDirect
+        ? `-- (5) Aiven-direct mode: the non-superuser provisioner must be
+    --      the Aiven service administrator (avnadmin). No other CREATEROLE
+    --      administrator satisfies the Aiven-specific identity condition.
+    IF current_user <> '${AIVEN_ADMIN_ROLE}' THEN
+      RAISE EXCEPTION
+        'Aiven-direct NOINHERIT reconciliation requires the avnadmin provisioning identity; connected as %', current_user;
+    END IF;`
+        : `-- (5) Neon superuser path: no Aiven identity check required.`
+    }
   END IF;
 
-  -- (5) Establish NOINHERIT. Only NOINHERIT is set — no other attribute.
+  -- (6) Establish NOINHERIT. Only NOINHERIT is set — no other attribute.
   ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT;
 
-  -- (6) Read the catalog back and verify rolinherit=false.
+  -- (7) Read the catalog back and verify rolinherit=false.
   IF EXISTS (
     SELECT 1 FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}' AND rolinherit
   ) THEN
@@ -3021,7 +3063,7 @@ function arrayLiteral(values: readonly string[]): string {
  */
 export async function provisionDatabasePhase1(
   pool: Pool,
-  options: { allowScratchSchemaCreates: boolean; database?: string },
+  options: { allowScratchSchemaCreates: boolean; database?: string; aivenDirect?: boolean },
 ): Promise<ProvisioningReport> {
   const db = await pool.connect();
   try {
@@ -3029,6 +3071,7 @@ export async function provisionDatabasePhase1(
     return await applyProvisioningPhase1(db, {
       allowScratchSchemaCreates: options.allowScratchSchemaCreates,
       database,
+      aivenDirect: options.aivenDirect,
     });
   } finally {
     db.release();
@@ -3067,6 +3110,7 @@ export async function provisionDatabase(
     allowScratchSchemaCreates: boolean;
     database?: string;
     phase?: ProvisioningPhase;
+    aivenDirect?: boolean;
   },
 ): Promise<ProvisioningReport> {
   const phase = options.phase ?? "all";

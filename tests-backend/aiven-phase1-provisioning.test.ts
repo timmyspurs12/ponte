@@ -257,13 +257,68 @@ before(async () => {
     await bootstrap
       .query(`REVOKE ${role} FROM ${ADMIN_ROLE}`)
       .catch(() => {});
-    // Grant via the `postgres` superuser so the grantor is recorded as
-    // postgres, matching the observed Aiven membership exactly.
-    await bootstrap.query(`SET ROLE postgres`);
-    await bootstrap.query(
-      `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+  }
+  // Grant via the `postgres` superuser so the grantor is recorded as
+  // postgres, matching the observed Aiven membership exactly. SET ROLE
+  // state is session-scoped, so the SET ROLE / GRANT / RESET ROLE
+  // sequence MUST run on a single pinned client — using the Pool's
+  // .query() for each statement may route to different clients and
+  // the GRANT would execute as the pool user (ponte in CI) instead
+  // of postgres, producing a grantor=ponte row that fails the
+  // grantor policy check.
+  const grantorClient = await bootstrap.connect();
+  try {
+    await grantorClient.query(`SET ROLE postgres`);
+    for (const role of providerLogins) {
+      await grantorClient.query(
+        `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+      );
+    }
+  } finally {
+    await grantorClient.query(`RESET ROLE`);
+    grantorClient.release();
+  }
+
+  // Explicit fixture assertion: verify the exact membership row the
+  // production policy expects for every provider-managed login —
+  // member=avnadmin, grantor=postgres, ADMIN=true, INHERIT=true,
+  // SET=true, and grantor.rolsuper=true. Do not assume the GRANT
+  // produced the right grantor without checking.
+  for (const role of providerLogins) {
+    const fixtureRow = await bootstrap.query(
+      `SELECT am.member::regrole::text AS member,
+              am.roleid::regrole::text AS granted_role,
+              g.rolname AS grantor,
+              g.rolsuper AS grantor_superuser,
+              am.admin_option,
+              am.inherit_option,
+              am.set_option
+         FROM pg_auth_members am
+         JOIN pg_roles g ON g.oid = am.grantor
+        WHERE am.roleid = '${role}'::regrole
+          AND am.member = '${ADMIN_ROLE}'::regrole`,
     );
-    await bootstrap.query(`RESET ROLE`);
+    assert.equal(
+      fixtureRow.rowCount,
+      1,
+      `fixture must have exactly one ${ADMIN_ROLE}→${role} membership row`,
+    );
+    const row = fixtureRow.rows[0] as {
+      member: string;
+      granted_role: string;
+      grantor: string;
+      grantor_superuser: boolean;
+      admin_option: boolean;
+      inherit_option: boolean;
+      set_option: boolean;
+    };
+    assert.equal(row.member, ADMIN_ROLE, `member must be ${ADMIN_ROLE}`);
+    assert.equal(row.granted_role, role, `granted_role must be ${role}`);
+    assert.equal(row.grantor, AIVEN_GRANTOR_ROLE, `grantor must be ${AIVEN_GRANTOR_ROLE}`);
+    assert.equal(row.grantor_superuser, true, `grantor ${AIVEN_GRANTOR_ROLE} must be a superuser`);
+    assert.equal(row.admin_option, true, `admin_option must be true`);
+    assert.equal(row.inherit_option, true, `inherit_option must be true`);
+    assert.equal(row.set_option, true, `set_option must be true`);
   }
 
   // Drop unexpected_member if possible (used by failure-injection tests).
@@ -465,7 +520,7 @@ async function restoreProviderLogin(role: string, attrs: string): Promise<void> 
   }
 }
 
-/** Creates a fresh DB, runs Phase 1 as the non-superuser admin, returns the report. */
+/** Creates a fresh DB, runs Phase 1 as the non-superuser Aiven admin, returns the report. */
 async function provisionFresh(): Promise<{
   db: string;
   pool: Pool;
@@ -475,6 +530,7 @@ async function provisionFresh(): Promise<{
   try {
     const report = await provisionDatabasePhase1(fresh.pool, {
       allowScratchSchemaCreates: false,
+      aivenDirect: true,
     });
     return { db: fresh.name, pool: fresh.pool, report };
   } catch (e) {
@@ -510,6 +566,7 @@ async function provisionFreshAsSuperuser(): Promise<{
   try {
     const report = await provisionDatabasePhase1(superPool, {
       allowScratchSchemaCreates: false,
+      aivenDirect: false,
     });
     return { db: name, pool: superPool, report };
   } catch (e) {
@@ -647,7 +704,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       await hideProviderRole(APP_LOGIN_ROLE);
 
       await assert.rejects(
-        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
         /ponte_app_login/,
         "Phase 1 must fail with a clear error when ponte_app_login is missing",
       );
@@ -668,7 +725,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       await hideProviderRole(MIGRATOR_ROLE);
 
       await assert.rejects(
-        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
         /ponte_migrator/,
         "Phase 1 must fail with a clear error when ponte_migrator is missing",
       );
@@ -688,7 +745,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       await hideProviderRole(REWRAP_OPERATOR_ROLE);
 
       await assert.rejects(
-        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
         /ponte_rewrap_operator/,
         "Phase 1 must fail with a clear error when ponte_rewrap_operator is missing",
       );
@@ -707,6 +764,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     const steps = provisioningPlanPhase1({
       allowScratchSchemaCreates: false,
       database: "probe",
+      aivenDirect: true,
     });
     for (const role of providerLogins) {
       const createStep = steps.find((s) => s.id === `create-role:${role}`);
@@ -732,7 +790,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       const { name, pool } = await createFreshDb();
       try {
         await assert.rejects(
-          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
           /unsafe attributes/i,
           "Phase 1 must fail closed when a provider login has SUPERUSER",
         );
@@ -809,7 +867,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       );
 
       await assert.rejects(
-        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
         /unexpected members/,
         "Phase 1 must fail closed when ponte_rewrap_operator has a non-admin member",
       );
@@ -856,7 +914,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       );
 
       await assert.rejects(
-        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+        () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
         /ADMIN-only membership/i,
         "Phase 1 must fail closed on unexpected ADMIN-only membership",
       );
@@ -872,6 +930,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     const steps = provisioningPlanPhase1({
       allowScratchSchemaCreates: false,
       database: "probe",
+      aivenDirect: true,
     });
     // ALTER ROLE for ponte_owner must not include NOSUPERUSER or NOBYPASSRLS.
     const ownerAlter = steps.find((s) => s.id === "alter-role:owner");
@@ -1033,7 +1092,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       const { name, pool } = await createFreshDb();
       try {
         await assert.rejects(
-          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
           /unsafe attributes/i,
         );
       } finally {
@@ -1067,10 +1126,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       // First run.
       const report1 = await provisionDatabasePhase1(pool, {
         allowScratchSchemaCreates: false,
+        aivenDirect: true,
       });
       // Second run — must succeed and produce the same steps.
       const report2 = await provisionDatabasePhase1(pool, {
         allowScratchSchemaCreates: false,
+        aivenDirect: true,
       });
       assert.equal(report2.phase, "phase1");
       assertGroupRolesHardened(report2);
@@ -1135,7 +1196,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       const { name, pool } = await createFreshDb();
       try {
         await assert.rejects(
-          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
           /unexpected options or an unexpected grantor/,
           "Phase 1 must fail when the Aiven administrator membership has INHERIT=false",
         );
@@ -1173,7 +1234,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       const { name, pool } = await createFreshDb();
       try {
         await assert.rejects(
-          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
           /unexpected options or an unexpected grantor/,
           "Phase 1 must fail when the Aiven administrator membership grantor is not a superuser",
         );
@@ -1285,11 +1346,54 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // NOINHERIT and leave the role with INHERIT=true.
     //
     // The before hook grants ADMIN OPTION on ponte_rewrap_operator to
-    // ADMIN_ROLE. Revoke it (via the postgres grantor) so the non-superuser
-    // admin has CREATEROLE but no ADMIN OPTION on the role.
-    await bootstrap.query(
-      `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY postgres`,
+    // ADMIN_ROLE with grantor=postgres. Revoke it (via the postgres
+    // grantor) so the non-superuser admin has CREATEROLE but no ADMIN
+    // OPTION on the role.
+    //
+    // Inspect ALL membership rows for avnadmin on ponte_rewrap_operator
+    // (including grantors and options) before and after the REVOKE, so
+    // the test proves the ADMIN OPTION row is genuinely absent.
+    // Snapshot all membership rows before the revoke.
+    const beforeRows = await bootstrap.query(
+      `SELECT am.member::regrole::text AS member,
+              am.roleid::regrole::text AS granted_role,
+              g.rolname AS grantor,
+              am.admin_option,
+              am.inherit_option,
+              am.set_option
+         FROM pg_auth_members am
+         JOIN pg_roles g ON g.oid = am.grantor
+        WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+          AND am.member = '${ADMIN_ROLE}'::regrole`,
     );
+    assert.ok(
+      beforeRows.rows.length > 0,
+      "precondition: avnadmin must have a membership row on ponte_rewrap_operator",
+    );
+    assert.ok(
+      beforeRows.rows.some((r) => (r as { admin_option: boolean }).admin_option),
+      "precondition: avnadmin must have an ADMIN OPTION row",
+    );
+
+    // Revoke the ADMIN OPTION membership using a pinned client and the
+    // correct grantor. Do NOT silently suppress the REVOKE failure —
+    // if it fails, the test must fail so the fixture state is never
+    // left inconsistent.
+    //
+    // NOTE: bootstrap pool has max:1, so the pinned client holds the only
+    // connection. Release it BEFORE running assertion queries on the
+    // pool, or those queries block forever.
+    {
+      const revokeClient = await bootstrap.connect();
+      try {
+        await revokeClient.query(
+          `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
+        );
+      } finally {
+        revokeClient.release();
+      }
+    }
+
     // Confirm the revoke took effect: no ADMIN OPTION row remains.
     const stillAdmin = await bootstrap.query(
       `SELECT am.admin_option
@@ -1303,6 +1407,19 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       0,
       "ADMIN OPTION must be revoked before the negative test",
     );
+    // Also confirm NO membership row remains for avnadmin on
+    // ponte_rewrap_operator (the REVOKE removes the entire row).
+    const anyRow = await bootstrap.query(
+      `SELECT 1 FROM pg_auth_members am
+        WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+          AND am.member = '${ADMIN_ROLE}'::regrole`,
+    );
+    assert.equal(
+      anyRow.rowCount,
+      0,
+      "avnadmin must have no membership row on ponte_rewrap_operator after the revoke",
+    );
+
     // Ensure ponte_rewrap_operator is INHERIT=true so the negative test
     // can verify the ALTER never ran (the role must stay INHERIT=true).
     await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
@@ -1310,7 +1427,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       const { name, pool } = await createFreshDb();
       try {
         await assert.rejects(
-          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false, aivenDirect: true }),
           /ADMIN OPTION on ponte_rewrap_operator; cannot establish NOINHERIT/,
           "Phase 1 must fail when the administrator has no ADMIN OPTION for NOINHERIT reconciliation",
         );
@@ -1331,12 +1448,45 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       // Restore the ADMIN OPTION membership via the postgres grantor so
       // subsequent tests (and the after-hook cleanup) see the expected
-      // fixture state.
-      await bootstrap.query(`SET ROLE postgres`);
-      await bootstrap.query(
-        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+      // fixture state. Use a pinned client for SET ROLE / GRANT / RESET,
+      // then release it before the verification query (max:1 pool).
+      {
+        const restoreClient = await bootstrap.connect();
+        try {
+          await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
+          await restoreClient.query(
+            `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+          );
+        } finally {
+          await restoreClient.query(`RESET ROLE`);
+          restoreClient.release();
+        }
+      }
+      // Verify the restore succeeded.
+      const restored = await bootstrap.query(
+        `SELECT am.admin_option, am.inherit_option, am.set_option, g.rolname AS grantor, g.rolsuper AS grantor_super
+           FROM pg_auth_members am
+           JOIN pg_roles g ON g.oid = am.grantor
+          WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+            AND am.member = '${ADMIN_ROLE}'::regrole`,
       );
-      await bootstrap.query(`RESET ROLE`);
+      assert.equal(
+        restored.rowCount,
+        1,
+        "ADMIN OPTION membership must be restored after test 23",
+      );
+      const r = restored.rows[0] as {
+        admin_option: boolean;
+        inherit_option: boolean;
+        set_option: boolean;
+        grantor: string;
+        grantor_super: boolean;
+      };
+      assert.equal(r.admin_option, true, "restored admin_option must be true");
+      assert.equal(r.inherit_option, true, "restored inherit_option must be true");
+      assert.equal(r.set_option, true, "restored set_option must be true");
+      assert.equal(r.grantor, AIVEN_GRANTOR_ROLE, "restored grantor must be postgres");
+      assert.equal(r.grantor_super, true, "restored grantor must be a superuser");
     }
   });
 
@@ -1348,16 +1498,88 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // no ADMIN OPTION on the role. This complements test 23, which verifies
     // that a non-superuser without ADMIN OPTION fails closed.
     //
-    // Revoke the admin's ADMIN OPTION on ponte_rewrap_operator and set
-    // the role to INHERIT=true, then provision as the bootstrap superuser.
-    await bootstrap.query(
-      `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY postgres`,
+    // This test has its own explicit setup assertions — it must not assume
+    // test 23 left the fixture in the correct state.
+
+    // (A) Assert the bootstrap connection is a superuser (the Neon
+    //     provisioning path).
+    const bootstrapIsSuperuser = await bootstrap.query(
+      `SELECT rolsuper FROM pg_roles WHERE rolname = current_user`,
     );
+    assert.equal(
+      bootstrapIsSuperuser.rows[0].rolsuper,
+      true,
+      "bootstrap connection must be a superuser for this test",
+    );
+
+    // (B) Assert the avnadmin membership on ponte_rewrap_operator exists
+    //     with the expected options and grantor before we revoke it.
+    const membership = await bootstrap.query(
+      `SELECT am.admin_option, am.inherit_option, am.set_option,
+              g.rolname AS grantor, g.rolsuper AS grantor_super
+         FROM pg_auth_members am
+         JOIN pg_roles g ON g.oid = am.grantor
+        WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+          AND am.member = '${ADMIN_ROLE}'::regrole`,
+    );
+    assert.equal(
+      membership.rowCount,
+      1,
+      "precondition: avnadmin must have exactly one membership row on ponte_rewrap_operator",
+    );
+    const m = membership.rows[0] as {
+      admin_option: boolean;
+      inherit_option: boolean;
+      set_option: boolean;
+      grantor: string;
+      grantor_super: boolean;
+    };
+    assert.equal(m.admin_option, true, "precondition: ADMIN OPTION must be present");
+    assert.equal(m.inherit_option, true, "precondition: INHERIT must be true");
+    assert.equal(m.set_option, true, "precondition: SET must be true");
+    assert.equal(m.grantor, AIVEN_GRANTOR_ROLE, "precondition: grantor must be postgres");
+    assert.equal(m.grantor_super, true, "precondition: grantor must be a superuser");
+
+    // (C) Revoke the admin's ADMIN OPTION on ponte_rewrap_operator using
+    //     a pinned client and the correct grantor. Do NOT silently
+    //     suppress the REVOKE failure.
+    const revokeClient = await bootstrap.connect();
+    try {
+      await revokeClient.query(
+        `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
+      );
+    } finally {
+      revokeClient.release();
+    }
+    // Confirm the revoke took effect.
+    const afterRevoke = await bootstrap.query(
+      `SELECT 1 FROM pg_auth_members am
+        WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+          AND am.member = '${ADMIN_ROLE}'::regrole`,
+    );
+    assert.equal(
+      afterRevoke.rowCount,
+      0,
+      "avnadmin must have no membership row on ponte_rewrap_operator after revoke",
+    );
+
+    // (D) Set ponte_rewrap_operator to INHERIT=true so the test can
+    //     verify the ALTER actually changed it.
     await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
-    // The superuser provisioner sees avnadmin as an unexpected member on
-    // SQL-managed group roles (where current_user is the superuser, not
-    // avnadmin). Revoke the test admin's ADMIN OPTION on group roles so
-    // the superuser provisioning does not fail on unexpected members.
+    const inheritBefore = await bootstrap.query(
+      `SELECT rolinherit FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'`,
+    );
+    assert.equal(
+      inheritBefore.rows[0].rolinherit,
+      true,
+      "ponte_rewrap_operator must be INHERIT=true before superuser provisioning",
+    );
+
+    // (E) The superuser provisioner sees avnadmin as an unexpected member
+    //     on SQL-managed group roles (where current_user is the superuser,
+    //     not avnadmin). Revoke the test admin's ADMIN OPTION on group
+    //     roles so the superuser provisioning does not fail on unexpected
+    //     members.
     for (const role of SQL_MANAGED_GROUP_ROLES) {
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
@@ -1385,12 +1607,41 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       }
     } finally {
       await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
-      // Restore the ADMIN OPTION membership via the postgres grantor.
-      await bootstrap.query(`SET ROLE postgres`);
-      await bootstrap.query(
-        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+      // Restore the ADMIN OPTION membership via the postgres grantor using
+      // a pinned client for SET ROLE / GRANT / RESET.
+      const restoreClient = await bootstrap.connect();
+      try {
+        await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
+        await restoreClient.query(
+          `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+        );
+      } finally {
+        await restoreClient.query(`RESET ROLE`);
+        restoreClient.release();
+      }
+      // Verify the restore succeeded.
+      const restored = await bootstrap.query(
+        `SELECT am.admin_option, am.inherit_option, am.set_option, g.rolname AS grantor
+           FROM pg_auth_members am
+           JOIN pg_roles g ON g.oid = am.grantor
+          WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+            AND am.member = '${ADMIN_ROLE}'::regrole`,
       );
-      await bootstrap.query(`RESET ROLE`);
+      assert.equal(
+        restored.rowCount,
+        1,
+        "ADMIN OPTION membership must be restored after test 24",
+      );
+      const rr = restored.rows[0] as {
+        admin_option: boolean;
+        inherit_option: boolean;
+        set_option: boolean;
+        grantor: string;
+      };
+      assert.equal(rr.admin_option, true, "restored admin_option must be true");
+      assert.equal(rr.inherit_option, true, "restored inherit_option must be true");
+      assert.equal(rr.set_option, true, "restored set_option must be true");
+      assert.equal(rr.grantor, AIVEN_GRANTOR_ROLE, "restored grantor must be postgres");
       // Restore the test admin's ADMIN OPTION on SQL-managed group roles.
       for (const role of SQL_MANAGED_GROUP_ROLES) {
         await bootstrap
