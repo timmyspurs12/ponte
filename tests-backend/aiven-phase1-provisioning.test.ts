@@ -42,6 +42,7 @@ import { safePool } from "./helpers/safe-pool";
 import {
   applyProvisioningPhase1,
   provisionDatabasePhase1,
+  provisionDatabasePhase2,
   provisioningPlanPhase1,
   readProvisioningReport,
   APP_ROLE,
@@ -457,6 +458,15 @@ after(async () => {
     // superuser) connection to restore the approved membership graph,
     // CONNECT grants, and schema ownership.
     await provisionDatabasePhase1(bootstrap, {
+      allowScratchSchemaCreates: true,
+    }).catch(() => {});
+
+    // Restore Phase 2 object privileges. The before hook's DROP OWNED
+    // BY revoked all privileges for the provider login roles (including
+    // Phase 2 function EXECUTE grants). Phase 1 only restores CONNECT
+    // and memberships — Phase 2 must be re-run to restore the approved
+    // object-privilege matrix that subsequent backend tests depend on.
+    await provisionDatabasePhase2(bootstrap, {
       allowScratchSchemaCreates: true,
     }).catch(() => {});
 
