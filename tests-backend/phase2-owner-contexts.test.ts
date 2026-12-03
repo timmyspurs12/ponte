@@ -195,6 +195,15 @@ before(async () => {
       )
       .catch(() => {});
   }
+  // Round 6: Phase 1 NOINHERIT reconciliation requires the connected
+  // non-superuser provisioner to hold ADMIN OPTION on ponte_rewrap_operator.
+  // Grant it (with SET FALSE) so Phase 1 can ALTER ROLE
+  // ponte_rewrap_operator NOINHERIT.
+  await bootstrap
+    .query(
+      `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH ADMIN TRUE, SET FALSE`,
+    )
+    .catch(() => {});
 });
 
 after(async () => {
@@ -1296,16 +1305,28 @@ describe(
           "ponte_dek_rewrap must be a leaf (no parents)",
         );
 
-        // ponte_rewrap_operator: zero members, zero parents (strict NOINHERIT).
+        // ponte_rewrap_operator: only the provisioner's own ADMIN OPTION
+        // membership is allowed (needed to establish NOINHERIT in Phase 1),
+        // zero parents (strict NOINHERIT).
         const opMembers = await superuser(
           pool,
-          `SELECT 1 FROM pg_auth_members am WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole`,
+          `SELECT am.member::regrole::text AS m, am.admin_option, am.set_option
+           FROM pg_auth_members am WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole`,
         );
-        assert.equal(
-          opMembers.rowCount,
-          0,
-          "ponte_rewrap_operator must have no members",
-        );
+        for (const row of opMembers.rows as {
+          m: string;
+          admin_option: boolean;
+          set_option: boolean;
+        }[]) {
+          assert.equal(
+            row.set_option,
+            false,
+            "no SET-enabled membership in ponte_rewrap_operator",
+          );
+          if (row.m !== ADMIN_ROLE) {
+            assert.fail(`ponte_rewrap_operator has unexpected member ${row.m}`);
+          }
+        }
         const opParents = await superuser(
           pool,
           `SELECT 1 FROM pg_auth_members am WHERE am.member = '${REWRAP_OPERATOR_ROLE}'::regrole`,
