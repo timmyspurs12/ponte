@@ -252,6 +252,19 @@ before(async () => {
     await bootstrap.query(`CREATE ROLE postgres SUPERUSER LOGIN`);
     createdPostgresGrantor = true;
   }
+  // The grantor recorded in pg_auth_members is the OWNER of the granted
+  // role, not the GRANT executor. In CI the provider login roles are
+  // created by the bootstrap superuser (`ponte`), so their owner is
+  // `ponte` — even a GRANT executed via SET ROLE postgres records
+  // grantor=ponte. To match the production Aiven grantor identity
+  // (grantor=postgres), ALTER each provider login role to be owned by
+  // `postgres` before granting. The after hook restores ownership to
+  // the bootstrap user before dropping `postgres`.
+  for (const role of providerLogins) {
+    await bootstrap
+      .query(`ALTER ROLE ${role} OWNER TO postgres`)
+      .catch(() => {});
+  }
   for (const role of providerLogins) {
     // Revoke any stale membership first (idempotent setup).
     await bootstrap
@@ -378,6 +391,16 @@ after(async () => {
     // created it (CI bootstrap superuser is `ponte`). Do NOT drop it when
     // it pre-existed (e.g. local PG 18 bootstrap user is `postgres`).
     if (createdPostgresGrantor) {
+      // Restore provider login role ownership to the bootstrap user
+      // before dropping `postgres` — PostgreSQL records the grantor in
+      // pg_auth_members as the role OWNER, and the before hook ALTERed
+      // the provider logins to be owned by `postgres`.
+      const bootstrapUser = new URL(bootstrapUrl!).username || "postgres";
+      for (const role of providerLogins) {
+        await bootstrap
+          .query(`ALTER ROLE ${role} OWNER TO ${bootstrapUser}`)
+          .catch(() => {});
+      }
       try {
         await bootstrap.query(`DROP ROLE IF EXISTS postgres`);
       } catch {
