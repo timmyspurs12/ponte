@@ -246,12 +246,14 @@ before(async () => {
   // role, not the GRANT executor. In CI the provider login roles are
   // created by the bootstrap superuser (`ponte`), so their owner is
   // `ponte` — even a GRANT executed via SET ROLE postgres records
-  // grantor=ponte. To match the production Aiven grantor identity
-  // (grantor=postgres), create the provider login roles AS `postgres`
-  // (via SET ROLE postgres on a pinned client), making postgres the
-  // owner. The after hook's DROP ROLE postgres will fail silently if
-  // the provider login roles are still owned by it; the roles remain
-  // functional and Phase 1 provisioning restores the membership graph.
+  // grantor=ponte. ALTER ROLE OWNER TO is unsupported in this PG
+  // build, so we DROP OWNED BY + DROP ROLE + CREATE ROLE as `postgres`
+  // to make postgres the owner, producing grantor=postgres.
+  //
+  // DROP OWNED BY only clears the CURRENT database. DROP ROLE checks
+  // ALL databases in the cluster for shdepends, so we must run DROP
+  // OWNED BY on every database before DROP ROLE. The after hook
+  // restores the roles as the bootstrap user before dropping `postgres`.
   //
   // In local runs the bootstrap superuser IS `postgres`, so SET ROLE
   // postgres is a no-op and the owner is already postgres.
@@ -262,24 +264,52 @@ before(async () => {
   const grantorClient = await bootstrap.connect();
   try {
     await grantorClient.query(`SET ROLE postgres`);
-    // Create or reset provider login roles as `postgres` (owner=postgres).
-    for (const [role, attrs] of providerLoginSpecs) {
-      const exists = await grantorClient
-        .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
-        .then((r) => (r.rowCount ?? 0) > 0)
-        .catch(() => false);
-      if (exists) {
-        await grantorClient
-          .query(`ALTER ROLE ${role} ${attrs}`)
-          .catch(() => {});
-      } else {
-        await grantorClient.query(`CREATE ROLE ${role} ${attrs}`);
+    // DROP OWNED BY only clears the CURRENT database. DROP ROLE checks
+    // ALL databases in the cluster for shdepends, so connect to each
+    // database and run DROP OWNED BY there before DROP ROLE. The
+    // `bootstrap` pool has max:1 (grantorClient holds its connection),
+    // so a separate pool per database is required — the database is
+    // determined by the connection string, not by the query.
+    const dbList = await grantorClient
+      .query(
+        `SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname`,
+      )
+      .then((r) => r.rows.map((row) => row.datname as string))
+      .catch(() => []);
+    const bootstrapUrlObj = new URL(bootstrapUrl!);
+    for (const db of dbList) {
+      const dbUrl = new URL(bootstrapUrlObj.toString());
+      dbUrl.pathname = `/${db}`;
+      const dbPool = safePool({ connectionString: dbUrl.toString(), max: 1 });
+      try {
+        const dbClient = await dbPool.connect();
+        try {
+          await dbClient.query(`SET ROLE postgres`);
+          for (const role of providerLogins) {
+            await dbClient
+              .query(`DROP OWNED BY ${role}`)
+              .catch(() => {});
+          }
+        } finally {
+          await dbClient.query(`RESET ROLE`).catch(() => {});
+          dbClient.release();
+        }
+      } finally {
+        await dbPool.end().catch(() => {});
       }
     }
-    // Revoke any stale membership first (idempotent setup).
+    // Drop and recreate provider login roles as `postgres` (owner=postgres).
+    for (const [role, attrs] of providerLoginSpecs) {
+      await grantorClient
+        .query(`DROP ROLE IF EXISTS ${role}`)
+        .catch(() => {});
+      await grantorClient.query(`CREATE ROLE ${role} ${attrs}`);
+    }
+    // Re-grant CONNECT on the database to provider logins (DROP OWNED
+    // BY revoked it). Needed by other backend tests.
     for (const role of providerLogins) {
       await grantorClient
-        .query(`REVOKE ${role} FROM ${ADMIN_ROLE}`)
+        .query(`GRANT CONNECT ON DATABASE ${dbname} TO ${role}`)
         .catch(() => {});
     }
     // Grant via the `postgres` superuser (owner) so the grantor is
@@ -392,17 +422,30 @@ after(async () => {
     // Drop the test-created `postgres` grantor superuser if this suite
     // created it (CI bootstrap superuser is `ponte`). Do NOT drop it when
     // it pre-existed (e.g. local PG 18 bootstrap user is `postgres`).
-    // The provider login roles are owned by `postgres` (created via
-    // SET ROLE postgres in the before hook), so DROP ROLE may fail if
-    // they still reference it — that is expected and harmless. The roles
-    // remain functional and Phase 1 provisioning below restores the
-    // membership graph.
+    // The provider login roles were DROP OWNED BY + recreated as
+    // `postgres` in the before hook, so they are owned by `postgres`.
+    // Restore them as the bootstrap user first so DROP ROLE postgres
+    // can succeed and the shared CI database returns to its normal state.
     if (createdPostgresGrantor) {
+      const bootstrapUser = new URL(bootstrapUrl!).username || "postgres";
+      for (const [role, attrs] of providerLoginSpecs) {
+        // DROP OWNED BY clears all privileges and memberships, then
+        // DROP ROLE + CREATE ROLE as the bootstrap user restores the
+        // original owner. CONNECT is re-granted by Phase 1 below.
+        await bootstrap
+          .query(`DROP OWNED BY ${role}`)
+          .catch(() => {});
+        await bootstrap
+          .query(`DROP ROLE IF EXISTS ${role}`)
+          .catch(() => {});
+        await bootstrap
+          .query(`CREATE ROLE ${role} ${attrs}`)
+          .catch(() => {});
+      }
       try {
         await bootstrap.query(`DROP ROLE IF EXISTS postgres`);
       } catch {
-        // Ignore — dependencies (provider login role ownership) may
-        // prevent the drop. The roles remain functional.
+        // Ignore — dependencies may still prevent the drop.
       }
     }
 
