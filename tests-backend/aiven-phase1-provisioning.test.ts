@@ -255,18 +255,25 @@ before(async () => {
   //
   // ALTER ROLE OWNER TO is unsupported in this PG build (42601 syntax
   // error near OWNER), so we cannot change role ownership. Instead, we
-  // use PostgreSQL 18's GRANTED BY clause, which explicitly records
-  // the grantor in pg_auth_members. The GRANTED BY grantor must have
-  // ADMIN OPTION on the target role (unless it is the bootstrap
-  // superuser), so we first grant ADMIN OPTION on each provider login
-  // to `postgres`, then grant the membership with GRANTED BY postgres.
+  // use PostgreSQL's GRANTED BY clause, which explicitly records the
+  // grantor in pg_auth_members. The GRANTED BY grantor must have ADMIN
+  // OPTION on the target role (unless it is the bootstrap superuser).
+  //
+  // PG 16 constraint: "the specified grantor must be the current user"
+  // for GRANTED BY. PG 18 relaxes this to "possesses the privileges of
+  // that role". To work on BOTH versions, we SET ROLE postgres before
+  // the GRANTED BY grant, making current_user = postgres. This satisfies
+  // PG 16's stricter requirement and is harmless on PG 18.
+  //
+  // SET ROLE state is session-scoped, so the GRANTED BY grants must run
+  // on a single pinned client.
   //
   // This creates an extra `provider_login → postgres` ADMIN OPTION
   // membership row, which is a fixture prerequisite (not a production
   // state). The after hook revokes it before dropping `postgres`.
   //
-  // In local runs the bootstrap superuser IS `postgres`, so the
-  // GRANTED BY clause still records grantor=postgres correctly.
+  // In local runs the bootstrap superuser IS `postgres`, so SET ROLE
+  // postgres is a no-op and the GRANTED BY clause records grantor=postgres.
   //
   // The provider login roles are created/ensured here (by the bootstrap
   // user — ownership doesn't matter with GRANTED BY). CONNECT is
@@ -292,13 +299,20 @@ before(async () => {
       .query(`GRANT ${role} TO postgres WITH ADMIN TRUE`)
       .catch(() => {});
   }
-  // Grant each provider login to the test admin with GRANTED BY postgres.
-  // The bootstrap superuser can attribute the grant to `postgres` because
-  // `postgres` has ADMIN OPTION on the target role (granted above).
-  for (const role of providerLogins) {
-    await bootstrap.query(
-      `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY postgres`,
-    );
+  // SET ROLE postgres + GRANTED BY postgres: the grantor must be the
+  // current user (PG 16) or possessed of the role's privileges (PG 18).
+  // SET ROLE postgres satisfies both. All grants run on one pinned client.
+  const grantorClient = await bootstrap.connect();
+  try {
+    await grantorClient.query(`SET ROLE postgres`);
+    for (const role of providerLogins) {
+      await grantorClient.query(
+        `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY postgres`,
+      );
+    }
+  } finally {
+    await grantorClient.query(`RESET ROLE`);
+    grantorClient.release();
   }
 
   // Explicit fixture assertion: verify the exact membership row the
@@ -1362,12 +1376,21 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       }
     } finally {
       // Restore the Aiven administrator membership for subsequent tests.
-      // Use GRANTED BY postgres so the grantor is recorded correctly
-      // (SET ROLE postgres alone records the bootstrap superuser as
-      // grantor per PostgreSQL docs).
-      await bootstrap
-        .query(`GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`)
-        .catch(() => {});
+      // SET ROLE postgres + GRANTED BY postgres: the grantor must be the
+      // current user (PG 16) or possessed of the role's privileges (PG 18).
+      // SET ROLE postgres satisfies both versions.
+      {
+        const restoreClient = await bootstrap.connect();
+        try {
+          await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
+          await restoreClient.query(
+            `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
+          );
+        } finally {
+          await restoreClient.query(`RESET ROLE`);
+          restoreClient.release();
+        }
+      }
       // Restore the test admin's ADMIN OPTION on SQL-managed group roles.
       for (const role of SQL_MANAGED_GROUP_ROLES) {
         await bootstrap
@@ -1458,10 +1481,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     {
       const revokeClient = await bootstrap.connect();
       try {
+        await revokeClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
         await revokeClient.query(
           `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
         );
       } finally {
+        await revokeClient.query(`RESET ROLE`).catch(() => {});
         revokeClient.release();
       }
     }
@@ -1617,10 +1642,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     //     suppress the REVOKE failure.
     const revokeClient = await bootstrap.connect();
     try {
+      await revokeClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
       await revokeClient.query(
         `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
       );
     } finally {
+      await revokeClient.query(`RESET ROLE`).catch(() => {});
       revokeClient.release();
     }
     // Confirm the revoke took effect.
