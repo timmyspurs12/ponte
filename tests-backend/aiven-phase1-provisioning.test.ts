@@ -54,6 +54,8 @@ import {
   PROVIDER_MANAGED_LOGIN_ROLES,
   SQL_MANAGED_GROUP_ROLES,
   PONTE_SCHEMA,
+  AIVEN_ADMIN_ROLE,
+  AIVEN_GRANTOR_ROLE,
   type ProvisioningReport,
 } from "../src/server/database-provisioning";
 
@@ -81,8 +83,18 @@ const bootstrapParams = bootstrapUrl
   ? parsePgUrl(bootstrapUrl)
   : null;
 
-/** The non-superuser CREATEROLE administrator identity used for provisioning. */
-const ADMIN_ROLE = "avnadmin_aiven_test";
+/**
+ * The non-superuser CREATEROLE administrator identity used for provisioning.
+ * Named `avnadmin` to match the real Aiven service administrator, so the
+ * test fixture exercises the exact membership identity the production
+ * Aiven checks expect (AIVEN_ADMIN_ROLE). On the local/CI PostgreSQL this
+ * is a test-only role, not the real Aiven avnadmin.
+ */
+const ADMIN_ROLE = AIVEN_ADMIN_ROLE;
+
+/** Set true when this suite creates the `postgres` grantor superuser (CI
+ * bootstrap superuser is `ponte`), so the after hook can drop it. */
+let createdPostgresGrantor = false;
 
 const provisioned = Boolean(bootstrapUrl);
 
@@ -204,7 +216,7 @@ before(async () => {
   const providerLoginSpecs: [string, string][] = [
     [APP_LOGIN_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
     [MIGRATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
-    [REWRAP_OPERATOR_ROLE, "LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
+    [REWRAP_OPERATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
   ];
   for (const [role, attrs] of providerLoginSpecs) {
     const exists = await bootstrap
@@ -221,20 +233,37 @@ before(async () => {
   }
 
   // Simulate the observed Aiven membership pattern: the provider's service
-  // administrator (the test admin, avnadmin_aiven_test) receives an ADMIN
-  // OPTION membership on every provider-managed login, granted by the
-  // bootstrap superuser (the Aiven equivalent of grantor=postgres). The
-  // observed options are ADMIN=true, INHERIT=true, SET=true. This models
-  // the real Aiven control-plane behaviour so the provisioning checks are
-  // tested against the actual membership model, not a simplified one.
+  // administrator (the test admin, avnadmin) receives an ADMIN OPTION
+  // membership on every provider-managed login, granted by a superuser
+  // named `postgres` — the exact Aiven grantor identity (grantor=postgres,
+  // rolsuper=true). The observed options are ADMIN=true, INHERIT=true,
+  // SET=true. This models the real Aiven control-plane behaviour so the
+  // provisioning checks are tested against the actual membership model,
+  // not a simplified one. The grantor must be a role literally named
+  // `postgres` with rolsuper=true because the rewrap_operator grantor
+  // policy checks both. In CI the bootstrap superuser is `ponte`, so we
+  // create a dedicated `postgres` superuser and grant via SET ROLE so
+  // pg_auth_members records grantor=postgres.
+  const postgresGrantorExists = await bootstrap
+    .query(`SELECT 1 FROM pg_roles WHERE rolname = 'postgres'`)
+    .then((r) => (r.rowCount ?? 0) > 0)
+    .catch(() => false);
+  if (!postgresGrantorExists) {
+    await bootstrap.query(`CREATE ROLE postgres SUPERUSER LOGIN`);
+    createdPostgresGrantor = true;
+  }
   for (const role of providerLogins) {
     // Revoke any stale membership first (idempotent setup).
     await bootstrap
       .query(`REVOKE ${role} FROM ${ADMIN_ROLE}`)
       .catch(() => {});
+    // Grant via the `postgres` superuser so the grantor is recorded as
+    // postgres, matching the observed Aiven membership exactly.
+    await bootstrap.query(`SET ROLE postgres`);
     await bootstrap.query(
       `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
     );
+    await bootstrap.query(`RESET ROLE`);
   }
 
   // Drop unexpected_member if possible (used by failure-injection tests).
@@ -276,9 +305,26 @@ after(async () => {
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
         .catch(() => {});
     }
+    // Revoke the admin's ADMIN OPTION memberships on the provider-managed
+    // logins this suite created (granted via the test `postgres` grantor).
+    for (const role of providerLogins) {
+      await bootstrap
+        .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
+        .catch(() => {});
+    }
     for (const role of [ADMIN_ROLE, "unexpected_member"]) {
       try {
         await bootstrap.query(`DROP ROLE IF EXISTS ${role}`);
+      } catch {
+        // Ignore — dependencies may prevent the drop.
+      }
+    }
+    // Drop the test-created `postgres` grantor superuser if this suite
+    // created it (CI bootstrap superuser is `ponte`). Do NOT drop it when
+    // it pre-existed (e.g. local PG 18 bootstrap user is `postgres`).
+    if (createdPostgresGrantor) {
+      try {
+        await bootstrap.query(`DROP ROLE IF EXISTS postgres`);
       } catch {
         // Ignore — dependencies may prevent the drop.
       }
@@ -434,6 +480,41 @@ async function provisionFresh(): Promise<{
   } catch (e) {
     await fresh.pool.end().catch(() => {});
     await dropDb(fresh.name);
+    throw e;
+  }
+}
+
+/**
+ * Creates a fresh DB and runs Phase 1 as the bootstrap SUPERUSER.
+ *
+ * The Neon (non-Aiven) provisioning path connects as a superuser, so
+ * the NOINHERIT reconciliation step bypasses the CREATEROLE and ADMIN
+ * OPTION checks. This helper is used by tests that simulate the Neon
+ * path — where there is no avnadmin membership and therefore no ADMIN
+ * OPTION on ponte_rewrap_operator for a non-superuser.
+ */
+async function provisionFreshAsSuperuser(): Promise<{
+  db: string;
+  pool: Pool;
+  report: ProvisioningReport;
+}> {
+  const name = `aiven_p1_${randomUUID().slice(0, 8)}`;
+  await bootstrap.query(`CREATE DATABASE ${name}`);
+  const superPool = safePool({
+    host: bootstrapParams!.host,
+    port: bootstrapParams!.port,
+    user: new URL(bootstrapUrl!).username || "postgres",
+    database: name,
+    max: 1,
+  });
+  try {
+    const report = await provisionDatabasePhase1(superPool, {
+      allowScratchSchemaCreates: false,
+    });
+    return { db: name, pool: superPool, report };
+  } catch (e) {
+    await superPool.end().catch(() => {});
+    await dropDb(name);
     throw e;
   }
 }
@@ -616,7 +697,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       await dropDb(name);
       await restoreProviderLogin(
         REWRAP_OPERATOR_ROLE,
-        "LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
+        "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
       );
     }
   });
@@ -682,20 +763,34 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     }
   });
 
-  test("8. Rewrap operator INHERIT TRUE fails closed", async () => {
-    // Make ponte_rewrap_operator INHERIT TRUE (violating the NOINHERIT invariant).
+  test("8. Rewrap operator INHERIT TRUE is reconciled to NOINHERIT", async () => {
+    // The provider may create ponte_rewrap_operator with the PostgreSQL
+    // default INHERIT=true (as observed for ponte_app_login). Phase 1 must
+    // establish NOINHERIT through the administrator's CREATEROLE + ADMIN
+    // OPTION authority, then read the catalog back to verify rolinherit=false.
+    // The fixture creates ponte_rewrap_operator with INHERIT=true, so this
+    // test exercises the reconciliation directly.
     await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
     try {
-      const { name, pool } = await createFreshDb();
+      const { db, pool, report } = await provisionFresh();
       try {
-        await assert.rejects(
-          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
-          /INHERIT enabled/i,
-          "Phase 1 must fail closed when ponte_rewrap_operator has INHERIT TRUE",
+        // Phase 1 must succeed and apply the NOINHERIT reconciliation step.
+        assert.ok(
+          report.stepsApplied.includes("establish-role:rewrap-operator-noinherit"),
+          "Phase 1 must apply the NOINHERIT reconciliation step",
+        );
+        // Catalog readback: rolinherit must be false after provisioning.
+        const inherit = await bootstrap.query(
+          `SELECT rolinherit FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'`,
+        );
+        assert.equal(
+          inherit.rows[0].rolinherit,
+          false,
+          "ponte_rewrap_operator must be NOINHERIT after Phase 1 reconciliation",
         );
       } finally {
         await pool.end().catch(() => {});
-        await dropDb(name);
+        await dropDb(db);
       }
     } finally {
       await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
@@ -1041,7 +1136,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       try {
         await assert.rejects(
           () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
-          /unexpected options or a non-superuser grantor/,
+          /unexpected options or an unexpected grantor/,
           "Phase 1 must fail when the Aiven administrator membership has INHERIT=false",
         );
       } finally {
@@ -1079,7 +1174,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       try {
         await assert.rejects(
           () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
-          /unexpected options or a non-superuser grantor/,
+          /unexpected options or an unexpected grantor/,
           "Phase 1 must fail when the Aiven administrator membership grantor is not a superuser",
         );
       } finally {
@@ -1104,9 +1199,23 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // an administrator membership (e.g. Neon, or a service where the
     // membership has not yet been created), provisioning must still succeed
     // with zero members on ponte_rewrap_operator.
+    //
+    // The Neon path provisions as a superuser, so the NOINHERIT
+    // reconciliation step bypasses the CREATEROLE and ADMIN OPTION
+    // checks. This test provisions as the bootstrap superuser to
+    // faithfully simulate the Neon path.
     await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
+    // The Neon path has no avnadmin memberships on SQL-managed group
+    // roles. Revoke the test admin's ADMIN OPTION on group roles so the
+    // superuser provisioning (where current_user is the superuser, not
+    // avnadmin) does not see avnadmin as an unexpected member.
+    for (const role of SQL_MANAGED_GROUP_ROLES) {
+      await bootstrap
+        .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
+        .catch(() => {});
+    }
     try {
-      const { db, pool, report } = await provisionFresh();
+      const { db, pool, report } = await provisionFreshAsSuperuser();
       try {
         assert.ok(report.stepsApplied.includes("reconcile-role:rewrap-operator"));
         assert.deepEqual(
@@ -1121,9 +1230,17 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       }
     } finally {
       // Restore the Aiven administrator membership for subsequent tests.
+      await bootstrap.query(`SET ROLE postgres`);
       await bootstrap.query(
         `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
       );
+      await bootstrap.query(`RESET ROLE`);
+      // Restore the test admin's ADMIN OPTION on SQL-managed group roles.
+      for (const role of SQL_MANAGED_GROUP_ROLES) {
+        await bootstrap
+          .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
+          .catch(() => {});
+      }
     }
   });
 
@@ -1157,6 +1274,163 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       await pool.end().catch(() => {});
       await dropDb(db);
+    }
+  });
+
+  test("23. NOINHERIT reconciliation fails when the administrator has no ADMIN OPTION", async () => {
+    // The NOINHERIT reconciliation step requires the connected administrator
+    // (a non-superuser) to hold CREATEROLE AND ADMIN OPTION on
+    // ponte_rewrap_operator. Revoking ADMIN OPTION must cause Phase 1 to
+    // fail closed at the establishment step — it must NOT silently skip
+    // NOINHERIT and leave the role with INHERIT=true.
+    //
+    // The before hook grants ADMIN OPTION on ponte_rewrap_operator to
+    // ADMIN_ROLE. Revoke it (via the postgres grantor) so the non-superuser
+    // admin has CREATEROLE but no ADMIN OPTION on the role.
+    await bootstrap.query(
+      `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY postgres`,
+    );
+    // Confirm the revoke took effect: no ADMIN OPTION row remains.
+    const stillAdmin = await bootstrap.query(
+      `SELECT am.admin_option
+         FROM pg_auth_members am
+        WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+          AND am.member = '${ADMIN_ROLE}'::regrole
+          AND am.admin_option = true`,
+    );
+    assert.equal(
+      stillAdmin.rowCount,
+      0,
+      "ADMIN OPTION must be revoked before the negative test",
+    );
+    // Ensure ponte_rewrap_operator is INHERIT=true so the negative test
+    // can verify the ALTER never ran (the role must stay INHERIT=true).
+    await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
+    try {
+      const { name, pool } = await createFreshDb();
+      try {
+        await assert.rejects(
+          () => provisionDatabasePhase1(pool, { allowScratchSchemaCreates: false }),
+          /ADMIN OPTION on ponte_rewrap_operator; cannot establish NOINHERIT/,
+          "Phase 1 must fail when the administrator has no ADMIN OPTION for NOINHERIT reconciliation",
+        );
+        // Confirm the role was NOT left in a reconciled state — it must
+        // still be INHERIT=true because the ALTER never ran.
+        const inherit = await bootstrap.query(
+          `SELECT rolinherit FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'`,
+        );
+        assert.equal(
+          inherit.rows[0].rolinherit,
+          true,
+          "ponte_rewrap_operator must remain INHERIT=true when NOINHERIT reconciliation fails",
+        );
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(name);
+      }
+    } finally {
+      // Restore the ADMIN OPTION membership via the postgres grantor so
+      // subsequent tests (and the after-hook cleanup) see the expected
+      // fixture state.
+      await bootstrap.query(`SET ROLE postgres`);
+      await bootstrap.query(
+        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+      );
+      await bootstrap.query(`RESET ROLE`);
+    }
+  });
+
+  test("24. Superuser provisioner establishes NOINHERIT without ADMIN OPTION", async () => {
+    // The NOINHERIT reconciliation step bypasses the CREATEROLE and ADMIN
+    // OPTION checks for superuser provisioners. This test verifies that a
+    // superuser (the Neon provisioning path) can establish NOINHERIT on
+    // ponte_rewrap_operator even when the non-superuser administrator has
+    // no ADMIN OPTION on the role. This complements test 23, which verifies
+    // that a non-superuser without ADMIN OPTION fails closed.
+    //
+    // Revoke the admin's ADMIN OPTION on ponte_rewrap_operator and set
+    // the role to INHERIT=true, then provision as the bootstrap superuser.
+    await bootstrap.query(
+      `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY postgres`,
+    );
+    await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
+    // The superuser provisioner sees avnadmin as an unexpected member on
+    // SQL-managed group roles (where current_user is the superuser, not
+    // avnadmin). Revoke the test admin's ADMIN OPTION on group roles so
+    // the superuser provisioning does not fail on unexpected members.
+    for (const role of SQL_MANAGED_GROUP_ROLES) {
+      await bootstrap
+        .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
+        .catch(() => {});
+    }
+    try {
+      const { db, pool, report } = await provisionFreshAsSuperuser();
+      try {
+        assert.ok(
+          report.stepsApplied.includes("establish-role:rewrap-operator-noinherit"),
+          "Phase 1 must apply the NOINHERIT reconciliation step for a superuser provisioner",
+        );
+        // Catalog readback: rolinherit must be false after provisioning.
+        const inherit = await bootstrap.query(
+          `SELECT rolinherit FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'`,
+        );
+        assert.equal(
+          inherit.rows[0].rolinherit,
+          false,
+          "ponte_rewrap_operator must be NOINHERIT after superuser NOINHERIT reconciliation",
+        );
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(db);
+      }
+    } finally {
+      await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
+      // Restore the ADMIN OPTION membership via the postgres grantor.
+      await bootstrap.query(`SET ROLE postgres`);
+      await bootstrap.query(
+        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+      );
+      await bootstrap.query(`RESET ROLE`);
+      // Restore the test admin's ADMIN OPTION on SQL-managed group roles.
+      for (const role of SQL_MANAGED_GROUP_ROLES) {
+        await bootstrap
+          .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
+          .catch(() => {});
+      }
+    }
+  });
+
+  test("25. NOINHERIT reconciliation does not alter other role attributes", async () => {
+    // The NOINHERIT reconciliation step must ONLY set NOINHERIT — it must
+    // never alter LOGIN, SUPERUSER, CREATEDB, CREATEROLE, REPLICATION, or
+    // BYPASSRLS. Snapshot the full attribute set before Phase 1, run
+    // provisioning, and confirm every attribute except INHERIT is unchanged.
+    const before = await bootstrap.query(
+      `SELECT rolsuper, rolinherit, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin
+         FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'`,
+    );
+    const beforeRow = before.rows[0];
+    try {
+      const { db, pool } = await provisionFresh();
+      try {
+        const after = await bootstrap.query(
+          `SELECT rolsuper, rolinherit, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin
+             FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'`,
+        );
+        const afterRow = after.rows[0];
+        assert.equal(afterRow.rolsuper, beforeRow.rolsuper, "SUPERUSER must not change");
+        assert.equal(afterRow.rolcreatedb, beforeRow.rolcreatedb, "CREATEDB must not change");
+        assert.equal(afterRow.rolcreaterole, beforeRow.rolcreaterole, "CREATEROLE must not change");
+        assert.equal(afterRow.rolreplication, beforeRow.rolreplication, "REPLICATION must not change");
+        assert.equal(afterRow.rolbypassrls, beforeRow.rolbypassrls, "BYPASSRLS must not change");
+        assert.equal(afterRow.rolcanlogin, beforeRow.rolcanlogin, "LOGIN must not change");
+        assert.equal(afterRow.rolinherit, false, "INHERIT must be reconciled to false");
+      } finally {
+        await pool.end().catch(() => {});
+        await dropDb(db);
+      }
+    } finally {
+      await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
     }
   });
 });

@@ -1539,13 +1539,29 @@ with `grantor=postgres`, `admin_option=true`, `inherit_option=true`,
 `set_option=true`. The grantor is always the provider's internal bootstrap
 superuser (`postgres` on Aiven).
 
+**Provisioning identity.** Phase 1 provisioning connects using the Aiven
+service administrator credential — the intended `avnadmin` identity — not
+an arbitrary `current_user`. The administrative credential used for
+bootstrap/provisioning must be the Aiven `avnadmin` service account (or a
+superuser on non-Aiven providers). `ponte_migrator` is a migrator login
+with no CREATEROLE authority; it is NOT a CREATEROLE administrator and
+must not be used as the provisioning credential. On Neon, provisioning
+connects as a superuser and the Aiven administrator membership path is
+not required.
+
 **Policy for `ponte_rewrap_operator`.** The rewrap operator's membership
-policy allows exactly one member — the Aiven service administrator
-(`avnadmin`) — with the observed Aiven ADMIN OPTION membership options
-(ADMIN=true, INHERIT=true, SET=true) and a superuser grantor. Every other
-member is rejected. The operator must have no parent memberships
-(`am.member = ponte_rewrap_operator` must be empty). The `avnadmin`
-membership does not widen application privilege isolation:
+policy allows exactly one member — the Aiven service administrator,
+explicitly identified as `avnadmin` (constant `AIVEN_ADMIN_ROLE`) — with
+the observed Aiven ADMIN OPTION membership options (ADMIN=true,
+INHERIT=true, SET=true). The grantor must be the provider's internal
+bootstrap superuser, explicitly identified as `postgres` (constant
+`AIVEN_GRANTOR_ROLE`) with `rolsuper=true`. Every other member is
+rejected. Every membership row for `avnadmin` must match all of:
+`admin_option=true`, `inherit_option=true`, `set_option=true`,
+`grantor=postgres`, `grantor.rolsuper=true`. Multiple conflicting rows
+for the permitted administrator fail closed. The operator must have no
+parent memberships (`am.member = ponte_rewrap_operator` must be empty).
+The `avnadmin` membership does not widen application privilege isolation:
 
 - The `avnadmin` membership is in the reverse direction (`avnadmin` is a
   member of the operator, not the operator being a member of `avnadmin`).
@@ -1558,16 +1574,33 @@ membership does not widen application privilege isolation:
   identity. Its existing privileges (CREATEROLE, CREATEDB, REPLICATION)
   already exceed the operator's EXECUTE grants on three public functions.
 
+**Grantor policy deliberate strictness.** The grantor check requires the
+membership grantor to be a role literally named `postgres` with
+`rolsuper=true`. This is deliberately Aiven-specific and strict: it does
+not silently accept arbitrary superuser grantors. On Aiven, the provider
+control plane always grants service-user memberships via the internal
+`postgres` superuser, so this constraint is safe. On Neon, the `avnadmin`
+membership is absent, so the grantor check never fires and the Neon path
+works without any Aiven administrator membership.
+
+**NOINHERIT reconciliation.** The `ponte_rewrap_operator` role must have
+NOINHERIT (`rolinherit=false`). The provider may create the rewrap login
+with the PostgreSQL default `INHERIT=true` (as observed for
+`ponte_app_login`). Phase 1 includes a dedicated reconciliation step
+(`establish-role:rewrap-operator-noinherit`) that:
+
+1. Confirms `ponte_rewrap_operator` exists (fails closed if missing).
+2. Confirms it is not SUPERUSER or REPLICATION.
+3. For non-superuser provisioners, confirms CREATEROLE and ADMIN OPTION
+   on the role; superuser provisioners bypass both checks.
+4. Executes `ALTER ROLE ponte_rewrap_operator NOINHERIT`.
+5. Reads the catalog back and verifies `rolinherit=false` (fail-closed).
+
+Only NOINHERIT is altered. Passwords, LOGIN, SUPERUSER, CREATEDB,
+CREATEROLE, REPLICATION, and BYPASSRLS are never changed by this step.
+
 **Backward compatibility.** When the Aiven administrator membership is
 absent (e.g. Neon, or an Aiven service where the control plane has not
 yet granted the membership), provisioning still succeeds with zero members
 on `ponte_rewrap_operator`. The membership is allowed if present, not
 required.
-
-**NOINHERIT preservation.** The `ponte_rewrap_operator` role must have
-NOINHERIT (`rolinherit=false`). This is verified read-only and fails closed
-if INHERIT is enabled. The NOINHERIT attribute controls the default
-inheritance setting for memberships where the operator is the member; it
-does not prevent the Aiven administrator from being a member of the
-operator. The actual isolation mechanism is the membership policy
-described above.

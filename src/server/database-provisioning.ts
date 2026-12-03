@@ -107,8 +107,16 @@ export const REWRAP_OPERATOR_ROLE = "ponte_rewrap_operator";
  * creates. This is an **observed Aiven membership pattern**, confirmed on
  * the actual `ponte-aiven-test` service: `avnadmin` is a member of
  * `ponte_app_login` with `grantor=postgres`, `admin_option=true`,
- * `inherit_option=true`, `set_option=true`. The grantor is always the
- * provider's internal bootstrap superuser (`postgres` on Aiven).
+ * `inherit_option=true`, `set_option=true`.
+ *
+ * PONTE identifies the expected member **explicitly** as `avnadmin`. An
+ * arbitrary `current_user` is NOT treated as interchangeable with
+ * `avnadmin`. The membership exception is applied only when the
+ * `avnadmin` identity exists as a member of a provider-managed login
+ * with the exact expected options and grantor. On Neon (or any provider
+ * where `avnadmin` does not exist), the exception is absent and the
+ * provider-managed login has zero admin members — the Neon path works
+ * without requiring an Aiven administrator membership.
  *
  * PONTE allows this single, explicitly identified membership on each
  * provider-managed login — including `ponte_rewrap_operator` — while
@@ -118,6 +126,23 @@ export const REWRAP_OPERATOR_ROLE = "ponte_rewrap_operator";
  * `avnadmin`, and `avnadmin` is not an application identity.
  */
 export const AIVEN_ADMIN_ROLE = "avnadmin";
+
+/**
+ * The expected grantor identity for the Aiven administrator membership.
+ * The observed Aiven membership has `grantor=postgres`, the Aiven
+ * provider's internal bootstrap superuser. PONTE requires BOTH the
+ * expected grantor identity (`postgres`) AND `rolsuper=true` on the
+ * grantor. This prevents accepting an arbitrary superuser grantor that
+ * does not match the Aiven control-plane pattern.
+ *
+ * **Provider portability note:** This check is Aiven-specific. On Neon,
+ * the `avnadmin` membership does not exist, so the grantor check never
+ * fires. If a different provider creates an equivalent administrator
+ * membership with a different grantor identity, the grantor constant
+ * must be updated for that provider. The check is deliberately strict —
+ * it does not silently accept any superuser grantor.
+ */
+export const AIVEN_GRANTOR_ROLE = "postgres";
 
 /**
  * The three identities created and managed by the Aiven provider control
@@ -835,6 +860,84 @@ BEGIN
 END $$;`,
   });
 
+  // (2d) NOINHERIT establishment for `ponte_rewrap_operator`. The live
+  //      Aiven creation process has not been shown to create the rewrap
+  //      login with NOINHERIT — the observed `ponte_app_login` has
+  //      INHERIT=true, and the provider may create `ponte_rewrap_operator`
+  //      with the PostgreSQL default (INHERIT=true) as well. This step
+  //      establishes NOINHERIT through the non-superuser administrator's
+  //      actual CREATEROLE + ADMIN OPTION authority, per PostgreSQL 18
+  //      role-alteration permissions: a CREATEROLE user can alter most
+  //      properties of non-superuser, non-replication roles on which it
+  //      holds ADMIN OPTION, and INHERIT/NOINHERIT is an ALTER ROLE
+  //      attribute.
+  //
+  //      The step: (1) confirms `ponte_rewrap_operator` exists, (2) confirms
+  //      it is not SUPERUSER or REPLICATION, (3) confirms the connected
+  //      administrator has CREATEROLE (or is a superuser), (4) confirms the
+  //      administrator has ADMIN OPTION on `ponte_rewrap_operator` (or is
+  //      a superuser), (5) executes `ALTER ROLE ponte_rewrap_operator
+  //      NOINHERIT`, and (6) reads the catalog back to verify
+  //      `rolinherit=false`. It fails closed if any check fails or the
+  //      ALTER does not take effect. Only NOINHERIT is altered — never
+  //      LOGIN, SUPERUSER, CREATEDB, CREATEROLE, REPLICATION, or BYPASSRLS.
+  steps.push({
+    id: "establish-role:rewrap-operator-noinherit",
+    sql: `
+DO $$\nDECLARE\n  is_superuser boolean;\nBEGIN\n  -- (1) Confirm ponte_rewrap_operator exists.
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}') THEN
+    RAISE EXCEPTION
+      'ponte_rewrap_operator does not exist; create it through the provider control plane before provisioning';
+  END IF;
+
+  -- (2) Confirm it is not SUPERUSER or REPLICATION. ALTER ROLE NOINHERIT
+  --     is permitted on non-superuser, non-replication roles.
+  IF EXISTS (
+    SELECT 1 FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'
+      AND (rolsuper OR rolreplication)
+  ) THEN
+    RAISE EXCEPTION
+      'ponte_rewrap_operator must not be SUPERUSER or REPLICATION before NOINHERIT reconciliation';
+  END IF;
+
+  -- Determine whether the provisioner is a superuser.
+  SELECT INTO is_superuser rolsuper
+    FROM pg_roles WHERE rolname = current_user;
+
+  -- (3+4) For non-superuser provisioners, verify CREATEROLE and ADMIN
+  --      OPTION on ponte_rewrap_operator. A superuser bypasses both
+  --      checks (superusers can alter any role without ADMIN OPTION).
+  IF NOT is_superuser THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolcreaterole
+    ) THEN
+      RAISE EXCEPTION
+        'connected administrator does not have CREATEROLE; cannot establish NOINHERIT on ponte_rewrap_operator';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
+        AND am.member = current_user::regrole
+        AND am.admin_option = true
+    ) THEN
+      RAISE EXCEPTION
+        'connected administrator has no ADMIN OPTION on ponte_rewrap_operator; cannot establish NOINHERIT';
+    END IF;
+  END IF;
+
+  -- (5) Establish NOINHERIT. Only NOINHERIT is set — no other attribute.
+  ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT;
+
+  -- (6) Read the catalog back and verify rolinherit=false.
+  IF EXISTS (
+    SELECT 1 FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}' AND rolinherit
+  ) THEN
+    RAISE EXCEPTION
+      'ponte_rewrap_operator NOINHERIT reconciliation failed: rolinherit is still true after ALTER ROLE';
+  END IF;
+END $$;`,
+  });
+
   // (3) SQL-managed group roles. `CREATE ROLE` is not idempotent, so each is
   //     guarded. These four roles are created by the non-superuser CREATEROLE
   //     administrator and are the ONLY roles Phase 1 creates through SQL.
@@ -1019,32 +1122,36 @@ DO $$ BEGIN
         'ponte_rewrap_operator must be a LOGIN role; reconcile the role manually';
     END IF;
     -- Membership policy: allow exactly one member — the Aiven service
-    -- administrator (current_user, which is avnadmin on Aiven) — with the
-    -- observed Aiven ADMIN OPTION membership (ADMIN=true, INHERIT=true,
-    -- SET=true, grantor=postgres superuser). Reject every other member.
+    -- administrator (explicitly identified as avnadmin, not an arbitrary
+    -- current_user) — with the observed Aiven ADMIN OPTION membership
+    -- (ADMIN=true, INHERIT=true, SET=true, grantor=postgres superuser).
+    -- Reject every other member.
     IF EXISTS (
       SELECT 1 FROM pg_auth_members am
       JOIN pg_roles m ON m.oid = am.member
       WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-        AND m.rolname <> current_user
+        AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
     ) THEN
       RAISE EXCEPTION
         'ponte_rewrap_operator has unexpected members; reconcile the role manually';
     END IF;
-    -- If the Aiven administrator membership exists, verify its exact options
-    -- and that the grantor is a superuser (the Aiven control-plane grant).
+    -- If the Aiven administrator membership exists, verify its exact options,
+    -- the expected grantor identity (postgres), AND that the grantor is a
+    -- superuser. Every row for the permitted administrator must match —
+    -- multiple conflicting rows fail closed.
     IF EXISTS (
       SELECT 1 FROM pg_auth_members am
       JOIN pg_roles g ON g.oid = am.grantor
       WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-        AND am.member = current_user::regrole
+        AND am.member = '${AIVEN_ADMIN_ROLE}'::regrole
         AND NOT (am.admin_option = true
                  AND am.inherit_option = true
                  AND am.set_option = true
+                 AND g.rolname = '${AIVEN_GRANTOR_ROLE}'
                  AND g.rolsuper)
     ) THEN
       RAISE EXCEPTION
-        'ponte_rewrap_operator has an Aiven administrator membership with unexpected options or a non-superuser grantor; reconcile via the provider control plane';
+        'ponte_rewrap_operator has an Aiven administrator membership with unexpected options or an unexpected grantor; reconcile via the provider control plane';
     END IF;
     IF EXISTS (
       SELECT 1 FROM pg_auth_members am
@@ -1200,13 +1307,14 @@ DO $$ BEGIN
       'ponte_migrator membership in ponte_owner must have INHERIT=false, SET=true; reconcile manually';
   END IF;
   -- ponte_rewrap_operator: allow exactly one member — the Aiven service
-  -- administrator (current_user) with the observed Aiven ADMIN OPTION
-  -- membership. Reject every other member. No parent memberships allowed.
+  -- administrator (explicitly identified as avnadmin, not an arbitrary
+  -- current_user) with the observed Aiven ADMIN OPTION membership.
+  -- Reject every other member. No parent memberships allowed.
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
     JOIN pg_roles m ON m.oid = am.member
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-      AND m.rolname <> current_user
+      AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
   ) THEN
     RAISE EXCEPTION
       'ponte_rewrap_operator has unexpected members; reconcile the role manually';
@@ -1215,14 +1323,15 @@ DO $$ BEGIN
     SELECT 1 FROM pg_auth_members am
     JOIN pg_roles g ON g.oid = am.grantor
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-      AND am.member = current_user::regrole
+      AND am.member = '${AIVEN_ADMIN_ROLE}'::regrole
       AND NOT (am.admin_option = true
                AND am.inherit_option = true
                AND am.set_option = true
+               AND g.rolname = '${AIVEN_GRANTOR_ROLE}'
                AND g.rolsuper)
   ) THEN
     RAISE EXCEPTION
-      'ponte_rewrap_operator has an Aiven administrator membership with unexpected options or a non-superuser grantor; reconcile via the provider control plane';
+      'ponte_rewrap_operator has an Aiven administrator membership with unexpected options or an unexpected grantor; reconcile via the provider control plane';
   END IF;
   IF EXISTS (
     SELECT 1 FROM pg_auth_members
@@ -2044,11 +2153,14 @@ BEGIN
   --     the bootstrap superuser, INHERIT FALSE, SET FALSE, ADMIN TRUE — the
   --     same expected state Phase 1 reconciles), nothing is a member of it.
   --     ponte_rewrap_operator may have exactly one member — the Aiven
-  --     service administrator (current_user, avnadmin on Aiven) with the
-  --     observed Aiven ADMIN OPTION membership (grantor=postgres superuser,
-  --     ADMIN=true, INHERIT=true, SET=true). Every other member is rejected.
-  --     ponte_app_login has exactly one membership (ponte_app) with INHERIT
-  --     TRUE, SET FALSE, ADMIN FALSE; ponte_app has no parent memberships.
+  --     service administrator (explicitly identified as avnadmin, not an
+  --     arbitrary current_user) with the observed Aiven ADMIN OPTION
+  --     membership (grantor=postgres superuser, ADMIN=true, INHERIT=true,
+  --     SET=true). Every other member is rejected, and every row for the
+  --     permitted administrator must match the expected options and
+  --     grantor. ponte_app_login has exactly one membership (ponte_app)
+  --     with INHERIT TRUE, SET FALSE, ADMIN FALSE; ponte_app has no
+  --     parent memberships.
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
     WHERE am.roleid = '${DEK_REWRAP_ROLE}'::regrole
@@ -2071,16 +2183,17 @@ BEGIN
     SELECT 1 FROM pg_auth_members am
     JOIN pg_roles m ON m.oid = am.member
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-      AND m.rolname <> current_user) THEN
+      AND m.rolname <> '${AIVEN_ADMIN_ROLE}') THEN
     RAISE EXCEPTION 'ponte_rewrap_operator has unexpected members';
   END IF;
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
     JOIN pg_roles g ON g.oid = am.grantor
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-      AND am.member = current_user::regrole
-      AND NOT (am.admin_option = TRUE AND am.inherit_option = TRUE AND am.set_option = TRUE AND g.rolsuper)) THEN
-    RAISE EXCEPTION 'ponte_rewrap_operator has an Aiven administrator membership with unexpected options or a non-superuser grantor';
+      AND am.member = '${AIVEN_ADMIN_ROLE}'::regrole
+      AND NOT (am.admin_option = TRUE AND am.inherit_option = TRUE AND am.set_option = TRUE
+               AND g.rolname = '${AIVEN_GRANTOR_ROLE}' AND g.rolsuper)) THEN
+    RAISE EXCEPTION 'ponte_rewrap_operator has an Aiven administrator membership with unexpected options or an unexpected grantor';
   END IF;
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
