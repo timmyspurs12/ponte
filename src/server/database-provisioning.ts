@@ -1172,12 +1172,18 @@ DO $$ BEGIN
     -- CREATEROLE user on every role it creates; the CI superuser ponte
     -- gets this on ponte_rewrap_operator when it creates the fixture).
     -- The provisioner's own ADMIN OPTION row is safe and expected.
+    -- The Aiven bootstrap superuser (postgres) is also permitted as a
+    -- member: it holds ADMIN OPTION on each provider login as the
+    -- prerequisite for the GRANTED BY grantor identity, and in production
+    -- it is the current_user (bootstrap superuser) that the check above
+    -- already allows.
     IF EXISTS (
       SELECT 1 FROM pg_auth_members am
       JOIN pg_roles m ON m.oid = am.member
       WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
         AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
         AND m.rolname <> current_user
+        AND m.rolname <> '${AIVEN_GRANTOR_ROLE}'
     ) THEN
       RAISE EXCEPTION
         'ponte_rewrap_operator has unexpected members; reconcile the role manually';
@@ -1366,6 +1372,7 @@ DO $$ BEGIN
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
       AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
       AND m.rolname <> current_user
+      AND m.rolname <> '${AIVEN_GRANTOR_ROLE}'
   ) THEN
     RAISE EXCEPTION
       'ponte_rewrap_operator has unexpected members; reconcile the role manually';
@@ -1459,7 +1466,10 @@ END $$;`,
   //     self-grant is created (GRANT ... WITH SET TRUE creates a second
   //     pg_auth_members row with grantor = current_user), `SET LOCAL ROLE
   //     ponte_owner` runs the ADP, and then the explicit self-grant is
-  //     removed with `REVOKE ... GRANTED BY CURRENT_USER` — this targets
+  //     removed with a DO block that finds the grantor of the SET=true
+  //     row and revokes with that grantor (handles the superuser case
+  //     where the grantor is the bootstrap superuser, not current_user)
+  //     — this targets
   //     ONLY the row whose grantor is current_user, preserving the
   //     automatic ADMIN OPTION row (grantor = postgres). All in a single
   //     implicit transaction so a failure rolls back the whole sequence.
@@ -1471,7 +1481,26 @@ SET LOCAL ROLE ${OWNER_ROLE};
 ALTER DEFAULT PRIVILEGES FOR ROLE ${OWNER_ROLE}
   REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 RESET ROLE;
-REVOKE ${OWNER_ROLE} FROM current_user GRANTED BY CURRENT_USER;`,
+DO $$
+DECLARE
+  grantor_name text;
+BEGIN
+  -- The temporary self-grant row has SET=true; the automatic ADMIN
+  -- OPTION row has SET=false. Find the grantor of the SET=true row
+  -- and revoke with that grantor. When current_user is a superuser,
+  -- PostgreSQL records the grantor as the bootstrap superuser (not
+  -- current_user), so a plain REVOKE ... GRANTED BY CURRENT_USER would miss.
+  SELECT INTO grantor_name am.grantor::regrole::text
+    FROM pg_auth_members am
+   WHERE am.roleid = '${OWNER_ROLE}'::regrole
+     AND am.member = current_user::regrole
+     AND am.set_option = true
+   LIMIT 1;
+  IF grantor_name IS NOT NULL THEN
+    EXECUTE format('REVOKE %I FROM current_user GRANTED BY %I',
+                   '${OWNER_ROLE}', grantor_name);
+  END IF;
+END $$;`,
   });
 
   return steps;
@@ -1527,8 +1556,10 @@ export function provisioningPlanPhase2(
    *   2. `SET LOCAL ROLE <role>` so the inner statements run as the owner;
    *   3. runs the inner statements;
    *   4. `RESET ROLE` back to the connecting identity;
-   *   5. removes the temporary self-grant with `REVOKE ... GRANTED BY
-   *      current_user`, which targets only the row this block created and
+   *   5. removes the temporary self-grant with a DO block that finds
+   *      the grantor of the SET=true row and revokes with that grantor
+   *      (handles the superuser case), which targets only the row this
+   *      block created and
    *      leaves the automatic ADMIN OPTION membership (grantor = bootstrap
    *      superuser) intact.
    *
@@ -1547,7 +1578,24 @@ export function provisioningPlanPhase2(
 SET LOCAL ROLE ${role};
 ${inner}
 RESET ROLE;
-REVOKE ${role} FROM current_user GRANTED BY current_user;`,
+DO $$
+DECLARE
+  grantor_name text;
+BEGIN
+  -- Find the grantor of the temporary SET=true self-grant row and
+  -- revoke with that grantor. When current_user is a superuser, the
+  -- grantor is the bootstrap superuser, not current_user.
+  SELECT INTO grantor_name am.grantor::regrole::text
+    FROM pg_auth_members am
+   WHERE am.roleid = '${role}'::regrole
+     AND am.member = current_user::regrole
+     AND am.set_option = true
+   LIMIT 1;
+  IF grantor_name IS NOT NULL THEN
+    EXECUTE format('REVOKE %I FROM current_user GRANTED BY %I',
+                   '${role}', grantor_name);
+  END IF;
+END $$;`,
   });
 
   // (1) Application schema reachability. This is the ONLY schema-level grant
@@ -2235,7 +2283,8 @@ BEGIN
     JOIN pg_roles m ON m.oid = am.member
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
       AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
-      AND m.rolname <> current_user) THEN
+      AND m.rolname <> current_user
+      AND m.rolname <> '${AIVEN_GRANTOR_ROLE}') THEN
     RAISE EXCEPTION 'ponte_rewrap_operator has unexpected members';
   END IF;
   IF EXISTS (

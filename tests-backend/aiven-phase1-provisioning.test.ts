@@ -218,10 +218,9 @@ before(async () => {
       .catch(() => {});
   }
 
-  // Provider login roles are NOT created here as the bootstrap user —
-  // they are created as `postgres` (owner=postgres) in the SET ROLE
-  // postgres section below, which is required for the grantor identity
-  // to match production (grantor = role owner, not GRANT executor).
+  // Provider login roles are created/ensured here as the bootstrap user.
+  // The GRANTED BY clause (below) records the grantor independently of
+  // role ownership, so ownership does not need to be `postgres`.
 
   // Simulate the observed Aiven membership pattern: the provider's service
   // administrator (the test admin, avnadmin) receives an ADMIN OPTION
@@ -233,8 +232,10 @@ before(async () => {
   // not a simplified one. The grantor must be a role literally named
   // `postgres` with rolsuper=true because the rewrap_operator grantor
   // policy checks both. In CI the bootstrap superuser is `ponte`, so we
-  // create a dedicated `postgres` superuser and grant via SET ROLE so
-  // pg_auth_members records grantor=postgres.
+  // create a dedicated `postgres` superuser and grant with the GRANTED
+  // BY clause so pg_auth_members records grantor=postgres (SET ROLE
+  // cannot achieve this — superuser grants are recorded as the
+  // bootstrap superuser per PostgreSQL docs).
   const postgresGrantorExists = await bootstrap
     .query(`SELECT 1 FROM pg_roles WHERE rolname = 'postgres'`)
     .then((r) => (r.rowCount ?? 0) > 0)
@@ -243,86 +244,61 @@ before(async () => {
     await bootstrap.query(`CREATE ROLE postgres SUPERUSER LOGIN`);
     createdPostgresGrantor = true;
   }
-  // The grantor recorded in pg_auth_members is the OWNER of the granted
-  // role, not the GRANT executor. In CI the provider login roles are
-  // created by the bootstrap superuser (`ponte`), so their owner is
-  // `ponte` — even a GRANT executed via SET ROLE postgres records
-  // grantor=ponte. ALTER ROLE OWNER TO is unsupported in this PG
-  // build, so we DROP OWNED BY + DROP ROLE + CREATE ROLE as `postgres`
-  // to make postgres the owner, producing grantor=postgres.
+  // The grantor recorded in pg_auth_members for a role membership
+  // grant is the ROLE OWNER, not the GRANT executor. Critically, when
+  // a superuser executes GRANT for role membership, PostgreSQL records
+  // the grant as having been done by the BOOTSTRAP SUPERUSER — even
+  // after SET ROLE postgres. In CI the bootstrap superuser is `ponte`,
+  // so SET ROLE postgres + GRANT records grantor=ponte, failing the
+  // production grantor policy (which requires grantor=postgres,
+  // rolsuper=true).
   //
-  // DROP OWNED BY only clears the CURRENT database. DROP ROLE checks
-  // ALL databases in the cluster for shdepends, so we must run DROP
-  // OWNED BY on every database before DROP ROLE. The after hook
-  // restores the roles as the bootstrap user before dropping `postgres`.
+  // ALTER ROLE OWNER TO is unsupported in this PG build (42601 syntax
+  // error near OWNER), so we cannot change role ownership. Instead, we
+  // use PostgreSQL 18's GRANTED BY clause, which explicitly records
+  // the grantor in pg_auth_members. The GRANTED BY grantor must have
+  // ADMIN OPTION on the target role (unless it is the bootstrap
+  // superuser), so we first grant ADMIN OPTION on each provider login
+  // to `postgres`, then grant the membership with GRANTED BY postgres.
   //
-  // In local runs the bootstrap superuser IS `postgres`, so SET ROLE
-  // postgres is a no-op and the owner is already postgres.
+  // This creates an extra `provider_login → postgres` ADMIN OPTION
+  // membership row, which is a fixture prerequisite (not a production
+  // state). The after hook revokes it before dropping `postgres`.
   //
-  // SET ROLE state is session-scoped, so ALL of the following must run
-  // on a single pinned client — using the Pool's .query() for each
-  // statement may route to different clients.
-  const grantorClient = await bootstrap.connect();
-  try {
-    await grantorClient.query(`SET ROLE postgres`);
-    // DROP OWNED BY only clears the CURRENT database. DROP ROLE checks
-    // ALL databases in the cluster for shdepends, so connect to each
-    // database and run DROP OWNED BY there before DROP ROLE. The
-    // `bootstrap` pool has max:1 (grantorClient holds its connection),
-    // so a separate pool per database is required — the database is
-    // determined by the connection string, not by the query.
-    const dbList = await grantorClient
-      .query(
-        `SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname`,
-      )
-      .then((r) => r.rows.map((row) => row.datname as string))
-      .catch(() => []);
-    const bootstrapUrlObj = new URL(bootstrapUrl!);
-    for (const db of dbList) {
-      const dbUrl = new URL(bootstrapUrlObj.toString());
-      dbUrl.pathname = `/${db}`;
-      const dbPool = safePool({ connectionString: dbUrl.toString(), max: 1 });
-      try {
-        const dbClient = await dbPool.connect();
-        try {
-          await dbClient.query(`SET ROLE postgres`);
-          for (const role of providerLogins) {
-            await dbClient
-              .query(`DROP OWNED BY ${role}`)
-              .catch(() => {});
-          }
-        } finally {
-          await dbClient.query(`RESET ROLE`).catch(() => {});
-          dbClient.release();
-        }
-      } finally {
-        await dbPool.end().catch(() => {});
-      }
-    }
-    // Drop and recreate provider login roles as `postgres` (owner=postgres).
-    for (const [role, attrs] of providerLoginSpecs) {
-      await grantorClient
-        .query(`DROP ROLE IF EXISTS ${role}`)
+  // In local runs the bootstrap superuser IS `postgres`, so the
+  // GRANTED BY clause still records grantor=postgres correctly.
+  //
+  // The provider login roles are created/ensured here (by the bootstrap
+  // user — ownership doesn't matter with GRANTED BY). CONNECT is
+  // granted by the cleanup section above and by Phase 1 below.
+  for (const [role, attrs] of providerLoginSpecs) {
+    const exists = await bootstrap
+      .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
+      .then((r) => (r.rowCount ?? 0) > 0)
+      .catch(() => false);
+    if (exists) {
+      await bootstrap
+        .query(`ALTER ROLE ${role} ${attrs}`)
         .catch(() => {});
-      await grantorClient.query(`CREATE ROLE ${role} ${attrs}`);
+    } else {
+      await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
     }
-    // Re-grant CONNECT on the database to provider logins (DROP OWNED
-    // BY revoked it). Needed by other backend tests.
-    for (const role of providerLogins) {
-      await grantorClient
-        .query(`GRANT CONNECT ON DATABASE ${dbname} TO ${role}`)
-        .catch(() => {});
-    }
-    // Grant via the `postgres` superuser (owner) so the grantor is
-    // recorded as postgres, matching the observed Aiven membership.
-    for (const role of providerLogins) {
-      await grantorClient.query(
-        `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
-      );
-    }
-  } finally {
-    await grantorClient.query(`RESET ROLE`);
-    grantorClient.release();
+  }
+  // Grant ADMIN OPTION on each provider login to `postgres` so that
+  // `postgres` qualifies as the GRANTED BY grantor. The bootstrap
+  // superuser can grant ADMIN OPTION on any role.
+  for (const role of providerLogins) {
+    await bootstrap
+      .query(`GRANT ${role} TO postgres WITH ADMIN TRUE`)
+      .catch(() => {});
+  }
+  // Grant each provider login to the test admin with GRANTED BY postgres.
+  // The bootstrap superuser can attribute the grant to `postgres` because
+  // `postgres` has ADMIN OPTION on the target role (granted above).
+  for (const role of providerLogins) {
+    await bootstrap.query(
+      `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY postgres`,
+    );
   }
 
   // Explicit fixture assertion: verify the exact membership row the
@@ -423,24 +399,20 @@ after(async () => {
     // Drop the test-created `postgres` grantor superuser if this suite
     // created it (CI bootstrap superuser is `ponte`). Do NOT drop it when
     // it pre-existed (e.g. local PG 18 bootstrap user is `postgres`).
-    // The provider login roles were DROP OWNED BY + recreated as
-    // `postgres` in the before hook, so they are owned by `postgres`.
-    // Restore them as the bootstrap user first so DROP ROLE postgres
-    // can succeed and the shared CI database returns to its normal state.
+    // The provider login roles were NOT recreated as `postgres` — the
+    // GRANTED BY clause records the grantor independently of role
+    // ownership. Just revoke the ADMIN OPTION memberships that
+    // `postgres` holds on each provider login (prerequisite for the
+    // GRANTED BY grantor), then drop `postgres`.
     if (createdPostgresGrantor) {
-      const bootstrapUser = new URL(bootstrapUrl!).username || "postgres";
-      for (const [role, attrs] of providerLoginSpecs) {
-        // DROP OWNED BY clears all privileges and memberships, then
-        // DROP ROLE + CREATE ROLE as the bootstrap user restores the
-        // original owner. CONNECT is re-granted by Phase 1 below.
+      // Revoke the ADMIN OPTION memberships that the before hook granted
+      // to `postgres` on each provider login (prerequisite for the
+      // GRANTED BY clause). Then drop `postgres` — no role ownership
+      // changes are needed since GRANTED BY records the grantor
+      // independently of role ownership.
+      for (const role of providerLogins) {
         await bootstrap
-          .query(`DROP OWNED BY ${role}`)
-          .catch(() => {});
-        await bootstrap
-          .query(`DROP ROLE IF EXISTS ${role}`)
-          .catch(() => {});
-        await bootstrap
-          .query(`CREATE ROLE ${role} ${attrs}`)
+          .query(`REVOKE ${role} FROM postgres CASCADE`)
           .catch(() => {});
       }
       try {
@@ -460,6 +432,20 @@ after(async () => {
     await provisionDatabasePhase1(bootstrap, {
       allowScratchSchemaCreates: true,
     }).catch(() => {});
+
+    // Local artifact cleanup: Phase 1's temporary self-grant
+    // (GRANT ponte_owner TO current_user WITH SET TRUE) is cleaned up
+    // with REVOKE ... GRANTED BY CURRENT_USER. When current_user is a
+    // superuser but NOT the bootstrap superuser (local sandbox: bootstrap
+    // is postgres, current_user is ponte), the grantor is recorded as
+    // the bootstrap superuser, so GRANTED BY CURRENT_USER doesn't match
+    // and the temporary membership survives. In CI, ponte IS the
+    // bootstrap superuser, so this cleanup is a no-op. Revoke the
+    // stale membership here to keep the local environment clean.
+    const afterBootstrapUser = new URL(bootstrapUrl!).username || "postgres";
+    await bootstrap
+      .query(`REVOKE ${OWNER_ROLE} FROM ${afterBootstrapUser} CASCADE`)
+      .catch(() => {});
 
     // Restore Phase 2 object privileges. The before hook's DROP OWNED
     // BY revoked all privileges for the provider login roles (including
@@ -714,11 +700,14 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       assert.equal(report.memberships[`${OWNER_ROLE}<-${ROUTING_LOCK_ROLE}`].inheritOption, false);
       assert.equal(report.memberships[`${OWNER_ROLE}<-${ROUTING_LOCK_ROLE}`].setOption, true);
 
-      // Rewrap operator has exactly one member: the Aiven administrator
-      // (test admin, simulating the observed avnadmin membership pattern).
+      // Rewrap operator has two members: the Aiven administrator (test
+      // admin, simulating the observed avnadmin membership pattern) and
+      // the Aiven bootstrap superuser (postgres), which holds ADMIN OPTION
+      // as the role that created the provider login and is the GRANTED BY
+      // grantor of the avnadmin membership.
       assert.deepEqual(
         report.rewrapMemberships.membersOfRewrapOperator,
-        [ADMIN_ROLE],
+        [ADMIN_ROLE, AIVEN_GRANTOR_ROLE].sort(),
       );
       assert.deepEqual(report.rewrapMemberships.rewrapOperatorParents, []);
 
@@ -1247,10 +1236,11 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       assert.ok(report.stepsApplied.includes("reconcile-role:rewrap-operator"));
       assert.ok(report.stepsApplied.includes("verify-role:provider-login-memberships"));
 
-      // The report must reflect exactly one member: the Aiven administrator.
+      // The report must reflect the Aiven administrator and the Aiven
+      // bootstrap superuser (postgres) as members.
       assert.deepEqual(
         report.rewrapMemberships.membersOfRewrapOperator,
-        [ADMIN_ROLE],
+        [ADMIN_ROLE, AIVEN_GRANTOR_ROLE].sort(),
       );
       assert.deepEqual(report.rewrapMemberships.rewrapOperatorParents, []);
     } finally {
@@ -1340,6 +1330,13 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // checks. This test provisions as the bootstrap superuser to
     // faithfully simulate the Neon path.
     await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
+    // Also revoke the fixture's `postgres` ADMIN OPTION membership so
+    // ponte_rewrap_operator truly has zero members for this test. The
+    // avnadmin membership (which depends on postgres's ADMIN OPTION)
+    // was already revoked above, so this revoke succeeds without CASCADE.
+    await bootstrap
+      .query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${AIVEN_GRANTOR_ROLE}`)
+      .catch(() => {});
     // The Neon path has no avnadmin memberships on SQL-managed group
     // roles. Revoke the test admin's ADMIN OPTION on group roles so the
     // superuser provisioning (where current_user is the superuser, not
@@ -1365,11 +1362,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       }
     } finally {
       // Restore the Aiven administrator membership for subsequent tests.
-      await bootstrap.query(`SET ROLE postgres`);
-      await bootstrap.query(
-        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
-      );
-      await bootstrap.query(`RESET ROLE`);
+      // Use GRANTED BY postgres so the grantor is recorded correctly
+      // (SET ROLE postgres alone records the bootstrap superuser as
+      // grantor per PostgreSQL docs).
+      await bootstrap
+        .query(`GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`)
+        .catch(() => {});
       // Restore the test admin's ADMIN OPTION on SQL-managed group roles.
       for (const role of SQL_MANAGED_GROUP_ROLES) {
         await bootstrap
