@@ -1125,12 +1125,17 @@ DO $$ BEGIN
     -- administrator (explicitly identified as avnadmin, not an arbitrary
     -- current_user) — with the observed Aiven ADMIN OPTION membership
     -- (ADMIN=true, INHERIT=true, SET=true, grantor=postgres superuser).
-    -- Reject every other member.
+    -- Reject every other member, EXCEPT the current provisioner's own
+    -- automatic ADMIN OPTION (PostgreSQL auto-grants ADMIN OPTION to a
+    -- CREATEROLE user on every role it creates; the CI superuser ponte
+    -- gets this on ponte_rewrap_operator when it creates the fixture).
+    -- The provisioner's own ADMIN OPTION row is safe and expected.
     IF EXISTS (
       SELECT 1 FROM pg_auth_members am
       JOIN pg_roles m ON m.oid = am.member
       WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
         AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
+        AND m.rolname <> current_user
     ) THEN
       RAISE EXCEPTION
         'ponte_rewrap_operator has unexpected members; reconcile the role manually';
@@ -1143,7 +1148,7 @@ DO $$ BEGIN
       SELECT 1 FROM pg_auth_members am
       JOIN pg_roles g ON g.oid = am.grantor
       WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-        AND am.member = '${AIVEN_ADMIN_ROLE}'::regrole
+        AND am.member = (SELECT oid FROM pg_roles WHERE rolname = '${AIVEN_ADMIN_ROLE}')
         AND NOT (am.admin_option = true
                  AND am.inherit_option = true
                  AND am.set_option = true
@@ -1309,12 +1314,16 @@ DO $$ BEGIN
   -- ponte_rewrap_operator: allow exactly one member — the Aiven service
   -- administrator (explicitly identified as avnadmin, not an arbitrary
   -- current_user) with the observed Aiven ADMIN OPTION membership.
-  -- Reject every other member. No parent memberships allowed.
+  -- Reject every other member, EXCEPT the current provisioner's own
+  -- automatic ADMIN OPTION (PostgreSQL auto-grants ADMIN OPTION to a
+  -- CREATEROLE user on every role it creates). No parent memberships
+  -- allowed.
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
     JOIN pg_roles m ON m.oid = am.member
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
       AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
+      AND m.rolname <> current_user
   ) THEN
     RAISE EXCEPTION
       'ponte_rewrap_operator has unexpected members; reconcile the role manually';
@@ -1323,7 +1332,7 @@ DO $$ BEGIN
     SELECT 1 FROM pg_auth_members am
     JOIN pg_roles g ON g.oid = am.grantor
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-      AND am.member = '${AIVEN_ADMIN_ROLE}'::regrole
+      AND am.member = (SELECT oid FROM pg_roles WHERE rolname = '${AIVEN_ADMIN_ROLE}')
       AND NOT (am.admin_option = true
                AND am.inherit_option = true
                AND am.set_option = true
@@ -2183,14 +2192,15 @@ BEGIN
     SELECT 1 FROM pg_auth_members am
     JOIN pg_roles m ON m.oid = am.member
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-      AND m.rolname <> '${AIVEN_ADMIN_ROLE}') THEN
+      AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
+      AND m.rolname <> current_user) THEN
     RAISE EXCEPTION 'ponte_rewrap_operator has unexpected members';
   END IF;
   IF EXISTS (
     SELECT 1 FROM pg_auth_members am
     JOIN pg_roles g ON g.oid = am.grantor
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
-      AND am.member = '${AIVEN_ADMIN_ROLE}'::regrole
+      AND am.member = (SELECT oid FROM pg_roles WHERE rolname = '${AIVEN_ADMIN_ROLE}')
       AND NOT (am.admin_option = TRUE AND am.inherit_option = TRUE AND am.set_option = TRUE
                AND g.rolname = '${AIVEN_GRANTOR_ROLE}' AND g.rolsuper)) THEN
     RAISE EXCEPTION 'ponte_rewrap_operator has an Aiven administrator membership with unexpected options or an unexpected grantor';
