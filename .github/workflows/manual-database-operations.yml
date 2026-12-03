@@ -156,21 +156,25 @@ jobs:
 
       - name: Write CA certificate for administrative operation
         env:
-          CA_FILE: "$RUNNER_TEMP/aiven-ca.pem"
           AIVEN_CA_CERT: ${{ secrets.AIVEN_CA_CERT }}
-          PONTE_DATABASE_CA_CERT_PATH: "$RUNNER_TEMP/aiven-ca.pem"
         run: |
           set -euo pipefail
-          if [ -n "${AIVEN_CA_CERT:-}" ]; then
-            # Write the CA PEM to a runner-local temp file. printf with %s
-            # prevents shell history expansion. umask 077 ensures the file
-            # is readable only by the owner. The file is in $RUNNER_TEMP,
-            # which is ephemeral and destroyed when the job finishes.
-            umask 077
-            printf '%s' "$AIVEN_CA_CERT" > "$CA_FILE"
-          else
-            echo "No AIVEN_CA_CERT secret set; CA file not written."
+          # Fail before running the operation if the CA secret is missing.
+          # The Aiven project CA is mandatory for aiven-direct mode.
+          if [ -z "${AIVEN_CA_CERT:-}" ]; then
+            echo "::error::AIVEN_CA_CERT secret is not set. The Aiven project CA certificate is required for administrative operations."
+            exit 1
           fi
+          # Write the CA PEM to the runner temporary directory. $RUNNER_TEMP
+          # is a runtime environment variable available inside `run:` scripts.
+          # printf with %s prevents shell history expansion. umask 077 ensures
+          # the file is readable only by the owner.
+          CA_FILE="${RUNNER_TEMP}/aiven-ca.pem"
+          umask 077
+          printf '%s' "$AIVEN_CA_CERT" > "$CA_FILE"
+          # Export only the file path to subsequent steps via GITHUB_ENV.
+          # The PEM contents never leave this step's environment.
+          echo "PONTE_DATABASE_CA_CERT_PATH=${CA_FILE}" >> "$GITHUB_ENV"
 
       - name: Run database operation
         env:
@@ -186,8 +190,10 @@ jobs:
           # preflights (NODE_ENV, non-loopback URL, no local-only settings)
           # run under the same conditions as the deployed service.
           NODE_ENV: production
-          # The CA file path is set by the previous step. It is only present
-          # when PONTE_DATABASE_POOLING=aiven-direct is active.
+          # Aiven direct mode: the administrative connection is an Aiven
+          # direct Service URI and the CA certificate is mandatory.
+          PONTE_DATABASE_POOLING: aiven-direct
+          # The CA file path was exported to GITHUB_ENV by the previous step.
           PONTE_DATABASE_CA_CERT_PATH: ${{ env.PONTE_DATABASE_CA_CERT_PATH }}
           # An unset repository variable resolves to the EMPTY STRING, not to
           # `undefined`. All three values below are therefore optional and are
@@ -210,6 +216,16 @@ jobs:
           PONTE_DB_OPS_BUSINESS_NAME: ${{ inputs.business_name }}
           PONTE_DB_OPS_CONFIRMATION: ${{ inputs.confirmation }}
         run: npm run db:ops:run
+
+      - name: Clean up temporary CA file
+        if: ${{ always() }}
+        run: |
+          # Remove the temporary CA file regardless of whether the operation
+          # succeeded or failed. The file contains the Aiven project CA and
+          # must not persist on the runner after the job.
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -f "${RUNNER_TEMP}/aiven-ca.pem"
+          fi
 
       - name: Report outcome
         if: ${{ always() }}

@@ -179,16 +179,29 @@ export function adminDatabaseTransport(
 /**
  * Loads the Aiven project CA certificate for administrative transport.
  *
- * Reads the file at the given path and returns the PEM contents. Throws if
- * the file is missing or unreadable — fail closed, never fall back to
- * system roots.
+ * When `required` is true, the path must be configured, the file must
+ * exist and be readable, and the PEM must be nonempty and structurally
+ * plausible. Any missing prerequisite fails closed — no system-root
+ * fallback. When `required` is false (neon-pooler mode), an absent path
+ * returns `{ ok: true }` without error.
  */
 export function loadAdminCaCertificate(
   caPath: string | undefined,
+  required: boolean = false,
 ): { ok: true; ca?: string } | { ok: false; failure: "ADMIN_DATABASE_URL_CA_LOAD_FAILED" } {
-  if (!caPath) return { ok: true };
+  if (!caPath) {
+    if (required) return { ok: false, failure: "ADMIN_DATABASE_URL_CA_LOAD_FAILED" };
+    return { ok: true };
+  }
   try {
-    return { ok: true, ca: readFileSync(caPath, "utf8") };
+    const content = readFileSync(caPath, "utf8");
+    if (content.trim().length === 0) {
+      return { ok: false, failure: "ADMIN_DATABASE_URL_CA_LOAD_FAILED" };
+    }
+    if (!/-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(content)) {
+      return { ok: false, failure: "ADMIN_DATABASE_URL_CA_LOAD_FAILED" };
+    }
+    return { ok: true, ca: content };
   } catch {
     return { ok: false, failure: "ADMIN_DATABASE_URL_CA_LOAD_FAILED" };
   }

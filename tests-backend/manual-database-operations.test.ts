@@ -693,14 +693,24 @@ test("the operation CLI refuses to run outside GitHub Actions", () => {
   assert.match(source, /PONTE_DB_OPS_FORCE_LOCAL/);
   assert.match(source, /GITHUB_ACTIONS/);
   assert.match(source, /guardOperation/);
-  // The URL is validated by the admin transport, never by `new Pool` directly.
-  assert.match(source, /adminDatabaseTransport\(process\.env\.DATABASE_URL\)/);
+  // The URL is resolved through resolveAdminTransport (which reads
+  // PONTE_ADMIN_DATABASE_URL explicitly, never silently falling back to
+  // DATABASE_URL for remote endpoints), and the Pool is built from
+  // adminPoolOptions — never from `new Pool(connectionString)` directly.
+  assert.match(source, /resolveAdminTransport\(process\.env\)/);
+  assert.match(source, /adminPoolOptions/);
+  assert.equal(
+    /new\s+Pool\s*\(\s*process\.env\.DATABASE_URL/.test(source),
+    false,
+    "the CLI must not build a Pool directly from DATABASE_URL",
+  );
   assert.equal(/console\.log\([^)]*DATABASE_URL/.test(source), false);
 });
 
 test("the migration CLI keeps local seeding but refuses it when hosted", () => {
   const source = readFileSync("scripts/database.ts", "utf8");
-  assert.match(source, /adminDatabaseTransport/);
+  assert.match(source, /resolveAdminTransport/);
+  assert.match(source, /adminPoolOptions/);
   assert.match(source, /--verify/);
   // The three local seed inserts survive for CI; each is ON CONFLICT DO NOTHING.
   assert.equal((source.match(/INSERT INTO/g) ?? []).length, 3);

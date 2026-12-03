@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { readFileSync } from "node:fs";
+import { parse as parseConnectionString } from "pg-connection-string";
 
 /**
  * Runtime database transport policy for the zero-cost deployment (Render Free
@@ -150,7 +151,9 @@ export type RuntimeDatabaseConfigFailure =
   | "DATABASE_URL_PROVIDER_HOST_MISMATCH"
   | "DATABASE_URL_SSL_NOT_VERIFIED"
   | "DATABASE_URL_UNSUPPORTED_PARAMETER"
-  | "DATABASE_URL_POOLING_MODE_INVALID";
+  | "DATABASE_URL_POOLING_MODE_INVALID"
+  | "DATABASE_URL_CA_REQUIRED"
+  | "DATABASE_URL_CA_INVALID";
 
 export type RuntimeDatabaseConfigResult =
   | { ok: true; config: RuntimeDatabaseConfig }
@@ -292,25 +295,63 @@ export function declaresVerifiedTls(connectionString: string): boolean {
 }
 
 /**
+ * Validates that a PEM string is structurally plausible.
+ *
+ * A valid PEM certificate file contains at least one `-----BEGIN
+ * CERTIFICATE-----` block followed by `-----END CERTIFICATE-----`. Empty
+ * files, whitespace-only files, and files without a complete PEM block are
+ * rejected. This is a structural check, not a cryptographic validation —
+ * the actual chain verification happens at TLS handshake time via
+ * `rejectUnauthorized: true`.
+ */
+export function isValidPemCertificate(pem: string): boolean {
+  return /-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(
+    pem,
+  );
+}
+
+/**
  * Loads the Aiven project CA certificate from the filesystem path given by
  * `PONTE_DATABASE_CA_CERT_PATH`.
  *
- * Returns the PEM contents as a string, or `undefined` when the path is not
- * configured. Throws a `CA_CERT_LOAD_FAILED` error when the file is missing
- * or unreadable — fail closed, never fall back to system roots.
+ * In `aiven-direct` mode the CA is **mandatory**: the path must be
+ * configured, the file must exist and be readable, and the PEM content must
+ * be nonempty and structurally plausible. Any missing prerequisite fails
+ * closed — no system-root fallback is accepted as a substitute for the
+ * required Aiven project CA.
+ *
+ * In `neon-pooler` mode the CA is optional (Neon uses system roots by
+ * default), and an absent path returns `{}` without error.
  */
 export function loadDatabaseCaCertificate(
   environment: Record<string, string | undefined>,
-): { ca?: string } {
+  required: boolean = false,
+):
+  | { ok: true; ca?: string }
+  | { ok: false; reason: "DATABASE_URL_CA_REQUIRED" | "DATABASE_URL_CA_INVALID" } {
   const caPath = environment[DATABASE_CA_CERT_PATH_VARIABLE];
-  if (!caPath) return {};
-  try {
-    return { ca: readFileSync(caPath, "utf8") };
-  } catch {
-    throw new Error(
-      `PONTE database configuration is invalid: CA certificate file at ${DATABASE_CA_CERT_PATH_VARIABLE} could not be read.`,
-    );
+
+  if (!caPath) {
+    if (required) return { ok: false, reason: "DATABASE_URL_CA_REQUIRED" };
+    return { ok: true };
   }
+
+  let content: string;
+  try {
+    content = readFileSync(caPath, "utf8");
+  } catch {
+    return { ok: false, reason: "DATABASE_URL_CA_INVALID" };
+  }
+
+  if (content.trim().length === 0) {
+    return { ok: false, reason: "DATABASE_URL_CA_INVALID" };
+  }
+
+  if (!isValidPemCertificate(content)) {
+    return { ok: false, reason: "DATABASE_URL_CA_INVALID" };
+  }
+
+  return { ok: true, ca: content };
 }
 
 /**
@@ -378,17 +419,21 @@ export function runtimePoolOptions(
   }
 
   // Aiven direct: explicit parameters, no connectionString.
-  // The password is extracted from the URL using the WHATWG URL API, which
-  // is already used for validation above. pg's Object.assign({}, config,
+  // Use pg-connection-string's parser to correctly decode percent-encoded
+  // credentials. The WHATWG URL API's username/password properties do NOT
+  // decode percent-encoded characters. pg's Object.assign({}, config,
   // parse(connectionString)) would let URL query parameters override the
   // ssl object, so connectionString is deliberately absent.
-  const parsed = new URL(config.connectionString);
+  const conn = parseConnectionString(config.connectionString) as {
+    user?: string;
+    password?: string;
+  };
   return {
     ...base,
     host: config.host,
     port: config.port,
-    user: parsed.username,
-    password: parsed.password,
+    user: conn.user ?? "",
+    password: conn.password ?? "",
     database: config.database,
   };
 }
@@ -420,4 +465,8 @@ export const runtimeDatabaseConfigFailureText: Record<
     "DATABASE_URL carries a query parameter the runtime does not support. Keep only sslmode=verify-full and channel_binding.",
   DATABASE_URL_POOLING_MODE_INVALID:
     "PONTE_DATABASE_POOLING must be either 'neon-pooler' or 'aiven-direct'.",
+  DATABASE_URL_CA_REQUIRED:
+    "PONTE_DATABASE_CA_CERT_PATH must be set when PONTE_DATABASE_POOLING=aiven-direct. Point it at the Aiven project CA PEM file.",
+  DATABASE_URL_CA_INVALID:
+    "The Aiven project CA certificate file at PONTE_DATABASE_CA_CERT_PATH is missing, unreadable, empty, or not a valid PEM certificate.",
 };

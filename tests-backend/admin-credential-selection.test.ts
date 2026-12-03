@@ -1,16 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   resolveAdminConnectionString,
   resolveAdminTransport,
   adminTransportFailureText,
+  adminPoolOptions,
   type AdminTransportFailure,
 } from "../scripts/admin-transport";
 
 /**
  * Tests for administrative credential selection: the explicit
- * PONTE_ADMIN_DATABASE_URL variable, the no-silent-fallback rule, and
- * provider-specific runtime/admin endpoint matching.
+ * PONTE_ADMIN_DATABASE_URL variable, the no-silent-fallback rule,
+ * provider-specific runtime/admin endpoint matching, mandatory CA
+ * certificate, and percent-encoded credential decoding.
  *
  * These cases describe the credential policy, not a live database.
  */
@@ -27,6 +32,43 @@ const LOCAL_DEV =
   "postgresql://ponte:local-only@localhost:54329/ponte";
 const CI_MAIN =
   "postgresql://ponte:ci-only-password@localhost:5432/ponte_test";
+
+const VALID_PEM =
+  "-----BEGIN CERTIFICATE-----\nMIICdzCCAl2gAwIBAgIJAKoK/OC6YI8YMA0GCSqGSIb3DQEBCwUAMBQxEjAQBgNV\n-----END CERTIFICATE-----";
+
+/**
+ * Creates a temporary CA certificate file and returns the file path.
+ * The caller is responsible for cleanup via {@link cleanupCaFile}.
+ */
+function createCaFile(content: string = VALID_PEM): string {
+  const dir = mkdtempSync(join(tmpdir(), "ponte-ca-test-"));
+  const file = join(dir, "ca.pem");
+  writeFileSync(file, content, { mode: 0o600 });
+  return file;
+}
+
+function cleanupCaFile(file: string): void {
+  const dir = join(file, "..");
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // best-effort cleanup
+  }
+}
+
+/**
+ * Returns an environment object with a valid CA file path set, plus an
+ * `cleanup` function to remove the file after the test.
+ */
+function withCaCert(
+  overrides: Record<string, string | undefined> = {},
+): { env: Record<string, string | undefined>; cleanup: () => void } {
+  const caPath = createCaFile();
+  return {
+    env: { PONTE_DATABASE_CA_CERT_PATH: caPath, ...overrides },
+    cleanup: () => cleanupCaFile(caPath),
+  };
+}
 
 function failure(
   environment: Record<string, string | undefined>,
@@ -159,20 +201,26 @@ test("whitespace-only DATABASE_URL fails closed when PONTE_ADMIN_DATABASE_URL is
 
 test("aiven-direct: matching hostname, port, database accepted", () => {
   // Both URLs point at the same Aiven service, same database, different
-  // usernames. This is the valid configuration.
-  const result = resolveAdminTransport({
+  // usernames. This is the valid configuration. A valid CA file must be
+  // present because the Aiven CA is mandatory.
+  const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
     DATABASE_URL: AIVEN_RUNTIME,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.profile, "remote");
-  const runtime = new URL(AIVEN_RUNTIME);
-  const admin = new URL(AIVEN_ADMIN);
-  assert.equal(runtime.hostname, admin.hostname);
-  assert.equal(runtime.port, admin.port);
-  assert.equal(runtime.pathname, admin.pathname);
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.profile, "remote");
+    const runtime = new URL(AIVEN_RUNTIME);
+    const admin = new URL(AIVEN_ADMIN);
+    assert.equal(runtime.hostname, admin.hostname);
+    assert.equal(runtime.port, admin.port);
+    assert.equal(runtime.pathname, admin.pathname);
+  } finally {
+    cleanup();
+  }
 });
 
 test("aiven-direct: different hostname rejected", () => {
@@ -181,31 +229,78 @@ test("aiven-direct: different hostname rejected", () => {
     "pg-otherproject.aivencloud.com",
   );
   // The admin URL points at a different Aiven service than the runtime.
-  // The transport helper validates the admin URL itself; the mismatch is
-  // detected by the operator or a deployment check, not by the transport
-  // helper. The admin URL itself is still valid.
-  // (The transport helper validates the admin URL independently; cross-URL
-  // matching is a deployment concern, not a transport concern.)
-  const result = resolveAdminTransport({
-    PONTE_ADMIN_DATABASE_URL: otherHost,
-    DATABASE_URL: AIVEN_RUNTIME,
-    PONTE_DATABASE_POOLING: "aiven-direct",
-  });
-  // The admin URL itself is structurally valid, so the transport accepts it.
-  assert.equal(result.ok, true);
+  // In aiven-direct mode the runtime and admin URLs must point at the
+  // same Aiven service: matching hostname, port, and database. A hostname
+  // mismatch is rejected by checkRuntimeAdminMatch before any Pool is
+  // created.
+  assert.equal(
+    failure({
+      PONTE_ADMIN_DATABASE_URL: otherHost,
+      DATABASE_URL: AIVEN_RUNTIME,
+      PONTE_DATABASE_POOLING: "aiven-direct",
+    }),
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
+});
+
+test("aiven-direct: different port rejected", () => {
+  const otherPort = AIVEN_ADMIN.replace(":13039", ":22039");
+  // Same hostname and database, different port. The Aiven direct service
+  // listens on a single fixed port; a mismatch indicates a wrong service.
+  assert.equal(
+    failure({
+      PONTE_ADMIN_DATABASE_URL: otherPort,
+      DATABASE_URL: AIVEN_RUNTIME,
+      PONTE_DATABASE_POOLING: "aiven-direct",
+    }),
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
+});
+
+test("aiven-direct: different database rejected", () => {
+  const otherDb = AIVEN_ADMIN.replace(":13039/ponte", ":13039/otherdb");
+  // Same hostname and port, different database name. The runtime and admin
+  // must connect to the same database on the same Aiven service.
+  assert.equal(
+    failure({
+      PONTE_ADMIN_DATABASE_URL: otherDb,
+      DATABASE_URL: AIVEN_RUNTIME,
+      PONTE_DATABASE_POOLING: "aiven-direct",
+    }),
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
+});
+
+test("aiven-direct: same username for runtime and admin rejected", () => {
+  const sameUser = AIVEN_ADMIN.replace("avnadmin", "ponte_app");
+  // The runtime and admin connections must use distinct usernames. Using
+  // the same username for both would defeat the separation of concerns.
+  assert.equal(
+    failure({
+      PONTE_ADMIN_DATABASE_URL: sameUser,
+      DATABASE_URL: AIVEN_RUNTIME,
+      PONTE_DATABASE_POOLING: "aiven-direct",
+    }),
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
 });
 
 test("aiven-direct: runtime and admin use distinct usernames", () => {
-  const result = resolveAdminTransport({
+  const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
     DATABASE_URL: AIVEN_RUNTIME,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  const runtime = new URL(AIVEN_RUNTIME);
-  const admin = new URL(AIVEN_ADMIN);
-  assert.notEqual(runtime.username, admin.username);
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    const runtime = new URL(AIVEN_RUNTIME);
+    const admin = new URL(AIVEN_ADMIN);
+    assert.notEqual(runtime.username, admin.username);
+  } finally {
+    cleanup();
+  }
 });
 
 test("neon-pooler: pooled runtime + direct admin relationship preserved", () => {
@@ -240,14 +335,19 @@ test("neon-pooler: same hostname pooled + direct is also valid", () => {
 });
 
 test("aiven-direct: Pool built without connectionString for Aiven admin", () => {
-  const result = resolveAdminTransport({
+  const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.transport.ssl?.rejectUnauthorized, true);
-  assert.equal(result.transport.max, 1);
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.transport.ssl?.rejectUnauthorized, true);
+    assert.equal(result.transport.max, 1);
+  } finally {
+    cleanup();
+  }
 });
 
 test("neon-pooler: Pool built with connectionString for Neon admin", () => {
@@ -266,35 +366,200 @@ test("neon-pooler: Pool built with connectionString for Neon admin", () => {
 // ---------------------------------------------------------------------------
 
 test("administrative transport always uses max: 1", () => {
-  const cases = [
-    // Remote Aiven
-    {
+  // The Aiven direct case requires a valid CA file.
+  const { env: aivenEnv, cleanup: cleanupAiven } = withCaCert({
+    PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+    PONTE_DATABASE_POOLING: "aiven-direct",
+  });
+  try {
+    const cases: Array<Record<string, string | undefined>> = [
+      // Remote Aiven (with CA)
+      aivenEnv,
+      // Remote Neon
+      {
+        PONTE_ADMIN_DATABASE_URL: NEON_DIRECT,
+        PONTE_DATABASE_POOLING: "neon-pooler",
+      },
+      // Local dev
+      {
+        PONTE_ADMIN_DATABASE_URL: LOCAL_DEV,
+        NODE_ENV: "development",
+        PONTE_DEV_AUTH: "1",
+      },
+      // CI test
+      {
+        PONTE_ADMIN_DATABASE_URL: CI_MAIN,
+        GITHUB_ACTIONS: "true",
+        PONTE_TEST_DATABASE: "1",
+        NODE_ENV: "test",
+      },
+    ];
+    for (const env of cases) {
+      const result = resolveAdminTransport(env);
+      assert.equal(result.ok, true, `expected success for ${JSON.stringify(env)}`);
+      if (!result.ok) continue;
+      assert.equal(result.transport.max, 1);
+    }
+  } finally {
+    cleanupAiven();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Mandatory Aiven CA certificate
+// ---------------------------------------------------------------------------
+
+test("aiven-direct: CA path missing fails closed", () => {
+  // No PONTE_DATABASE_CA_CERT_PATH set. The Aiven project CA is mandatory
+  // in aiven-direct mode.
+  assert.equal(
+    failure({
       PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+      DATABASE_URL: AIVEN_RUNTIME,
       PONTE_DATABASE_POOLING: "aiven-direct",
-    },
-    // Remote Neon
-    {
-      PONTE_ADMIN_DATABASE_URL: NEON_DIRECT,
-      PONTE_DATABASE_POOLING: "neon-pooler",
-    },
-    // Local dev
-    {
-      PONTE_ADMIN_DATABASE_URL: LOCAL_DEV,
-      NODE_ENV: "development",
-      PONTE_DEV_AUTH: "1",
-    },
-    // CI test
-    {
-      PONTE_ADMIN_DATABASE_URL: CI_MAIN,
-      GITHUB_ACTIONS: "true",
-      PONTE_TEST_DATABASE: "1",
-      NODE_ENV: "test",
-    },
-  ];
-  for (const env of cases) {
+    }),
+    "ADMIN_DATABASE_URL_CA_LOAD_FAILED",
+  );
+});
+
+test("aiven-direct: CA file missing fails closed", () => {
+  const caPath = createCaFile(VALID_PEM);
+  cleanupCaFile(caPath);
+  // File was deleted before the call, so it no longer exists.
+  assert.equal(
+    failure({
+      PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+      DATABASE_URL: AIVEN_RUNTIME,
+      PONTE_DATABASE_POOLING: "aiven-direct",
+      PONTE_DATABASE_CA_CERT_PATH: caPath,
+    }),
+    "ADMIN_DATABASE_URL_CA_LOAD_FAILED",
+  );
+});
+
+test("aiven-direct: CA file empty fails closed", () => {
+  const caPath = createCaFile("");
+  try {
+    assert.equal(
+      failure({
+        PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+        DATABASE_URL: AIVEN_RUNTIME,
+        PONTE_DATABASE_POOLING: "aiven-direct",
+        PONTE_DATABASE_CA_CERT_PATH: caPath,
+      }),
+      "ADMIN_DATABASE_URL_CA_LOAD_FAILED",
+    );
+  } finally {
+    cleanupCaFile(caPath);
+  }
+});
+
+test("aiven-direct: CA file malformed PEM fails closed", () => {
+  const caPath = createCaFile("this is not a PEM certificate\nno begin/end blocks");
+  try {
+    assert.equal(
+      failure({
+        PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+        DATABASE_URL: AIVEN_RUNTIME,
+        PONTE_DATABASE_POOLING: "aiven-direct",
+        PONTE_DATABASE_CA_CERT_PATH: caPath,
+      }),
+      "ADMIN_DATABASE_URL_CA_LOAD_FAILED",
+    );
+  } finally {
+    cleanupCaFile(caPath);
+  }
+});
+
+test("aiven-direct: valid CA file accepted", () => {
+  const { env, cleanup } = withCaCert({
+    PONTE_ADMIN_DATABASE_URL: AIVEN_ADMIN,
+    DATABASE_URL: AIVEN_RUNTIME,
+    PONTE_DATABASE_POOLING: "aiven-direct",
+  });
+  try {
     const result = resolveAdminTransport(env);
-    assert.equal(result.ok, true, `expected success for ${JSON.stringify(env)}`);
-    if (!result.ok) continue;
-    assert.equal(result.transport.max, 1);
+    assert.equal(result.ok, true);
+  } finally {
+    cleanup();
+  }
+});
+
+test("neon-pooler: CA path not required (optional)", () => {
+  // In neon-pooler mode, the CA is optional. No CA path means the
+  // connection still succeeds with rejectUnauthorized: true and system roots.
+  const result = resolveAdminTransport({
+    PONTE_ADMIN_DATABASE_URL: NEON_DIRECT,
+    PONTE_DATABASE_POOLING: "neon-pooler",
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.transport.ssl?.rejectUnauthorized, true);
+});
+
+// ---------------------------------------------------------------------------
+// Percent-encoded credential decoding
+// ---------------------------------------------------------------------------
+
+test("aiven-direct: percent-encoded username is decoded in Pool options", () => {
+  // Username contains characters that require percent-encoding: @, :, #.
+  const encodedUser = "%40user%3Aname%231";
+  const decodedUser = "@user:name#1";
+  const connStr =
+    `postgresql://${encodedUser}:pass@pg-myproject.aivencloud.com:13039/ponte?sslmode=verify-full`;
+  const { env, cleanup } = withCaCert({
+    PONTE_ADMIN_DATABASE_URL: connStr,
+    PONTE_DATABASE_POOLING: "aiven-direct",
+  });
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    const options = adminPoolOptions(result.transport);
+    assert.equal(options.user, decodedUser);
+  } finally {
+    cleanup();
+  }
+});
+
+test("aiven-direct: percent-encoded password is decoded in Pool options", () => {
+  // Password contains special characters: @, :, /, %.
+  const encodedPw = "p%40ss%3Aw%2F%25word";
+  const decodedPw = "p@ss:w/%word";
+  const connStr =
+    `postgresql://admin:${encodedPw}@pg-myproject.aivencloud.com:13039/ponte?sslmode=verify-full`;
+  const { env, cleanup } = withCaCert({
+    PONTE_ADMIN_DATABASE_URL: connStr,
+    PONTE_DATABASE_POOLING: "aiven-direct",
+  });
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    const options = adminPoolOptions(result.transport);
+    assert.equal(options.password, decodedPw);
+  } finally {
+    cleanup();
+  }
+});
+
+test("aiven-direct: mixed percent-encoded credentials decoded correctly", () => {
+  const encodedUser = "%40user";
+  const encodedPw = "p%40ss";
+  const connStr =
+    `postgresql://${encodedUser}:${encodedPw}@pg-myproject.aivencloud.com:13039/ponte?sslmode=verify-full`;
+  const { env, cleanup } = withCaCert({
+    PONTE_ADMIN_DATABASE_URL: connStr,
+    PONTE_DATABASE_POOLING: "aiven-direct",
+  });
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    const options = adminPoolOptions(result.transport);
+    assert.equal(options.user, "@user");
+    assert.equal(options.password, "p@ss");
+  } finally {
+    cleanup();
   }
 });

@@ -48,6 +48,7 @@ const workflow = yaml.load(workflowSource) as {
         env?: Record<string, string>;
         uses?: string;
         with?: Record<string, unknown>;
+        if?: string;
       }>;
     }
   >;
@@ -625,9 +626,21 @@ test("validation runs before the database secret is in scope", () => {
     1,
   );
   assert.equal(validateEnv.DATABASE_URL, undefined);
+  assert.equal(validateEnv.PONTE_ADMIN_DATABASE_URL, undefined);
+  // The operating step receives the admin URL through the explicit
+  // PONTE_ADMIN_DATABASE_URL variable, never through DATABASE_URL.
+  assert.equal(operateEnv.DATABASE_URL, undefined);
   assert.equal(
-    operateEnv.DATABASE_URL,
+    operateEnv.PONTE_ADMIN_DATABASE_URL,
     "${{ secrets.PONTE_DATABASE_URL_DIRECT }}",
+  );
+  // Aiven direct mode is selected explicitly on the operating step.
+  assert.equal(operateEnv.PONTE_DATABASE_POOLING, "aiven-direct");
+  // The CA certificate path is set on the operating step (exported by the
+  // previous CA-writing step via GITHUB_ENV).
+  assert.equal(
+    operateEnv.PONTE_DATABASE_CA_CERT_PATH,
+    "${{ env.PONTE_DATABASE_CA_CERT_PATH }}",
   );
   // Inputs reach the shell only as environment variables.
   for (const step of [validateStep, operateStep]) {
@@ -663,11 +676,12 @@ test("forbidden database commands never appear in the workflow", () => {
       `${statement} must not appear`,
     );
   }
-  // The only `run:` commands are the guard, install, validate, operate, report.
+  // The only `run:` commands are: guard, install, validate, CA-write,
+  // operate, CA-cleanup, report. (checkout and setup-node use `uses:`.)
   const runs = workflow.jobs.operate.steps
     .map((step) => step.run)
     .filter((value): value is string => typeof value === "string");
-  assert.equal(runs.length, 5);
+  assert.equal(runs.length, 7);
 });
 
 test("the operating step runs as production with the demo mirror variables", () => {
@@ -725,9 +739,21 @@ test("the operating step applies the provisioning preflights before a pool", () 
   // `demo-verify` must be able to run after the demo is enabled, so the demo
   // preflight receives verifyOnly for it.
   assert.match(source, /verifyOnly/);
-  // The guard still runs first, and the secret is read only after both.
+  // The guard still runs first, and the admin transport is resolved only
+  // after both preflights. The script passes process.env to
+  // resolveAdminTransport, which reads PONTE_ADMIN_DATABASE_URL explicitly
+  // — never silently falling back to DATABASE_URL for remote endpoints.
   assert.ok(source.indexOf("guardOperation(readInputs") < preflightCall);
-  assert.ok(source.indexOf("process.env.DATABASE_URL") > preflightCall);
+  assert.ok(
+    source.indexOf("resolveAdminTransport(process.env)") > preflightCall,
+    "admin transport must be resolved after the preflight",
+  );
+  // The script must not read DATABASE_URL directly for admin operations.
+  assert.equal(
+    /process\.env\.DATABASE_URL/.test(source),
+    false,
+    "the script must not read DATABASE_URL directly",
+  );
 });
 
 test("the workflow never enables the public demo and never edits env on Render", () => {
@@ -862,13 +888,118 @@ test("the secret is out of scope for checkout, install and validation", () => {
   for (const step of job.steps.filter((step) => step.uses)) {
     assert.equal(JSON.stringify(step).includes("secrets."), false, step.uses);
   }
-  // The install and validation steps are the last two before the operation and
-  // neither receives a connection string.
-  const install = job.steps[operateIndex - 2];
-  assert.match(install.run ?? "", /npm ci/);
+  // The install and validation steps must not receive a connection string.
+  // They are found by content, not by position, because the CA-writing step
+  // now sits between validation and the operation.
+  const install = job.steps.find((step) => step.run?.includes("npm ci"));
+  assert.ok(install);
   assert.equal(install.env, undefined);
-  const validate = job.steps[operateIndex - 1];
-  assert.match(validate.run ?? "", /db:ops:validate/);
+  const validate = job.steps.find((step) =>
+    step.run?.includes("db:ops:validate"),
+  );
+  assert.ok(validate);
   assert.equal((validate.env ?? {}).DATABASE_URL, undefined);
+  assert.equal((validate.env ?? {}).PONTE_ADMIN_DATABASE_URL, undefined);
   assert.equal(JSON.stringify(validate).includes(secret), false);
+});
+
+/* -------------------------------------------------------------------------- *
+ * CA certificate delivery: writing, propagation, cleanup
+ * -------------------------------------------------------------------------- */
+
+test("the CA-writing step writes the PEM to the runner temp directory", () => {
+  const job = workflow.jobs.operate;
+  const caStep = job.steps.find((step) =>
+    step.run?.includes("AIVEN_CA_CERT"),
+  );
+  assert.ok(caStep, "a CA-writing step must exist");
+  // The CA secret is read from the workflow secret, not from a variable.
+  assert.equal(
+    caStep.env?.AIVEN_CA_CERT,
+    "${{ secrets.AIVEN_CA_CERT }}",
+  );
+  // The run script uses $RUNNER_TEMP and writes with restrictive permissions.
+  assert.match(caStep.run ?? "", /RUNNER_TEMP/);
+  assert.match(caStep.run ?? "", /umask 077/);
+  // The PEM contents are never echoed or printed.
+  assert.equal(
+    /echo\s+["']?\$\{?AIVEN_CA_CERT/.test(caStep.run ?? ""),
+    false,
+    "CA secret must not be echoed",
+  );
+  // A missing CA secret fails the step before the operation.
+  assert.match(caStep.run ?? "", /AIVEN_CA_CERT secret is not set/);
+});
+
+test("the CA path is propagated to the operation step via GITHUB_ENV", () => {
+  const job = workflow.jobs.operate;
+  const caStep = job.steps.find((step) =>
+    step.run?.includes("AIVEN_CA_CERT"),
+  );
+  const operateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(caStep && operateStep);
+  // The CA-writing step exports the path to GITHUB_ENV.
+  assert.match(caStep.run ?? "", /GITHUB_ENV/);
+  // The operation step reads the path from the environment set by GITHUB_ENV.
+  assert.equal(
+    operateStep.env?.PONTE_DATABASE_CA_CERT_PATH,
+    "${{ env.PONTE_DATABASE_CA_CERT_PATH }}",
+  );
+  // The operation step selects aiven-direct mode explicitly.
+  assert.equal(operateStep.env?.PONTE_DATABASE_POOLING, "aiven-direct");
+  // The CA-writing step must run before the operation step.
+  const caIndex = job.steps.findIndex((step) =>
+    step.run?.includes("AIVEN_CA_CERT"),
+  );
+  const opIndex = job.steps.findIndex((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(caIndex < opIndex, "CA must be written before the operation");
+});
+
+test("the temporary CA file is deleted in an always() cleanup step", () => {
+  const job = workflow.jobs.operate;
+  const cleanupStep = job.steps.find(
+    (step) => step.run?.includes("aiven-ca.pem") && !step.run?.includes("AIVEN_CA_CERT"),
+  );
+  assert.ok(cleanupStep, "a CA cleanup step must exist");
+  // The cleanup runs regardless of the operation's outcome.
+  assert.equal(cleanupStep.if, "${{ always() }}");
+  // The cleanup removes the temp file.
+  assert.match(cleanupStep.run ?? "", /rm\s+-f\s+.*aiven-ca\.pem/);
+  // The cleanup step must not print the CA contents.
+  assert.equal(
+    /cat\s+.*aiven-ca/.test(cleanupStep.run ?? ""),
+    false,
+    "cleanup must not print CA contents",
+  );
+  // The cleanup step runs after the operation.
+  const opIndex = job.steps.findIndex((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  const cleanupIndex = job.steps.findIndex(
+    (step) =>
+      step.run?.includes("aiven-ca.pem") &&
+      !step.run?.includes("AIVEN_CA_CERT"),
+  );
+  assert.ok(cleanupIndex > opIndex, "cleanup must run after the operation");
+});
+
+test("the CA secret is never printed in any step", () => {
+  for (const step of workflow.jobs.operate.steps) {
+    if (!step.run) continue;
+    // No step may echo, cat, or otherwise print the AIVEN_CA_CERT value.
+    assert.equal(
+      /echo\s+["']?\$\{?AIVEN_CA_CERT/.test(step.run),
+      false,
+      `step ${step.name ?? "(unnamed)"} must not print the CA secret`,
+    );
+    assert.equal(
+      /cat\s+.*AIVEN_CA_CERT/.test(step.run),
+      false,
+      `step ${step.name ?? "(unnamed)"} must not cat the CA secret`,
+    );
+  }
 });

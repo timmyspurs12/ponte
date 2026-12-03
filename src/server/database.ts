@@ -69,21 +69,20 @@ function createPool(): Pool {
     );
   }
 
-  // For Aiven direct mode, load the project CA certificate. The CA is loaded
-  // once at startup; a missing or unreadable file fails closed.
-  const ca =
-    parsed.config.mode === "aiven-direct"
-      ? (() => {
-          try {
-            const result = loadDatabaseCaCertificate(process.env);
-            return result.ca;
-          } catch (error) {
-            throw new Error(
-              `PONTE database configuration is invalid: ${(error as Error).message}`,
-            );
-          }
-        })()
-      : undefined;
+  // For Aiven direct mode, the project CA certificate is mandatory. The
+  // path must be configured, the file must exist and be readable, and the
+  // PEM must be structurally valid. Any missing prerequisite fails closed —
+  // no system-root fallback.
+  let ca: string | undefined;
+  if (parsed.config.mode === "aiven-direct") {
+    const caResult = loadDatabaseCaCertificate(process.env, true);
+    if (!caResult.ok) {
+      throw new Error(
+        `PONTE database configuration is invalid: ${caResult.reason} — ${runtimeDatabaseConfigFailureText[caResult.reason]}`,
+      );
+    }
+    ca = caResult.ca;
+  }
 
   return new Pool(runtimePoolOptions(parsed.config, ca));
 }

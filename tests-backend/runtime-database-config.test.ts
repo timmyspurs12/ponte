@@ -571,3 +571,60 @@ test("the administrative transport rejects weak TLS in aiven-direct mode", () =>
   if (result.ok) return;
   assert.equal(result.failure, "ADMIN_DATABASE_URL_SSL_NOT_VERIFIED");
 });
+
+// ---------------------------------------------------------------------------
+// Percent-encoded credential decoding (runtime Pool builder)
+// ---------------------------------------------------------------------------
+
+test("aiven-direct: percent-encoded username decoded in runtime pool options", () => {
+  const encodedUser = "%40user%3Aname%231";
+  const decodedUser = "@user:name#1";
+  const parsed = parseRuntimeDatabaseUrl(
+    { DATABASE_URL: aivenUrl("", `${encodedUser}:pw`) },
+    { requirePooled: true, mode: "aiven-direct" },
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  const options = runtimePoolOptions(parsed.config) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(options.user, decodedUser);
+  assert.equal("connectionString" in options, false);
+});
+
+test("aiven-direct: percent-encoded password decoded in runtime pool options", () => {
+  const encodedPw = "p%40ss%3Aw%2F%25word";
+  const decodedPw = "p@ss:w/%word";
+  const parsed = parseRuntimeDatabaseUrl(
+    { DATABASE_URL: aivenUrl("", `admin:${encodedPw}`) },
+    { requirePooled: true, mode: "aiven-direct" },
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  const options = runtimePoolOptions(parsed.config) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(options.password, decodedPw);
+});
+
+test("aiven-direct: mixed percent-encoded runtime credentials decoded correctly", () => {
+  const encodedUser = "%40user";
+  const encodedPw = "p%40ss";
+  const parsed = parseRuntimeDatabaseUrl(
+    { DATABASE_URL: aivenUrl("", `${encodedUser}:${encodedPw}`) },
+    { requirePooled: true, mode: "aiven-direct" },
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+
+  const options = runtimePoolOptions(parsed.config) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(options.user, "@user");
+  assert.equal(options.password, "p@ss");
+});

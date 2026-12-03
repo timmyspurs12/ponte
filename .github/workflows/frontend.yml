@@ -221,6 +221,12 @@ jobs:
     env:
       NEXT_TELEMETRY_DISABLED: '1'
       PONTE_BOOTSTRAP_DATABASE_URL: postgres://ponte:ci-only-password@localhost:5432/ponte_test
+      # The explicit administrative connection for the CI test exception.
+      # GITHUB_ACTIONS=true is supplied automatically by GitHub Actions.
+      # PONTE_TEST_DATABASE=1 declares this as a recognised CI test database.
+      # The endpoint (localhost:5432/ponte_test) matches the CI test profile.
+      PONTE_ADMIN_DATABASE_URL: postgres://ponte:ci-only-password@localhost:5432/ponte_test
+      PONTE_TEST_DATABASE: '1'
     steps:
       # actions/checkout v5.1.0
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -248,7 +254,7 @@ jobs:
       - name: Assert Phase 1 provisioning rejects PostgreSQL 15
         run: |
           set +e
-          DATABASE_URL=$PONTE_BOOTSTRAP_DATABASE_URL npm run db:provision -- --phase 1 --test > /tmp/pg15-provision.log 2>&1
+          PONTE_ADMIN_DATABASE_URL=$PONTE_BOOTSTRAP_DATABASE_URL npm run db:provision -- --phase 1 --test > /tmp/pg15-provision.log 2>&1
           code=$?
           set -e
           echo "Phase 1 provisioning exit code on PostgreSQL 15: ${code}"

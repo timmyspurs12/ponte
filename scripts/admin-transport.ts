@@ -36,6 +36,7 @@
  * scripts that run under plain Node in GitHub Actions.
  */
 
+import { parse as parseConnectionString } from "pg-connection-string";
 import {
   adminDatabaseFailureText,
   adminDatabaseTransport,
@@ -76,6 +77,7 @@ export type AdminTransportFailure =
   | "ADMIN_DATABASE_URL_UNCONFIGURED"
   | "ADMIN_DATABASE_URL_INVALID"
   | "ADMIN_DATABASE_URL_CA_LOAD_FAILED"
+  | "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH"
   | AdminDatabaseFailure;
 
 export type AdminTransportConfig = Omit<AdminDatabaseTransport, "ssl"> & {
@@ -137,6 +139,59 @@ export function classifyAdminEndpoint(
   // Anything else — including CI endpoints without the flags, arbitrary
   // loopback URLs, and all remote hosts — is classified as remote.
   return "remote";
+}
+
+/**
+ * Provider-specific runtime/admin endpoint matching.
+ *
+ * In `aiven-direct` mode, the runtime (`DATABASE_URL`) and administrative
+ * (`PONTE_ADMIN_DATABASE_URL`) connections must point at the **same Aiven
+ * service**: matching hostname, port, and database name, with **distinct
+ * usernames**. A mismatch is rejected before any Pool is created.
+ *
+ * In `neon-pooler` mode, the existing pooled-runtime/direct-admin
+ * relationship is preserved — the runtime uses the `-pooler` endpoint and
+ * the admin uses the direct endpoint. These have different hostnames, which
+ * is expected and valid. No exact hostname or port equality is required.
+ *
+ * Returns `null` when the check passes, or a failure reason when it does
+ * not.
+ */
+export function checkRuntimeAdminMatch(
+  adminConnectionString: string,
+  runtimeConnectionString: string | undefined,
+  mode: DatabasePoolingMode,
+): AdminTransportFailure | null {
+  if (mode !== "aiven-direct") return null;
+  if (!runtimeConnectionString) return null;
+
+  let adminUrl: URL;
+  let runtimeUrl: URL;
+  try {
+    adminUrl = new URL(adminConnectionString);
+    runtimeUrl = new URL(runtimeConnectionString);
+  } catch {
+    return "ADMIN_DATABASE_URL_INVALID";
+  }
+
+  if (adminUrl.hostname !== runtimeUrl.hostname) {
+    return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
+  }
+  const adminPort = adminUrl.port ? Number(adminUrl.port) : 5432;
+  const runtimePort = runtimeUrl.port ? Number(runtimeUrl.port) : 5432;
+  if (adminPort !== runtimePort) {
+    return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
+  }
+  const adminDb = adminUrl.pathname.replace(/^\//, "");
+  const runtimeDb = runtimeUrl.pathname.replace(/^\//, "");
+  if (adminDb !== runtimeDb) {
+    return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
+  }
+  if (adminUrl.username === runtimeUrl.username) {
+    return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
+  }
+
+  return null;
 }
 
 /**
@@ -220,10 +275,29 @@ export function resolveAdminTransport(
     return { ok: false, failure: "ADMIN_DATABASE_URL_INVALID" };
   }
 
-  // Load the CA certificate for Aiven direct mode.
+  // Provider-specific runtime/admin endpoint matching.
+  // In aiven-direct mode, the runtime and admin URLs must point at the
+  // same Aiven service (matching host, port, database) with distinct
+  // usernames. In neon-pooler mode, the pooled-runtime/direct-admin
+  // relationship is preserved without requiring matching host or port.
+  const matchFailure = checkRuntimeAdminMatch(
+    connectionString,
+    environment.DATABASE_URL,
+    poolingMode.mode,
+  );
+  if (matchFailure) {
+    return { ok: false, failure: matchFailure };
+  }
+
+  // The Aiven project CA is mandatory in aiven-direct mode. The path must
+  // be configured, the file must exist and be readable, and the PEM must be
+  // structurally valid. No system-root fallback.
   let ca: string | undefined;
   if (poolingMode.mode === "aiven-direct") {
-    const caResult = loadDatabaseCaCertificate(environment);
+    const caResult = loadDatabaseCaCertificate(environment, true);
+    if (!caResult.ok) {
+      return { ok: false, failure: "ADMIN_DATABASE_URL_CA_LOAD_FAILED" };
+    }
     ca = caResult.ca;
   }
 
@@ -263,11 +337,18 @@ export function adminPoolOptions(transport: AdminTransportConfig): Record<string
   const ssl = transport.ssl ? transport.ssl : undefined;
 
   if (isAivenDirect) {
+    // Use pg-connection-string's parser to correctly decode percent-encoded
+    // credentials. The WHATWG URL API's username/password properties do NOT
+    // decode percent-encoded characters.
+    const conn = parseConnectionString(transport.connectionString) as {
+      user?: string;
+      password?: string;
+    };
     return {
       host: transport.host,
       port: transport.port,
-      user: parsed.username,
-      password: parsed.password,
+      user: conn.user ?? "",
+      password: conn.password ?? "",
       database: transport.database,
       ...(ssl ? { ssl } : {}),
       max: transport.max,
@@ -291,4 +372,6 @@ export const adminTransportFailureText: Record<AdminTransportFailure, string> = 
   ...adminDatabaseFailureText,
   ADMIN_DATABASE_URL_UNCONFIGURED:
     "The administrative database URL is not set. Set PONTE_ADMIN_DATABASE_URL, or use a recognised local development or CI test endpoint.",
+  ADMIN_DATABASE_URL_ENDPOINT_MISMATCH:
+    "In aiven-direct mode, the administrative URL must match the runtime URL's hostname, port, and database name, with a distinct administrative username.",
 };

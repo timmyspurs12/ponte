@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   classifyAdminEndpoint,
   resolveAdminTransport,
@@ -20,6 +23,42 @@ const AIVEN_URL = "postgresql://ponte_app:pw@pg-myproject.aivencloud.com:13039/p
 const LOCAL_DEV_URL = "postgresql://ponte:local-only@localhost:54329/ponte";
 const CI_MAIN_URL = "postgresql://ponte:ci-only-password@localhost:5432/ponte_test";
 const CI_ISOLATED_URL = "postgresql://ponte:ci-only-isolated-password@localhost:5433/ponte_isolated";
+
+const VALID_PEM =
+  "-----BEGIN CERTIFICATE-----\nMIICdzCCAl2gAwIBAgIJAKoK/OC6YI8YMA0GCSqGSIb3DQEBCwUAMBQxEjAQBgNV\n-----END CERTIFICATE-----";
+
+/**
+ * Creates a temporary CA certificate file and returns the file path.
+ */
+function createCaFile(content: string = VALID_PEM): string {
+  const dir = mkdtempSync(join(tmpdir(), "ponte-gate-ca-test-"));
+  const file = join(dir, "ca.pem");
+  writeFileSync(file, content, { mode: 0o600 });
+  return file;
+}
+
+function cleanupCaFile(file: string): void {
+  const dir = join(file, "..");
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // best-effort cleanup
+  }
+}
+
+/**
+ * Returns an environment object with a valid CA file path set, plus a
+ * `cleanup` function.
+ */
+function withCaCert(
+  overrides: Record<string, string | undefined> = {},
+): { env: Record<string, string | undefined>; cleanup: () => void } {
+  const caPath = createCaFile();
+  return {
+    env: { PONTE_DATABASE_CA_CERT_PATH: caPath, ...overrides },
+    cleanup: () => cleanupCaFile(caPath),
+  };
+}
 
 function failure(
   environment: Record<string, string | undefined>,
@@ -243,35 +282,47 @@ test("local dev endpoint fails closed without PONTE_DEV_AUTH", () => {
 // ---------------------------------------------------------------------------
 
 test("production Aiven URL with NODE_ENV unset requires strict validation", () => {
-  const result = resolveAdminTransport({
+  const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_URL,
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.profile, "remote");
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.profile, "remote");
+  } finally {
+    cleanup();
+  }
 });
 
 test("Aiven URL with NODE_ENV=development still requires strict validation", () => {
-  const result = resolveAdminTransport({
+  const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_URL,
     NODE_ENV: "development",
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.profile, "remote");
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.profile, "remote");
+  } finally {
+    cleanup();
+  }
 });
 
 test("invalid Aiven URL fails closed", () => {
   const invalidAiven = "postgresql://ponte_app:pw@pg-myproject.aivencloud.com:13039/ponte?sslmode=require";
-  assert.equal(
-    failure({
-      PONTE_ADMIN_DATABASE_URL: invalidAiven,
-      PONTE_DATABASE_POOLING: "aiven-direct",
-    }),
-    "ADMIN_DATABASE_URL_SSL_NOT_VERIFIED",
-  );
+  const { env, cleanup } = withCaCert({
+    PONTE_ADMIN_DATABASE_URL: invalidAiven,
+    PONTE_DATABASE_POOLING: "aiven-direct",
+  });
+  try {
+    assert.equal(failure(env), "ADMIN_DATABASE_URL_SSL_NOT_VERIFIED");
+  } finally {
+    cleanup();
+  }
 });
 
 test("unrecognised remote database fails closed", () => {
@@ -286,17 +337,22 @@ test("unrecognised remote database fails closed", () => {
 });
 
 test("remote URL with CI flags does not grant raw Pool", () => {
-  const result = resolveAdminTransport({
+  const { env, cleanup } = withCaCert({
     PONTE_ADMIN_DATABASE_URL: AIVEN_URL,
     GITHUB_ACTIONS: "true",
     PONTE_TEST_DATABASE: "1",
     PONTE_DATABASE_POOLING: "aiven-direct",
   });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.profile, "remote");
-  // The transport is strict, not a raw Pool.
-  assert.equal(result.transport.ssl?.rejectUnauthorized, true);
+  try {
+    const result = resolveAdminTransport(env);
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.profile, "remote");
+    // The transport is strict, not a raw Pool.
+    assert.equal(result.transport.ssl?.rejectUnauthorized, true);
+  } finally {
+    cleanup();
+  }
 });
 
 test("remote URL with PONTE_TEST_DATABASE=1 but non-CI endpoint fails closed", () => {
