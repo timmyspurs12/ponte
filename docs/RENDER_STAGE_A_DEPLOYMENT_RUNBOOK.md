@@ -684,8 +684,9 @@ In **Settings → Secrets and variables → Actions**:
 
 | Name | Value |
 | --- | --- |
+| `PONTE_DATABASE_URL` | The deployed runtime connection URL (Neon pooled or Aiven direct). Mapped to `DATABASE_URL` in the workflow operating step. Used for endpoint validation and production preflight only — **never** used as the administrative credential. |
 | `PONTE_DATABASE_URL_DIRECT` | The direct (Neon direct or Aiven direct) administrative connection string. Mapped to `PONTE_ADMIN_DATABASE_URL` in the workflow operating step. |
-| `AIVEN_CA_CERT` | **(Aiven direct only)** The Aiven project CA PEM file contents. Written to a runner-local temp file before each administrative operation. |
+| `AIVEN_CA_CERT` | **(Aiven direct only)** The Aiven project CA PEM file contents. Written to a runner-local temp file before each administrative operation. Not required in neon-pooler mode. |
 
 `PONTE_DB_OPERATORS` is the authorization boundary. A login not on the list
 fails the first workflow step, and the same check runs again inside the CLI.
@@ -1409,7 +1410,27 @@ every deploy/restart, so it survives the ephemeral filesystem. Set
 
 **GitHub Actions administrative operations:** Store the CA PEM as a GitHub
 Actions secret named `AIVEN_CA_CERT`. The workflow writes it to a temporary
-file under `$RUNNER_TEMP` before running the administrative command:
+file under `$RUNNER_TEMP` **only when `PONTE_DATABASE_POOLING` is set to
+`aiven-direct`**. In the default `neon-pooler` mode, this step is skipped
+entirely because Neon uses system roots and no Aiven project CA is required.
+The CA-writing step is conditional on the provider mode:
+
+```yaml
+- name: Write CA certificate for administrative operation
+  if: ${{ vars.PONTE_DATABASE_POOLING == 'aiven-direct' }}
+  env:
+    AIVEN_CA_CERT: ${{ secrets.AIVEN_CA_CERT }}
+  run: |
+    set -euo pipefail
+    if [ -z "${AIVEN_CA_CERT:-}" ]; then
+      echo "::error::AIVEN_CA_CERT secret is not set."
+      exit 1
+    fi
+    CA_FILE="${RUNNER_TEMP}/aiven-ca.pem"
+    umask 077
+    printf '%s' "$AIVEN_CA_CERT" > "$CA_FILE"
+    echo "PONTE_DATABASE_CA_CERT_PATH=${CA_FILE}" >> "$GITHUB_ENV"
+```
 
 ```yaml
 - name: Write CA certificate
@@ -1441,6 +1462,21 @@ manual workflow maps the `PONTE_DATABASE_URL_DIRECT` secret to
 `PONTE_ADMIN_DATABASE_URL` in the operating step. Administrative scripts
 never fall back to `DATABASE_URL` for remote endpoints — a missing
 `PONTE_ADMIN_DATABASE_URL` fails closed.
+
+The workflow also supplies the deployed runtime connection URL via the
+`PONTE_DATABASE_URL` secret (mapped to `DATABASE_URL`). This is used for
+runtime production preflights in both provider modes and, in `aiven-direct`
+mode, feeds the endpoint-matching check that validates the administrative
+connection targets the same Aiven service as the runtime connection. It is
+**never** used as an administrative credential.
+
+The workflow selects the provider mode from the repository variable
+`vars.PONTE_DATABASE_POOLING`, defaulting to `neon-pooler` when unset:
+
+| `PONTE_DATABASE_POOLING` value | Endpoint policy |
+| --- | --- |
+| *(unset)* or `neon-pooler` | Pooled runtime endpoint + direct admin endpoint. No hostname-equality requirement. No Aiven CA. |
+| `aiven-direct` | Same service hostname, port, and database with distinct canonicalised usernames. Mandatory Aiven CA. |
 
 ### 28f. Connection budget
 

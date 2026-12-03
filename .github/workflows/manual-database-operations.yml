@@ -154,7 +154,11 @@ jobs:
           PONTE_PUBLIC_DEMO_BUSINESS_ID: ${{ vars.PONTE_PUBLIC_DEMO_BUSINESS_ID }}
         run: npm run db:ops:validate
 
+      # The CA certificate is mandatory only in aiven-direct mode. In
+      # neon-pooler mode (the default), Neon uses system roots and no Aiven
+      # project CA is required. This step is skipped entirely for Neon.
       - name: Write CA certificate for administrative operation
+        if: ${{ vars.PONTE_DATABASE_POOLING == 'aiven-direct' }}
         env:
           AIVEN_CA_CERT: ${{ secrets.AIVEN_CA_CERT }}
         run: |
@@ -186,21 +190,25 @@ jobs:
           # administrative scripts never fall back to DATABASE_URL for remote
           # endpoints.
           PONTE_ADMIN_DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL_DIRECT }}
-          # The deployed runtime database URL. This is supplied ONLY so that
-          # the aiven-direct endpoint-matching check can validate that the
-          # administrative connection targets the same Aiven service as the
-          # runtime connection. It is never used as an administrative
-          # credential — PONTE_ADMIN_DATABASE_URL remains the sole admin
-          # connection variable. The runtime and admin URLs use distinct
-          # credentials (different roles).
+          # The deployed runtime database URL. This is supplied for the
+          # runtime preflights in both provider modes. In aiven-direct mode
+          # it also feeds the endpoint-matching check that validates the
+          # admin URL targets the same Aiven service as the runtime
+          # connection. It is never used as an administrative credential —
+          # PONTE_ADMIN_DATABASE_URL remains the sole admin connection
+          # variable. The runtime and admin URLs use distinct credentials
+          # (different roles).
           DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL }}
           # Set explicitly so the provisioning modules' own production
           # preflights (NODE_ENV, non-loopback URL, no local-only settings)
           # run under the same conditions as the deployed service.
           NODE_ENV: production
-          # Aiven direct mode: the administrative connection is an Aiven
-          # direct Service URI and the CA certificate is mandatory.
-          PONTE_DATABASE_POOLING: aiven-direct
+          # The provider/pooling mode is selected from the repository
+          # variable, defaulting to neon-pooler when unset. This must match
+          # the mode the deployed runtime is configured with. The
+          # resolveAdminTransport helper validates the value and fails
+          # closed for any value other than neon-pooler or aiven-direct.
+          PONTE_DATABASE_POOLING: ${{ vars.PONTE_DATABASE_POOLING || 'neon-pooler' }}
           # The CA certificate path is NOT set here. The previous CA-writing
           # step wrote the path to $GITHUB_ENV, which the runner injects into
           # every subsequent step's environment automatically. Overriding it
