@@ -1266,10 +1266,21 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
   test("19. Aiven administrator membership with incorrect options is rejected", async () => {
     // Revoke the correct Aiven administrator membership and re-grant it
     // with INHERIT=false (the observed pattern requires INHERIT=true).
+    // Use SET ROLE postgres + GRANTED BY postgres so the grantor is
+    // postgres (the failure is about wrong options, not wrong grantor).
     await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
-    await bootstrap.query(
-      `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET TRUE, ADMIN TRUE`,
-    );
+    {
+      const grantClient = await bootstrap.connect();
+      try {
+        await grantClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
+        await grantClient.query(
+          `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
+        );
+      } finally {
+        await grantClient.query(`RESET ROLE`).catch(() => {});
+        grantClient.release();
+      }
+    }
     try {
       const { name, pool } = await createFreshDb();
       try {
@@ -1285,9 +1296,18 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       // Restore the correct membership for subsequent tests.
       await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
-      await bootstrap.query(
-        `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
-      );
+      {
+        const restoreClient = await bootstrap.connect();
+        try {
+          await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
+          await restoreClient.query(
+            `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
+          );
+        } finally {
+          await restoreClient.query(`RESET ROLE`).catch(() => {});
+          restoreClient.release();
+        }
+      }
     }
   });
 
@@ -1347,9 +1367,11 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // Also revoke the fixture's `postgres` ADMIN OPTION membership so
     // ponte_rewrap_operator truly has zero members for this test. The
     // avnadmin membership (which depends on postgres's ADMIN OPTION)
-    // was already revoked above, so this revoke succeeds without CASCADE.
+    // was already revoked above. Use CASCADE to clear any residual
+    // dependency tracking that PostgreSQL maintains on the ADMIN OPTION
+    // grant even after the dependent membership is removed.
     await bootstrap
-      .query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${AIVEN_GRANTOR_ROLE}`)
+      .query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${AIVEN_GRANTOR_ROLE} CASCADE`)
       .catch(() => {});
     // The Neon path has no avnadmin memberships on SQL-managed group
     // roles. Revoke the test admin's ADMIN OPTION on group roles so the
@@ -1376,9 +1398,14 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       }
     } finally {
       // Restore the Aiven administrator membership for subsequent tests.
-      // SET ROLE postgres + GRANTED BY postgres: the grantor must be the
-      // current user (PG 16) or possessed of the role's privileges (PG 18).
-      // SET ROLE postgres satisfies both versions.
+      // First re-grant postgres ADMIN OPTION on ponte_rewrap_operator
+      // (the CASCADE revoke above removed it). Then SET ROLE postgres +
+      // GRANTED BY postgres: the grantor must be the current user (PG 16)
+      // or possessed of the role's privileges (PG 18). SET ROLE postgres
+      // satisfies both versions.
+      await bootstrap
+        .query(`GRANT ${REWRAP_OPERATOR_ROLE} TO ${AIVEN_GRANTOR_ROLE} WITH ADMIN TRUE`)
+        .catch(() => {});
       {
         const restoreClient = await bootstrap.connect();
         try {
@@ -1545,14 +1572,16 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       // Restore the ADMIN OPTION membership via the postgres grantor so
       // subsequent tests (and the after-hook cleanup) see the expected
-      // fixture state. Use a pinned client for SET ROLE / GRANT / RESET,
-      // then release it before the verification query (max:1 pool).
+      // fixture state. SET ROLE postgres + GRANTED BY postgres records
+      // grantor=postgres (a plain GRANT records the bootstrap superuser).
+      // Use a pinned client for SET ROLE / GRANT / RESET, then release
+      // it before the verification query (max:1 pool).
       {
         const restoreClient = await bootstrap.connect();
         try {
           await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
           await restoreClient.query(
-            `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+            `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
           );
         } finally {
           await restoreClient.query(`RESET ROLE`);
@@ -1707,12 +1736,14 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
       // Restore the ADMIN OPTION membership via the postgres grantor using
-      // a pinned client for SET ROLE / GRANT / RESET.
+      // a pinned client for SET ROLE / GRANT / RESET. GRANTED BY postgres
+      // records grantor=postgres (a plain GRANT records the bootstrap
+      // superuser as grantor per PostgreSQL docs).
       const restoreClient = await bootstrap.connect();
       try {
         await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
         await restoreClient.query(
-          `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE`,
+          `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
         );
       } finally {
         await restoreClient.query(`RESET ROLE`);
