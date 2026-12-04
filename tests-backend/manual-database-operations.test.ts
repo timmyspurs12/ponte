@@ -174,18 +174,44 @@ test("verify is read-only and reports pending migrations", async () => {
   assert.deepEqual(result.recorded, ["001_foundation"]);
   assert.ok(result.pending.length >= 5);
   assert.equal(result.ledgerPresent, true);
-  assert.equal(statements.length, 2);
   // The existence check precedes the read: on a fresh database the read would
   // raise 42P01 before the operator ever saw a report.
   assert.match(
     statements[0],
     /to_regclass\('(?:public\.)?schema_migrations'\)/,
   );
-  assert.equal(
-    statements[1].startsWith("SELECT name FROM schema_migrations"),
-    true,
+  // The ledger is owned by ponte_owner, so the read runs through the
+  // temporary self-grant owner context: BEGIN, the SET-enabled grant, the
+  // role switch, the read, and a ROLLBACK so nothing survives.
+  const begin = statements.indexOf("BEGIN");
+  const grant = statements.findIndex((sql) =>
+    /GRANT\s+ponte_owner\s+TO\s+current_user\s+WITH\s+INHERIT\s+FALSE,\s+SET\s+TRUE/i.test(
+      sql,
+    ),
   );
+  const roleSwitch = statements.findIndex((sql) =>
+    /^\s*SET\s+LOCAL\s+ROLE\s+ponte_owner/i.test(sql),
+  );
+  const read = statements.findIndex((sql) =>
+    sql.startsWith("SELECT name FROM schema_migrations"),
+  );
+  const rollback = statements.indexOf("ROLLBACK");
+  assert.ok(begin >= 0, "the ledger read must run inside a transaction");
+  assert.ok(grant > begin, "the SET-enabled self-grant must follow BEGIN");
+  assert.ok(
+    roleSwitch > grant,
+    "the owner role switch must follow the temporary grant",
+  );
+  assert.ok(read > roleSwitch, "the ledger read must run as ponte_owner");
+  assert.equal(rollback, statements.length - 1, "the transaction must roll back");
+  // No session-scoped SET may appear: it would outlive the transaction and
+  // leak into whatever the pooler hands the connection to next.
   for (const sql of statements) {
+    assert.equal(
+      /^\s*SET\s/i.test(sql) && !/^\s*SET\s+LOCAL\s/i.test(sql),
+      false,
+      `session-scoped SET is forbidden: ${sql}`,
+    );
     assert.equal(
       /^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE)/i.test(sql),
       false,
@@ -215,7 +241,11 @@ test("a never-migrated database is reported, not crashed", async () => {
     false,
     "reading a table that does not exist is what raised 42P01",
   );
+  // The fresh path must not assume the owner role at all: `ponte_owner` may
+  // not have been provisioned yet, and the early return happens before any
+  // transaction, grant or role switch.
   for (const sql of statements) {
+    assert.equal(/^\s*(BEGIN|GRANT|SET)\b/i.test(sql), false, sql);
     assert.equal(
       /^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE)/i.test(sql),
       false,

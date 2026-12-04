@@ -101,6 +101,34 @@ async function defaultApplyMigrations(pool: Pool, directory?: string) {
   return migrations.applyMigrations(pool, directory);
 }
 
+/**
+ * Reads the verify operation's chain/evidence invariants (`settlements`,
+ * `route_decision_evidence`, `evidence_outbox`) as `ponte_owner`, the owner
+ * of those objects.
+ *
+ * The connecting administrator (e.g. the Aiven `avnadmin` identity) holds no
+ * privileges on them, so a direct read fails with 42501. The reads therefore
+ * run through the migration module's `withOwnerReadContext`: one transaction,
+ * the temporary SET-enabled self-grant, `SET LOCAL ROLE ponte_owner`, the
+ * reads, and a ROLLBACK so no temporary membership survives. Lazy-imported
+ * for the same reason as `defaultApplyMigrations`.
+ */
+async function readVerifyInvariants(pool: Pool) {
+  const migrations = await import("./migrate");
+  return migrations.withOwnerReadContext(pool, (db) =>
+    db.query<{
+      chain_hashes: string;
+      evidence_records: string;
+      outbox_records: string;
+    }>(
+      `SELECT
+         (SELECT count(*) FROM settlements WHERE transaction_hash IS NOT NULL)::text AS chain_hashes,
+         (SELECT count(*) FROM route_decision_evidence)::text AS evidence_records,
+         (SELECT count(*) FROM evidence_outbox)::text AS outbox_records`,
+    ),
+  );
+}
+
 async function defaultBootstrapBusiness(
   pool: Pool,
   input: { businessId: string; businessName: string },
@@ -302,16 +330,11 @@ export async function runDatabaseOperation(
 
     let invariantLine: string;
     if (tablesPresent) {
-      const invariants = await pool.query<{
-        chain_hashes: string;
-        evidence_records: string;
-        outbox_records: string;
-      }>(
-        `SELECT
-           (SELECT count(*) FROM settlements WHERE transaction_hash IS NOT NULL)::text AS chain_hashes,
-           (SELECT count(*) FROM route_decision_evidence)::text AS evidence_records,
-           (SELECT count(*) FROM evidence_outbox)::text AS outbox_records`,
-      );
+      // The invariant tables are owned by `ponte_owner`; the connecting
+      // administrator holds no privileges on them, so the counts are read
+      // through the owner context (temporary self-grant, SET LOCAL ROLE,
+      // ROLLBACK — nothing survives).
+      const invariants = await readVerifyInvariants(pool);
       const row = invariants.rows[0];
       invariantLine = `Chain transactions: ${row?.chain_hashes ?? "unknown"} (expected 0); evidence records: ${row?.evidence_records ?? "unknown"}; outbox records: ${row?.outbox_records ?? "unknown"}.`;
     } else {
