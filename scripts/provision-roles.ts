@@ -31,29 +31,82 @@
  */
 
 import { Pool } from "pg";
+import { pathToFileURL } from "node:url";
 import {
   adminTransportFailureText,
   adminPoolOptions,
   resolveAdminTransport,
 } from "./admin-transport";
 import {
+  parseDatabasePoolingMode,
+  runtimeDatabaseConfigFailureText,
+} from "../src/server/database-config";
+import {
   provisionDatabase,
   PROVISIONING_VERSION,
   type ProvisioningPhase,
 } from "../src/server/database-provisioning";
 
-function parsePhase(argv: string[]): ProvisioningPhase {
+/** The resolved inputs of one `db:provision` run. */
+export type ProvisioningRunOptions = {
+  allowScratchSchemaCreates: boolean;
+  phase: ProvisioningPhase;
+  /**
+   * True when the validated provider selector is `aiven-direct`. Derived only
+   * from `PONTE_DATABASE_POOLING` — never from the connection username or
+   * hostname.
+   */
+  aivenDirect: boolean;
+};
+
+export type ProvisioningRunOptionsResult =
+  | { ok: true; options: ProvisioningRunOptions }
+  | { ok: false; reason: string };
+
+function parsePhase(argv: string[]): ProvisioningPhase | null {
   const index = argv.indexOf("--phase");
   if (index === -1) return "all";
   const value = argv[index + 1];
   if (value === "1" || value === "phase1") return "phase1";
   if (value === "2" || value === "phase2") return "phase2";
   if (value === "all") return "all";
-  console.error(
-    `Provisioning refused: --phase must be 1, 2 or all (got ${value ?? "(none)"}).`,
-  );
-  process.exitCode = 1;
-  throw new Error("invalid phase");
+  return null;
+}
+
+/**
+ * Builds the provisioning run options from the CLI arguments and the
+ * environment.
+ *
+ * The `aivenDirect` flag comes from the validated provider-mode selector
+ * (`PONTE_DATABASE_POOLING`), the single source of truth for the provider
+ * mode. `aiven-direct` activates the Aiven provisioning-identity requirement;
+ * `neon-pooler` and an unset selector preserve the existing Neon behaviour.
+ * An invalid selector fails closed — the Aiven identity requirement is never
+ * silently disabled by a malformed configuration.
+ */
+export function resolveProvisioningRunOptions(
+  argv: string[],
+  environment: Record<string, string | undefined>,
+): ProvisioningRunOptionsResult {
+  const phase = parsePhase(argv);
+  if (phase === null) {
+    return { ok: false, reason: "--phase must be 1, 2 or all" };
+  }
+  const poolingMode = parseDatabasePoolingMode(environment);
+  if (!poolingMode.ok) {
+    return {
+      ok: false,
+      reason: runtimeDatabaseConfigFailureText.DATABASE_URL_POOLING_MODE_INVALID,
+    };
+  }
+  return {
+    ok: true,
+    options: {
+      allowScratchSchemaCreates: argv.includes("--test"),
+      phase,
+      aivenDirect: poolingMode.mode === "aiven-direct",
+    },
+  };
 }
 
 async function main(): Promise<void> {
@@ -70,19 +123,16 @@ async function main(): Promise<void> {
   }
 
   const argv = process.argv.slice(2);
-  let phase: ProvisioningPhase;
-  try {
-    phase = parsePhase(argv);
-  } catch {
+  const run = resolveProvisioningRunOptions(argv, process.env);
+  if (!run.ok) {
+    console.error(`Provisioning refused: ${run.reason}.`);
+    process.exitCode = 1;
     return;
   }
-  const allowScratchSchemaCreates = argv.includes("--test");
+  const { options } = run;
   const pool = new Pool(adminPoolOptions(resolved.transport));
   try {
-    const report = await provisionDatabase(pool, {
-      allowScratchSchemaCreates,
-      phase,
-    });
+    const report = await provisionDatabase(pool, options);
 
     /**
      * The log is deliberately structural. It prints no host, no role password
@@ -123,4 +173,8 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+// Run only when executed directly, so the module's option resolver stays
+// importable by tests without launching a provisioning run.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void main();
+}

@@ -4,6 +4,10 @@ import type {
   ProvisioningPhase,
   ProvisioningReport,
 } from "../src/server/database-provisioning";
+import {
+  parseDatabasePoolingMode,
+  runtimeDatabaseConfigFailureText,
+} from "../src/server/database-config";
 import { readDemoFlag } from "./optional-environment";
 
 /**
@@ -118,14 +122,51 @@ async function defaultBootstrapDemo(
   return demo.bootstrapPublicDemo(pool, input, options);
 }
 
+/**
+ * Resolves the `aivenDirect` flag for role provisioning from the validated
+ * provider-mode selector (`PONTE_DATABASE_POOLING`).
+ *
+ * The flag is derived ONLY from the validated selector — never from the
+ * connection username or hostname. `aiven-direct` activates the Aiven
+ * provisioning-identity requirement (the non-superuser provisioner must be
+ * `avnadmin`); `neon-pooler` and an unset selector preserve the existing
+ * Neon behaviour with the Aiven identity check absent.
+ *
+ * An invalid selector fails closed: the Aiven identity requirement is never
+ * silently disabled by a malformed configuration.
+ */
+export function resolveProvisioningAivenDirect(
+  environment: Record<string, string | undefined>,
+): { ok: true; aivenDirect: boolean } | { ok: false; reason: string } {
+  const poolingMode = parseDatabasePoolingMode(environment);
+  if (!poolingMode.ok) {
+    return {
+      ok: false,
+      reason: runtimeDatabaseConfigFailureText.DATABASE_URL_POOLING_MODE_INVALID,
+    };
+  }
+  return { ok: true, aivenDirect: poolingMode.mode === "aiven-direct" };
+}
+
 async function defaultProvisionRoles(pool: Pool, phase: ProvisioningPhase) {
   const provisioning = await import("../src/server/database-provisioning");
   // `allowScratchSchemaCreates` is the provisioning module's test-only
   // relaxation for `scripts/test-migrations.ts`; the hosted path never grants
   // it, and neither does this runner.
+  //
+  // The Aiven identity requirement is derived from the validated provider
+  // selector, not from the connection shape. An invalid selector refuses the
+  // run instead of silently running without the Aiven check.
+  const aivenDirect = resolveProvisioningAivenDirect(process.env);
+  if (!aivenDirect.ok) {
+    const error = new Error(aivenDirect.reason);
+    (error as { reason?: string }).reason = "PONTE_DATABASE_POOLING_INVALID";
+    throw error;
+  }
   return phase === "phase1"
     ? provisioning.provisionDatabasePhase1(pool, {
         allowScratchSchemaCreates: false,
+        aivenDirect: aivenDirect.aivenDirect,
       })
     : provisioning.provisionDatabasePhase2(pool, {
         allowScratchSchemaCreates: false,
