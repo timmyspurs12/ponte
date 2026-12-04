@@ -154,17 +154,66 @@ jobs:
           PONTE_PUBLIC_DEMO_BUSINESS_ID: ${{ vars.PONTE_PUBLIC_DEMO_BUSINESS_ID }}
         run: npm run db:ops:validate
 
+      # The CA certificate is mandatory only in aiven-direct mode. In
+      # neon-pooler mode (the default), Neon uses system roots and no Aiven
+      # project CA is required. This step is skipped entirely for Neon.
+      - name: Write CA certificate for administrative operation
+        if: ${{ vars.PONTE_DATABASE_POOLING == 'aiven-direct' }}
+        env:
+          AIVEN_CA_CERT: ${{ secrets.AIVEN_CA_CERT }}
+        run: |
+          set -euo pipefail
+          # Fail before running the operation if the CA secret is missing.
+          # The Aiven project CA is mandatory for aiven-direct mode.
+          if [ -z "${AIVEN_CA_CERT:-}" ]; then
+            echo "::error::AIVEN_CA_CERT secret is not set. The Aiven project CA certificate is required for administrative operations."
+            exit 1
+          fi
+          # Write the CA PEM to the runner temporary directory. $RUNNER_TEMP
+          # is a runtime environment variable available inside `run:` scripts.
+          # printf with %s prevents shell history expansion. umask 077 ensures
+          # the file is readable only by the owner.
+          CA_FILE="${RUNNER_TEMP}/aiven-ca.pem"
+          umask 077
+          printf '%s' "$AIVEN_CA_CERT" > "$CA_FILE"
+          # Export only the file path to subsequent steps via GITHUB_ENV.
+          # The PEM contents never leave this step's environment.
+          echo "PONTE_DATABASE_CA_CERT_PATH=${CA_FILE}" >> "$GITHUB_ENV"
+
       - name: Run database operation
         env:
-          # The direct (non-pooler) Neon endpoint. This secret is never given to
-          # the Render service; the runtime uses the pooled endpoint instead.
-          # It reaches this step's environment only, and only after the guard
-          # above has accepted the actor, ref, operation and inputs.
-          DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL_DIRECT }}
+          # The direct (non-pooler) administrative endpoint. This secret is
+          # never given to the Render service; the runtime uses DATABASE_URL
+          # instead. It reaches this step's environment only, and only after
+          # the guard above has accepted the actor, ref, operation and inputs.
+          # PONTE_ADMIN_DATABASE_URL is the explicit administrative variable;
+          # administrative scripts never fall back to DATABASE_URL for remote
+          # endpoints.
+          PONTE_ADMIN_DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL_DIRECT }}
+          # The deployed runtime database URL. This is supplied for the
+          # runtime preflights in both provider modes. In aiven-direct mode
+          # it also feeds the endpoint-matching check that validates the
+          # admin URL targets the same Aiven service as the runtime
+          # connection. It is never used as an administrative credential —
+          # PONTE_ADMIN_DATABASE_URL remains the sole admin connection
+          # variable. The runtime and admin URLs use distinct credentials
+          # (different roles).
+          DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL }}
           # Set explicitly so the provisioning modules' own production
           # preflights (NODE_ENV, non-loopback URL, no local-only settings)
           # run under the same conditions as the deployed service.
           NODE_ENV: production
+          # The provider/pooling mode is selected from the repository
+          # variable, defaulting to neon-pooler when unset. This must match
+          # the mode the deployed runtime is configured with. The
+          # resolveAdminTransport helper validates the value and fails
+          # closed for any value other than neon-pooler or aiven-direct.
+          PONTE_DATABASE_POOLING: ${{ vars.PONTE_DATABASE_POOLING || 'neon-pooler' }}
+          # The CA certificate path is NOT set here. The previous CA-writing
+          # step wrote the path to $GITHUB_ENV, which the runner injects into
+          # every subsequent step's environment automatically. Overriding it
+          # with ${{ env.PONTE_DATABASE_CA_CERT_PATH }} would resolve to the
+          # empty string at step-parse time and clobber the inherited value.
           # An unset repository variable resolves to the EMPTY STRING, not to
           # `undefined`. All three values below are therefore optional and are
           # normalised by scripts/optional-environment.ts: absent and "" mean
@@ -186,6 +235,16 @@ jobs:
           PONTE_DB_OPS_BUSINESS_NAME: ${{ inputs.business_name }}
           PONTE_DB_OPS_CONFIRMATION: ${{ inputs.confirmation }}
         run: npm run db:ops:run
+
+      - name: Clean up temporary CA file
+        if: ${{ always() }}
+        run: |
+          # Remove the temporary CA file regardless of whether the operation
+          # succeeded or failed. The file contains the Aiven project CA and
+          # must not persist on the runner after the job.
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -f "${RUNNER_TEMP}/aiven-ca.pem"
+          fi
 
       - name: Report outcome
         if: ${{ always() }}

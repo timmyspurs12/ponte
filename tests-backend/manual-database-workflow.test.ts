@@ -48,6 +48,7 @@ const workflow = yaml.load(workflowSource) as {
         env?: Record<string, string>;
         uses?: string;
         with?: Record<string, unknown>;
+        if?: string;
       }>;
     }
   >;
@@ -625,10 +626,38 @@ test("validation runs before the database secret is in scope", () => {
     1,
   );
   assert.equal(validateEnv.DATABASE_URL, undefined);
+  assert.equal(validateEnv.PONTE_ADMIN_DATABASE_URL, undefined);
+  // The operating step receives the admin URL through the explicit
+  // PONTE_ADMIN_DATABASE_URL variable. DATABASE_URL is supplied separately
+  // as the runtime endpoint for aiven-direct endpoint matching — it is
+  // never used as an administrative credential.
   assert.equal(
     operateEnv.DATABASE_URL,
+    "${{ secrets.PONTE_DATABASE_URL }}",
+  );
+  assert.equal(
+    operateEnv.PONTE_ADMIN_DATABASE_URL,
     "${{ secrets.PONTE_DATABASE_URL_DIRECT }}",
   );
+  // The runtime and admin secrets are distinct — the admin credential is
+  // never reused as the runtime credential.
+  assert.notEqual(
+    operateEnv.DATABASE_URL,
+    operateEnv.PONTE_ADMIN_DATABASE_URL,
+  );
+  // The provider mode is selected from the repository variable, defaulting
+  // to neon-pooler when unset. This matches the deployed runtime
+  // configuration.
+  assert.equal(
+    operateEnv.PONTE_DATABASE_POOLING,
+    "${{ vars.PONTE_DATABASE_POOLING || 'neon-pooler' }}",
+  );
+  // The CA certificate path is NOT overridden on the operating step. The
+  // CA-writing step exported it via $GITHUB_ENV, which the runner injects
+  // into every subsequent step automatically. Overriding it with
+  // ${{ env.PONTE_DATABASE_CA_CERT_PATH }} would clobber the inherited
+  // value with an empty string at step-parse time.
+  assert.equal(operateEnv.PONTE_DATABASE_CA_CERT_PATH, undefined);
   // Inputs reach the shell only as environment variables.
   for (const step of [validateStep, operateStep]) {
     for (const value of Object.values(step.env ?? {})) {
@@ -663,11 +692,12 @@ test("forbidden database commands never appear in the workflow", () => {
       `${statement} must not appear`,
     );
   }
-  // The only `run:` commands are the guard, install, validate, operate, report.
+  // The only `run:` commands are: guard, install, validate, CA-write,
+  // operate, CA-cleanup, report. (checkout and setup-node use `uses:`.)
   const runs = workflow.jobs.operate.steps
     .map((step) => step.run)
     .filter((value): value is string => typeof value === "string");
-  assert.equal(runs.length, 5);
+  assert.equal(runs.length, 7);
 });
 
 test("the operating step runs as production with the demo mirror variables", () => {
@@ -725,9 +755,21 @@ test("the operating step applies the provisioning preflights before a pool", () 
   // `demo-verify` must be able to run after the demo is enabled, so the demo
   // preflight receives verifyOnly for it.
   assert.match(source, /verifyOnly/);
-  // The guard still runs first, and the secret is read only after both.
+  // The guard still runs first, and the admin transport is resolved only
+  // after both preflights. The script passes process.env to
+  // resolveAdminTransport, which reads PONTE_ADMIN_DATABASE_URL explicitly
+  // — never silently falling back to DATABASE_URL for remote endpoints.
   assert.ok(source.indexOf("guardOperation(readInputs") < preflightCall);
-  assert.ok(source.indexOf("process.env.DATABASE_URL") > preflightCall);
+  assert.ok(
+    source.indexOf("resolveAdminTransport(process.env)") > preflightCall,
+    "admin transport must be resolved after the preflight",
+  );
+  // The script must not read DATABASE_URL directly for admin operations.
+  assert.equal(
+    /process\.env\.DATABASE_URL/.test(source),
+    false,
+    "the script must not read DATABASE_URL directly",
+  );
 });
 
 test("the workflow never enables the public demo and never edits env on Render", () => {
@@ -851,7 +893,7 @@ test("the secret is out of scope for checkout, install and validation", () => {
   // ...and every step before the operating step is free of it, both in its
   // `env:` block and anywhere in the raw YAML text of that step.
   for (const step of job.steps.slice(0, operateIndex)) {
-    const rendered = JSON.stringify(step);
+    const rendered: string = JSON.stringify(step);
     assert.equal(
       rendered.includes(secret),
       false,
@@ -862,13 +904,325 @@ test("the secret is out of scope for checkout, install and validation", () => {
   for (const step of job.steps.filter((step) => step.uses)) {
     assert.equal(JSON.stringify(step).includes("secrets."), false, step.uses);
   }
-  // The install and validation steps are the last two before the operation and
-  // neither receives a connection string.
-  const install = job.steps[operateIndex - 2];
-  assert.match(install.run ?? "", /npm ci/);
+  // The install and validation steps must not receive a connection string.
+  // They are found by content, not by position, because the CA-writing step
+  // now sits between validation and the operation.
+  const install = job.steps.find((step) => step.run?.includes("npm ci"));
+  assert.ok(install);
   assert.equal(install.env, undefined);
-  const validate = job.steps[operateIndex - 1];
-  assert.match(validate.run ?? "", /db:ops:validate/);
+  const validate = job.steps.find((step) =>
+    step.run?.includes("db:ops:validate"),
+  );
+  assert.ok(validate);
   assert.equal((validate.env ?? {}).DATABASE_URL, undefined);
+  assert.equal((validate.env ?? {}).PONTE_ADMIN_DATABASE_URL, undefined);
   assert.equal(JSON.stringify(validate).includes(secret), false);
+});
+
+/* -------------------------------------------------------------------------- *
+ * CA certificate delivery: writing, propagation, cleanup
+ * -------------------------------------------------------------------------- */
+
+test("the CA-writing step writes the PEM to the runner temp directory", () => {
+  const job = workflow.jobs.operate;
+  const caStep = job.steps.find((step) =>
+    step.run?.includes("AIVEN_CA_CERT"),
+  );
+  assert.ok(caStep, "a CA-writing step must exist");
+  // The CA-writing step is conditional on aiven-direct mode. In neon-pooler
+  // mode (the default), this step is skipped entirely because Neon uses
+  // system roots and no Aiven project CA is required.
+  assert.equal(
+    caStep.if,
+    "${{ vars.PONTE_DATABASE_POOLING == 'aiven-direct' }}",
+    "CA-writing must be conditional on aiven-direct mode",
+  );
+  // The CA secret is read from the workflow secret, not from a variable.
+  assert.equal(
+    caStep.env?.AIVEN_CA_CERT,
+    "${{ secrets.AIVEN_CA_CERT }}",
+  );
+  // The run script uses $RUNNER_TEMP and writes with restrictive permissions.
+  assert.match(caStep.run ?? "", /RUNNER_TEMP/);
+  assert.match(caStep.run ?? "", /umask 077/);
+  // The PEM contents are never echoed or printed.
+  assert.equal(
+    /echo\s+["']?\$\{?AIVEN_CA_CERT/.test(caStep.run ?? ""),
+    false,
+    "CA secret must not be echoed",
+  );
+  // A missing CA secret fails the step before the operation.
+  assert.match(caStep.run ?? "", /AIVEN_CA_CERT secret is not set/);
+});
+
+test("the CA path is propagated to the operation step via GITHUB_ENV", () => {
+  const job = workflow.jobs.operate;
+  const caStep = job.steps.find((step) =>
+    step.run?.includes("AIVEN_CA_CERT"),
+  );
+  const operateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(caStep && operateStep);
+  // The CA-writing step exports the path to GITHUB_ENV.
+  assert.match(caStep.run ?? "", /GITHUB_ENV/);
+  assert.match(caStep.run ?? "", /PONTE_DATABASE_CA_CERT_PATH=\$\{CA_FILE\}/);
+  // The operation step must NOT override the CA path. The runner injects
+  // the GITHUB_ENV value into every subsequent step's environment
+  // automatically. Setting PONTE_DATABASE_CA_CERT_PATH to
+  // ${{ env.PONTE_DATABASE_CA_CERT_PATH }} would resolve to the empty
+  // string at step-parse time and clobber the inherited value.
+  assert.equal(
+    operateStep.env?.PONTE_DATABASE_CA_CERT_PATH,
+    undefined,
+    "the operation step must not override the CA path inherited from GITHUB_ENV",
+  );
+  // The operation step selects the provider mode from the repository
+  // variable, defaulting to neon-pooler.
+  assert.equal(
+    operateStep.env?.PONTE_DATABASE_POOLING,
+    "${{ vars.PONTE_DATABASE_POOLING || 'neon-pooler' }}",
+  );
+  // The CA-writing step must run before the operation step.
+  const caIndex = job.steps.findIndex((step) =>
+    step.run?.includes("AIVEN_CA_CERT"),
+  );
+  const opIndex = job.steps.findIndex((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(caIndex < opIndex, "CA must be written before the operation");
+});
+
+test("the operation step supplies the runtime endpoint for provider matching", () => {
+  const job = workflow.jobs.operate;
+  const operateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(operateStep);
+
+  // The operating step must supply DATABASE_URL so that the
+  // aiven-direct endpoint-matching check can validate the admin URL
+  // against the deployed runtime service.
+  assert.equal(
+    operateStep.env?.DATABASE_URL,
+    "${{ secrets.PONTE_DATABASE_URL }}",
+  );
+
+  // The runtime URL must come from a distinct secret, never reused from
+  // the administrative credential.
+  assert.notEqual(
+    operateStep.env?.DATABASE_URL,
+    operateStep.env?.PONTE_ADMIN_DATABASE_URL,
+    "the runtime URL must not reuse the administrative credential",
+  );
+
+  // The provider mode on the operating step is selected from the repository
+  // variable, defaulting to neon-pooler. This ensures the endpoint-matching
+  // policy (Aiven: strict matching; Neon: pooled/direct relationship)
+  // matches the deployed runtime configuration.
+  assert.equal(
+    operateStep.env?.PONTE_DATABASE_POOLING,
+    "${{ vars.PONTE_DATABASE_POOLING || 'neon-pooler' }}",
+  );
+
+  // The runtime URL secret must appear exactly once in the workflow —
+  // only on the operating step, never on validation or earlier steps.
+  assert.equal(
+    (workflowSource.match(/secrets\.PONTE_DATABASE_URL\b/g) ?? []).length,
+    1,
+  );
+
+  // Validation step must not receive the runtime URL.
+  const validateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:validate"),
+  );
+  assert.ok(validateStep);
+  assert.equal((validateStep.env ?? {}).DATABASE_URL, undefined);
+});
+
+test("the temporary CA file is deleted in an always() cleanup step", () => {
+  const job = workflow.jobs.operate;
+  const cleanupStep = job.steps.find(
+    (step) => step.run?.includes("aiven-ca.pem") && !step.run?.includes("AIVEN_CA_CERT"),
+  );
+  assert.ok(cleanupStep, "a CA cleanup step must exist");
+  // The cleanup runs regardless of the operation's outcome.
+  assert.equal(cleanupStep.if, "${{ always() }}");
+  // The cleanup removes the temp file.
+  assert.match(cleanupStep.run ?? "", /rm\s+-f\s+.*aiven-ca\.pem/);
+  // The cleanup step must not print the CA contents.
+  assert.equal(
+    /cat\s+.*aiven-ca/.test(cleanupStep.run ?? ""),
+    false,
+    "cleanup must not print CA contents",
+  );
+  // The cleanup step runs after the operation.
+  const opIndex = job.steps.findIndex((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  const cleanupIndex = job.steps.findIndex(
+    (step) =>
+      step.run?.includes("aiven-ca.pem") &&
+      !step.run?.includes("AIVEN_CA_CERT"),
+  );
+  assert.ok(cleanupIndex > opIndex, "cleanup must run after the operation");
+});
+
+test("the CA secret is never printed in any step", () => {
+  for (const step of workflow.jobs.operate.steps) {
+    if (!step.run) continue;
+    // No step may echo, cat, or otherwise print the AIVEN_CA_CERT value.
+    assert.equal(
+      /echo\s+["']?\$\{?AIVEN_CA_CERT/.test(step.run),
+      false,
+      `step ${step.name ?? "(unnamed)"} must not print the CA secret`,
+    );
+    assert.equal(
+      /cat\s+.*AIVEN_CA_CERT/.test(step.run),
+      false,
+      `step ${step.name ?? "(unnamed)"} must not cat the CA secret`,
+    );
+  }
+});
+
+/* -------------------------------------------------------------------------- *
+ * Provider mode selection: conditional CA, Neon/Aiven both supported
+ * -------------------------------------------------------------------------- */
+
+test("the CA-writing step is skipped in neon-pooler mode", () => {
+  // In neon-pooler mode (the default), Neon uses system roots and no Aiven
+  // project CA is required. The CA-writing step must not run.
+  const job = workflow.jobs.operate;
+  const caStep = job.steps.find((step) =>
+    step.run?.includes("AIVEN_CA_CERT"),
+  );
+  assert.ok(caStep, "a CA-writing step must exist");
+  // The step condition restricts it to aiven-direct mode only.
+  assert.equal(
+    caStep.if,
+    "${{ vars.PONTE_DATABASE_POOLING == 'aiven-direct' }}",
+  );
+  // The condition means the step is skipped when PONTE_DATABASE_POOLING is
+  // unset (defaulting to neon-pooler) or explicitly set to neon-pooler.
+  // There is no unconditional AIVEN_CA_CERT requirement.
+});
+
+test("neon-pooler mode does not require the AIVEN_CA_CERT secret", () => {
+  // The workflow must not have an unconditional AIVEN_CA_CERT check. The
+  // only reference to AIVEN_CA_CERT is inside the conditional CA-writing
+  // step, which is skipped in neon-pooler mode.
+  const aivenCaRefs = (workflowSource.match(/AIVEN_CA_CERT/g) ?? []).length;
+  // The secret appears in the CA-writing step's env and run script, but the
+  // step itself is conditional. There is no unconditional guard.
+  const job = workflow.jobs.operate;
+  const caStep = job.steps.find((step) =>
+    step.run?.includes("AIVEN_CA_CERT"),
+  );
+  assert.ok(caStep);
+  // The conditional `if` is present, so the step does not run unconditionally.
+  assert.ok(caStep.if, "CA-writing step must have a conditional if");
+  assert.equal(
+    caStep.if,
+    "${{ vars.PONTE_DATABASE_POOLING == 'aiven-direct' }}",
+  );
+  // The AIVEN_CA_CERT secret is not referenced in any other step's env.
+  for (const step of job.steps) {
+    if (step === caStep) continue;
+    const rendered: string = JSON.stringify(step);
+    assert.equal(
+      rendered.includes("AIVEN_CA_CERT"),
+      false,
+      `step ${step.name ?? "(unnamed)"} must not reference AIVEN_CA_CERT`,
+    );
+  }
+});
+
+test("the workflow selects the provider mode from the variable, not hardcoded", () => {
+  const job = workflow.jobs.operate;
+  const operateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(operateStep);
+  // The provider mode must come from the repository variable with a
+  // neon-pooler default — it must NOT be hardcoded to aiven-direct.
+  assert.equal(
+    operateStep.env?.PONTE_DATABASE_POOLING,
+    "${{ vars.PONTE_DATABASE_POOLING || 'neon-pooler' }}",
+    "provider mode must be selected from the variable, defaulting to neon-pooler",
+  );
+  // The workflow source must not contain a hardcoded aiven-direct assignment
+  // in the operating step's env.
+  assert.equal(
+    /PONTE_DATABASE_POOLING:\s*aiven-direct/.test(workflowSource),
+    false,
+    "the workflow must not hardcode aiven-direct as the provider mode",
+  );
+});
+
+test("the provider mode defaults to neon-pooler when the variable is unset", () => {
+  // The GitHub Actions expression `vars.PONTE_DATABASE_POOLING || 'neon-pooler'`
+  // resolves to 'neon-pooler' when the variable is unset or empty. This
+  // ensures the existing Neon deployment works without any configuration
+  // change.
+  const job = workflow.jobs.operate;
+  const operateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(operateStep);
+  assert.equal(
+    operateStep.env?.PONTE_DATABASE_POOLING,
+    "${{ vars.PONTE_DATABASE_POOLING || 'neon-pooler' }}",
+  );
+  // The default value in the expression is neon-pooler, not aiven-direct.
+  assert.match(
+    operateStep.env?.PONTE_DATABASE_POOLING ?? "",
+    /\|\|\s*'neon-pooler'/,
+  );
+});
+
+test("both provider modes preserve strict TLS verification", () => {
+  // In both neon-pooler and aiven-direct modes, the Pool is built with
+  // rejectUnauthorized: true. The workflow does not relax TLS for either
+  // mode.
+  const job = workflow.jobs.operate;
+  // The operating step must not set any TLS-bypassing environment variable.
+  const operateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(operateStep);
+  const env = operateStep.env ?? {};
+  // No sslmode override, no SSL bypass flag.
+  assert.equal(env.SSL_MODE, undefined);
+  assert.equal(env.SSL, undefined);
+  // The workflow source must not contain TLS bypass patterns.
+  assert.equal(/rejectUnauthorized:\s*false/.test(workflowSource), false);
+  assert.equal(/sslmode=require/.test(workflowSource), false);
+  assert.equal(/sslmode=disable/.test(workflowSource), false);
+});
+
+test("neon pooled runtime plus direct admin relationship is valid in the workflow", () => {
+  // The workflow must support the Neon pooled/direct relationship where the
+  // runtime uses the pooled endpoint and the admin uses the direct endpoint.
+  // In neon-pooler mode, checkRuntimeAdminMatch returns null (no matching
+  // required), so different hostnames between runtime and admin are
+  // accepted. The workflow supplies both URLs via distinct secrets.
+  const job = workflow.jobs.operate;
+  const operateStep = job.steps.find((step) =>
+    step.run?.includes("db:ops:run"),
+  );
+  assert.ok(operateStep);
+  // DATABASE_URL (runtime, pooled) and PONTE_ADMIN_DATABASE_URL (admin,
+  // direct) are both supplied as distinct secrets.
+  assert.ok(operateStep.env?.DATABASE_URL);
+  assert.ok(operateStep.env?.PONTE_ADMIN_DATABASE_URL);
+  assert.notEqual(
+    operateStep.env?.DATABASE_URL,
+    operateStep.env?.PONTE_ADMIN_DATABASE_URL,
+  );
+  // The provider mode expression allows neon-pooler, which preserves the
+  // pooled/direct relationship without requiring hostname equality.
+  assert.match(
+    operateStep.env?.PONTE_DATABASE_POOLING ?? "",
+    /neon-pooler/,
+  );
 });

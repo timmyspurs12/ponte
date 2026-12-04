@@ -4,6 +4,11 @@ import { readFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { quote } from "../src/lib/quotes";
+import {
+  adminTransportFailureText,
+  adminPoolOptions,
+  resolveAdminTransport,
+} from "./admin-transport";
 
 const constraint = (error: unknown) =>
   (error as { code?: string }).code === "23514";
@@ -297,7 +302,15 @@ async function assertInvalidEvidence(
 }
 
 async function main() {
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  const resolved = resolveAdminTransport(process.env);
+  if (!resolved.ok) {
+    console.error(
+      `Migration test refused: ${adminTransportFailureText[resolved.failure]}`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const pool = new Pool(adminPoolOptions(resolved.transport));
   const db = await pool.connect();
   const schema = `migration_test_${randomUUID().replaceAll("-", "")}`;
   const precisionSchema = `${schema}_precision`;

@@ -1,8 +1,9 @@
 import { Pool } from "pg";
 import {
-  adminDatabaseFailureText,
-  adminDatabaseTransport,
-} from "../src/server/admin-database";
+  adminTransportFailureText,
+  adminPoolOptions,
+  resolveAdminTransport,
+} from "./admin-transport";
 import { verifyMigrations } from "./migrate";
 import { runDatabaseOperation } from "./database-operation-runner";
 import { readOptionalUuid } from "./optional-environment";
@@ -251,14 +252,20 @@ async function main(): Promise<void> {
     return;
   }
 
-  const transport = adminDatabaseTransport(process.env.DATABASE_URL);
-  if (!transport.ok) {
-    console.error(`Refused: ${adminDatabaseFailureText[transport.failure]}`);
+  // Resolve the administrative connection through the shared fail-closed
+  // transport helper. The workflow maps the PONTE_DATABASE_URL_DIRECT secret
+  // to PONTE_ADMIN_DATABASE_URL; the helper validates it with strict transport
+  // policy before any Pool is created.
+  const resolved = resolveAdminTransport(process.env);
+  if (!resolved.ok) {
+    console.error(
+      `Refused: ${adminTransportFailureText[resolved.failure]}`,
+    );
     process.exitCode = 1;
     return;
   }
 
-  const pool = new Pool(transport.transport);
+  const pool = new Pool(adminPoolOptions(resolved.transport));
   try {
     const configuredDemo = readOptionalUuid(
       process.env.PONTE_PUBLIC_DEMO_BUSINESS_ID,
