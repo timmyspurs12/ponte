@@ -1,4 +1,4 @@
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import { readFile, readdir } from "node:fs/promises";
 
 /**
@@ -39,6 +39,78 @@ export async function listMigrationFiles(
   return (await readdir(directory))
     .filter((name) => /^\d+_[a-z_]+\.sql$/.test(name))
     .sort();
+}
+
+/**
+ * Ensures the connecting identity can `SET ROLE` to `ponte_owner` inside the
+ * current transaction.
+ *
+ * A superuser, or a role that already holds a SET-enabled membership in
+ * `ponte_owner` (e.g. `ponte_migrator`, which Phase 1 provisions with
+ * SET=true), needs nothing. A non-superuser administrator that holds only the
+ * automatic ADMIN OPTION membership gets a temporary SET-enabled self-grant
+ * (`GRANT ponte_owner TO current_user WITH SET TRUE`) — a distinct
+ * `pg_auth_members` row whose grantor is `current_user`.
+ *
+ * The caller must end the transaction with ROLLBACK (read paths) or with
+ * `RESET ROLE` + `REVOKE ... GRANTED BY current_user` before COMMIT (the
+ * migration path), so the temporary row never survives.
+ */
+async function ensureOwnerSetEnabled(db: PoolClient): Promise<void> {
+  await db.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper)
+         AND NOT EXISTS (
+           SELECT 1 FROM pg_auth_members
+           WHERE roleid = '${MIGRATION_OWNER_ROLE}'::regrole
+             AND member = current_user::regrole
+             AND set_option = true
+         ) THEN
+        GRANT ${MIGRATION_OWNER_ROLE} TO current_user WITH INHERIT FALSE, SET TRUE;
+      END IF;
+    END $$;`);
+}
+
+/**
+ * Runs a read-only callback as `ponte_owner` — the owner of the migration
+ * ledger and every application object — and guarantees that no temporary
+ * membership or any other change survives the call.
+ *
+ * The pattern is the established temporary self-grant one, reused from
+ * `applyMigrations`:
+ *
+ * - one transaction on a checked-out client;
+ * - the temporary SET-enabled `ponte_owner` self-grant (skipped for a
+ *   superuser or an identity that already holds a SET-enabled membership);
+ * - `SET LOCAL ROLE ponte_owner`, so the callback's reads execute with the
+ *   owner's privileges on `ponte_owner`-owned objects;
+ * - `ROLLBACK` on success **and** on every error path, so the temporary
+ *   membership and the role switch both disappear;
+ * - the client is released on every path.
+ *
+ * `SET LOCAL` is transaction-scoped, so a pooled connection is never returned
+ * holding a different role — the same property the migration runner relies
+ * on for PgBouncer transaction mode.
+ */
+export async function withOwnerReadContext<T>(
+  pool: Pool,
+  read: (db: PoolClient) => Promise<T>,
+): Promise<T> {
+  const db = await pool.connect();
+  try {
+    await db.query("BEGIN");
+    await ensureOwnerSetEnabled(db);
+    await db.query(`SET LOCAL ROLE ${MIGRATION_OWNER_ROLE}`);
+    const result = await read(db);
+    await db.query("ROLLBACK");
+    return result;
+  } catch (error) {
+    await db.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    db.release();
+  }
 }
 
 /**
@@ -112,19 +184,7 @@ export async function applyMigrations(
      * only if the previous run cleaned up correctly, in which case this
      * recreates and removes it again.
      */
-    await db.query(`
-      DO $$
-      BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper)
-           AND NOT EXISTS (
-             SELECT 1 FROM pg_auth_members
-             WHERE roleid = '${MIGRATION_OWNER_ROLE}'::regrole
-               AND member = current_user::regrole
-               AND set_option = true
-           ) THEN
-          GRANT ${MIGRATION_OWNER_ROLE} TO current_user WITH INHERIT FALSE, SET TRUE;
-        END IF;
-      END $$;`);
+    await ensureOwnerSetEnabled(db);
     /**
      * Migration-identity preflight (Phase 2 qualification).
      *
@@ -274,13 +334,18 @@ export type MigrationVerification = {
  * `verify` of the documented sequence — the run that is *supposed* to report
  * "nothing applied yet" — into a failure. The existence check therefore comes
  * first, and a missing ledger is reported as zero recorded migrations with
- * every file pending.
+ * every file pending. That early return also means a fresh database never
+ * assumes the `ponte_owner` role, which may not have been provisioned yet.
  *
- * Only that specific condition is tolerated. A missing table is detected with
- * `to_regclass`, which requires a working connection; a refused connection,
- * bad credentials, or a missing database still propagates to the caller as an
- * error, because suppressing those would hide the very failures an operator
- * needs to see.
+ * The ledger itself is owned by `ponte_owner`, so the recorded-names read
+ * runs through `withOwnerReadContext`: the connecting administrator (e.g. the
+ * Aiven `avnadmin` identity) reads the ledger with the owner's privileges via
+ * the temporary self-grant pattern, and the transaction is rolled back so no
+ * temporary membership survives. Only that specific condition is tolerated. A
+ * missing table is detected with `to_regclass`, which requires a working
+ * connection; a refused connection, bad credentials, or a missing database
+ * still propagates to the caller as an error, because suppressing those would
+ * hide the very failures an operator needs to see.
  */
 export async function verifyMigrations(
   pool: Pool,
@@ -295,8 +360,8 @@ export async function verifyMigrations(
   if (ledger.rows[0]?.present !== true) {
     return { recorded: [], pending: [...migrations], ledgerPresent: false };
   }
-  const result = await pool.query<{ name: string }>(
-    "SELECT name FROM schema_migrations ORDER BY name",
+  const result = await withOwnerReadContext(pool, (db) =>
+    db.query<{ name: string }>("SELECT name FROM schema_migrations ORDER BY name"),
   );
   const recorded = result.rows.map((row) => row.name);
   return {
