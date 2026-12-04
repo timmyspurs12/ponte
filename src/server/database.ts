@@ -34,6 +34,19 @@ import {
  * route modules with `NODE_ENV=production` while no database is necessarily
  * configured, and the CI browser suite runs a development server against a
  * loopback database.
+ *
+ * The pool is created **lazily**. Render evaluates the route modules during
+ * `next build` with `RENDER=true` but without the runtime secrets: the
+ * database URL and the pooling selector are environment variables and the
+ * Aiven project CA certificate is a Render Secret File, all of which exist
+ * only at runtime. An eager pool would run the hosted validation at import
+ * time and abort the build with a configuration error before the service
+ * ever starts. Importing this module (and every module that consumes or
+ * re-exports `pool`) therefore reads no database configuration at all; the
+ * pool and the full hosted validation initialise on the first actual pool
+ * access at runtime. A misconfigured hosted process still fails closed on
+ * that first operation with exactly the reason code it would have failed
+ * with at import before.
  */
 const hostedRuntime = process.env.RENDER === "true";
 
@@ -91,7 +104,20 @@ const globalDb = globalThis as unknown as {
   pontePool?: Pool;
   pontePoolErrorHandlerAttached?: boolean;
 };
-export const pool = (globalDb.pontePool ??= createPool());
+
+/**
+ * Creates the shared pool on first use and keeps it as the process-wide
+ * singleton. All hosted configuration validation runs here, on the first
+ * actual pool access — never at module import.
+ */
+function initializePool(): Pool {
+  const existing = globalDb.pontePool;
+  if (existing) return existing;
+  const created = createPool();
+  globalDb.pontePool = created;
+  attachPoolErrorHandler(created);
+  return created;
+}
 
 /**
  * `pg` emits `error` on the *pool* when an **idle** backend connection is lost
@@ -106,7 +132,41 @@ export const pool = (globalDb.pontePool ??= createPool());
  * detail, and this module must not become a place where connection information
  * reaches a log.
  */
-if (!globalDb.pontePoolErrorHandlerAttached) {
+function attachPoolErrorHandler(pool: Pool): void {
+  if (globalDb.pontePoolErrorHandlerAttached) return;
   pool.on("error", () => {});
   globalDb.pontePoolErrorHandlerAttached = true;
 }
+
+/**
+ * The shared pool, exposed as a lazy proxy over the real `pg` Pool.
+ *
+ * The proxy performs no work at import. The first property access — a
+ * `pool.query`, `pool.connect`, `pool.end` or `pool.on` call, or any other
+ * property read — initialises the pool on demand and forwards to the real
+ * instance. Methods are bound to the pool so every existing call site keeps
+ * the exact `pg` semantics and `this` binding, and plain properties (such as
+ * `pool.options`) read through unchanged. The exported type stays `Pool`, so
+ * the TypeScript contract consumed by `repository.ts`, `health.ts`, `auth.ts`
+ * and `external-identities.ts` is unchanged.
+ *
+ * The `set` and `has` traps forward to the real instance as well: the
+ * backend suite swaps `pool.connect` for a controlled client while exercising
+ * the read-only repository helpers, and that swap must reach the actual pool
+ * exactly as it did when the pool was a plain eagerly created object.
+ */
+export const pool = new Proxy({} as Pool, {
+  get(_target, property) {
+    const instance = initializePool();
+    const value = Reflect.get(instance, property, instance);
+    return typeof value === "function" ? value.bind(instance) : value;
+  },
+  set(_target, property, value) {
+    const instance = initializePool();
+    return Reflect.set(instance, property, value);
+  },
+  has(_target, property) {
+    const instance = initializePool();
+    return Reflect.has(instance, property);
+  },
+}) as Pool;
