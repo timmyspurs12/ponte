@@ -147,8 +147,22 @@ before(async () => {
 });
 
 after(async () => {
+  // When the bootstrap URL is absent the whole suite skipped and nothing
+  // was created: return immediately instead of opening a pool against an
+  // unconfigured connection.
+  if (!provisioned) return;
+
   // Remove the test administrator's cluster-wide memberships in both
   // directions, drop owned objects, then drop the role.
+  //
+  // Cleanup failures are surfaced, not swallowed: the role and its
+  // memberships are cluster-scoped, so a silently failed cleanup would
+  // leak them into other suites and future runs. Collected errors are
+  // rethrown after every pool has been closed.
+  const cleanupErrors: Error[] = [];
+  const record = (error: unknown) => {
+    cleanupErrors.push(error instanceof Error ? error : new Error(String(error)));
+  };
   const admin = new Pool({ connectionString: bootstrapUrl, max: 1 });
   admin.on("error", () => {});
   try {
@@ -159,7 +173,11 @@ after(async () => {
       [ADMIN_ROLE],
     );
     for (const row of members.rows as { r: string }[]) {
-      await admin.query(`REVOKE ${row.r} FROM ${ADMIN_ROLE} CASCADE`).catch(() => {});
+      try {
+        await admin.query(`REVOKE ${row.r} FROM ${ADMIN_ROLE} CASCADE`);
+      } catch (error) {
+        record(error);
+      }
     }
     const parents = await admin.query(
       `SELECT am.member::regrole::text AS m FROM pg_auth_members am
@@ -168,14 +186,36 @@ after(async () => {
       [ADMIN_ROLE],
     );
     for (const row of parents.rows as { m: string }[]) {
-      await admin.query(`REVOKE ${row.m} FROM ${ADMIN_ROLE} CASCADE`).catch(() => {});
+      try {
+        await admin.query(`REVOKE ${row.m} FROM ${ADMIN_ROLE} CASCADE`);
+      } catch (error) {
+        record(error);
+      }
     }
-    await admin.query(`DROP OWNED BY ${ADMIN_ROLE} CASCADE`).catch(() => {});
-    await admin.query(`DROP ROLE IF EXISTS ${ADMIN_ROLE}`).catch(() => {});
+    try {
+      await admin.query(`DROP OWNED BY ${ADMIN_ROLE} CASCADE`);
+    } catch (error) {
+      record(error);
+    }
+    try {
+      await admin.query(`DROP ROLE IF EXISTS ${ADMIN_ROLE}`);
+    } catch (error) {
+      record(error);
+    }
+  } catch (error) {
+    record(error);
   } finally {
     await admin.end().catch(() => {});
   }
   await bootstrap?.end().catch(() => {});
+
+  if (cleanupErrors.length > 0) {
+    throw new Error(
+      `test cleanup failed for ${ADMIN_ROLE}: ${cleanupErrors
+        .map((error) => error.message)
+        .join("; ")}`,
+    );
+  }
 });
 
 /** Creates a fresh disposable database. */
