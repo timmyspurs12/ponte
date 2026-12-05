@@ -1,6 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Session } from "next-auth";
 import { encode } from "next-auth/jwt";
 import { NextRequest } from "next/server";
@@ -20,7 +20,7 @@ import {
 } from "../src/server/auth-config";
 import { ApiError, __testOnlyExecute } from "../src/server/service";
 import { pool } from "../src/server/repository";
-import { GET as authRouteGet } from "../src/app/api/auth/[...nextauth]/route";
+import { GET as authRouteGet, POST as authRoutePost } from "../src/app/api/auth/[...nextauth]/route";
 import { GET as apiRouteGet } from "../src/app/api/v1/[...path]/route";
 import {
   browserSession,
@@ -80,6 +80,12 @@ async function withProductionAuthEnvironment<T>(
       else environment[name] = value;
     }
   }
+}
+
+// Auth.js derives the CSRF token hash as SHA-256 hex of `token + secret`
+// (see @auth/core createCSRFToken / createHash).
+function csrfTokenHash(token: string, secret: string): string {
+  return createHash("sha256").update(`${token}${secret}`).digest("hex");
 }
 
 async function githubSessionCookie(
@@ -578,13 +584,20 @@ test("production OAuth configuration fails closed and never accepts a developmen
       code: "AUTH_NOT_CONFIGURED",
     });
     const unavailable = await authRouteGet(
-      new Request("https://ponte.example.test/api/auth/providers"),
+      new NextRequest("https://ponte.example.test/api/auth/providers"),
       { params: Promise.resolve({ nextauth: ["providers"] }) },
     );
     assert.equal(unavailable.status, 503);
-    assert.deepEqual(await unavailable.json(), {
-      error: { code: "AUTH_NOT_CONFIGURED" },
-    });
+    const unavailableBody = (await unavailable.json()) as {
+      error: { code: string; requestId?: string };
+    };
+    assert.equal(unavailableBody.error.code, "AUTH_NOT_CONFIGURED");
+    assert.match(
+      typeof unavailableBody.error.requestId === "string"
+        ? unavailableBody.error.requestId
+        : "",
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
   } finally {
     const environment = process.env as Record<string, string | undefined>;
     for (const name of names) {
@@ -666,6 +679,160 @@ test("GitHub OAuth client IDs accept issued dotted values without weakening conf
       assert.equal(providers.github?.id, "github");
     },
   );
+});
+
+test("Auth.js route failures return a generic fail-closed 503 with a correlation ID and allowlisted-only diagnostics", async () => {
+  const logged: unknown[][] = [];
+  const originalError = console.error;
+  console.error = ((...args: unknown[]) => {
+    logged.push(args);
+  }) as typeof console.error;
+  try {
+    await withProductionAuthEnvironment({}, async () => {
+      // A request without a framework `nextUrl` makes Auth.js' request
+      // adaptation fail, forcing the route's failure path deterministically
+      // on every Node runtime.
+      const failed = await authRouteGet(
+        { method: "GET" } as unknown as NextRequest,
+        { params: Promise.resolve({ nextauth: ["providers"] }) },
+      );
+      assert.equal(failed.status, 503);
+      const body = (await failed.json()) as {
+        error: { code: string; requestId?: string };
+      };
+      assert.equal(body.error.code, "AUTH_UNAVAILABLE");
+      assert.match(
+        typeof body.error.requestId === "string"
+          ? body.error.requestId
+          : "",
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+      // The public response stays generic: no error message, stack or
+      // internal request data.
+      const serialized = JSON.stringify(body);
+      assert.equal(serialized.includes("malformed"), false);
+      assert.equal(serialized.includes("stack"), false);
+
+      // The POST entry point shares the same fail-closed mapping.
+      const failedPost = await authRoutePost(
+        { method: "POST" } as unknown as NextRequest,
+        { params: Promise.resolve({ nextauth: ["providers"] }) },
+      );
+      assert.equal(failedPost.status, 503);
+      const postBody = (await failedPost.json()) as {
+        error: { code: string; requestId?: string };
+      };
+      assert.equal(postBody.error.code, "AUTH_UNAVAILABLE");
+      assert.match(
+        typeof postBody.error.requestId === "string"
+          ? postBody.error.requestId
+          : "",
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+    });
+  } finally {
+    console.error = originalError;
+  }
+
+  // Diagnostics: exactly the allowlisted metadata plus the correlation ID,
+  // one allowlisted log line per failed request (GET and POST above).
+  assert.equal(logged.length, 2);
+  for (const entry of logged) {
+    const [label, metadata] = entry as [string, Record<string, unknown>];
+    assert.equal(label, "[auth-route] request failed");
+    assert.equal(typeof metadata.requestId, "string");
+    assert.equal(typeof metadata.errorName, "string");
+    assert.equal(Object.hasOwn(metadata, "authErrorType"), false);
+    assert.equal(Object.hasOwn(metadata, "message"), false);
+    assert.equal(Object.hasOwn(metadata, "stack"), false);
+    const serializedLog = JSON.stringify(metadata);
+    assert.equal(serializedLog.includes("malformed"), false);
+  }
+});
+
+test("NextRequest-like framework requests pass through without reconstruction", async () => {
+  // Mirrors the production build condition: Next.js delivers a
+  // NextRequest-derived object whose class identity differs from the route's
+  // imported NextRequest, so `instanceof NextRequest` is false even though
+  // the framework request is valid and carries `nextUrl`. The route must
+  // pass it straight through instead of reconstructing it.
+  const requestLike = {
+    method: "GET",
+    url: "https://ponte.example.test/api/auth/providers",
+    headers: new Headers(),
+    nextUrl: {
+      href: "https://ponte.example.test/api/auth/providers",
+      origin: "https://ponte.example.test",
+      pathname: "/api/auth/providers",
+      search: "",
+    },
+  };
+  assert.equal(requestLike instanceof NextRequest, false);
+
+  await withProductionAuthEnvironment({}, async () => {
+    const providersResponse = await authRouteGet(
+      requestLike as unknown as NextRequest,
+      { params: Promise.resolve({ nextauth: ["providers"] }) },
+    );
+    assert.equal(providersResponse.status, 200);
+    const providers = (await providersResponse.json()) as Record<
+      string,
+      { id?: unknown }
+    >;
+    assert.equal(providers.github?.id, "github");
+
+    const csrfRequestLike = {
+      ...requestLike,
+      url: "https://ponte.example.test/api/auth/csrf",
+      nextUrl: {
+        ...requestLike.nextUrl,
+        href: "https://ponte.example.test/api/auth/csrf",
+        pathname: "/api/auth/csrf",
+      },
+    };
+    const csrfResponse = await authRouteGet(
+      csrfRequestLike as unknown as NextRequest,
+      { params: Promise.resolve({ nextauth: ["csrf"] }) },
+    );
+    assert.equal(csrfResponse.status, 200);
+    const csrf = (await csrfResponse.json()) as { csrfToken?: string };
+    assert.equal(typeof csrf.csrfToken, "string");
+  });
+});
+
+test("POST sign-in through the Auth.js route redirects to GitHub with a valid CSRF token", async () => {
+  await withProductionAuthEnvironment({}, async () => {
+    const secret = process.env.AUTH_SECRET;
+    if (typeof secret !== "string") throw new Error("missing test auth secret");
+    const csrfToken = "b".repeat(32);
+    // Auth.js v5 names the CSRF cookie `__Host-authjs.csrf-token` when the
+    // configured URL is https (useSecureCookies defaults to the protocol).
+    const cookie = `__Host-authjs.csrf-token=${csrfToken}|${csrfTokenHash(
+      csrfToken,
+      secret,
+    )}`;
+    const body = new URLSearchParams({ csrfToken }).toString();
+    const response = await authRoutePost(
+      new NextRequest("https://ponte.example.test/api/auth/signin/github", {
+        method: "POST",
+        headers: {
+          cookie,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body,
+      }),
+      { params: Promise.resolve({ nextauth: ["signin", "github"] }) },
+    );
+    assert.ok(
+      [302, 303, 307, 308].includes(response.status),
+      `unexpected sign-in status ${response.status}`,
+    );
+    const location = response.headers.get("location") ?? "";
+    assert.ok(
+      location.startsWith("https://github.com/login/oauth/authorize"),
+      `unexpected sign-in redirect ${location}`,
+    );
+  });
 });
 
 test("OAuth state and PKCE, redirect destination, and browser session projection stay bounded", () => {
