@@ -457,22 +457,38 @@ export const markWebhookProcessed = (db: PoolClient, values: unknown[]) =>
     values,
   );
 
-/** Append one refund/dispute observation (idempotent per state). */
+/**
+ * Append one refund/dispute observation. The replay identity is
+ * (provider, provider_reference, kind, provider_event_id): one delivery can
+ * record each adjustment at most once, while successive observations of the
+ * SAME adjustment from different events (a refund growing, a dispute
+ * reopened) persist as their own append-only rows. `provider_reference` is
+ * the adjustment's OWN provider identity (refund id / dispute id), never the
+ * payment reference.
+ */
 export const insertPaymentAdjustment = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (provider,provider_reference,status) DO NOTHING",
+    "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (provider,provider_reference,kind,provider_event_id) DO NOTHING",
     values,
   );
 
 /**
- * D6 routing guard: the latest observed state per adjustment reference.
- * Returns a blocking row when a refund is pending/completed or a dispute is
- * open — i.e. funds unavailable or disputed. Empty result means routing may
- * proceed. Reads only; callers hold the invoice row lock where it matters.
+ * D6 routing guard: the latest observed state per adjustment reference,
+ * plus a fail-closed check on the intent's own money state.
+ * Returns a blocking row when:
+ *   - a refund thread is pending/completed (funds went or may go back), or
+ *   - a dispute thread is open (funds contested), or
+ *   - the intent itself is in a money state or flagged reconciliation —
+ *     ambiguous adjustment state (a money-moving intent with no rows to
+ *     prove it) blocks rather than routes.
+ * Empty result means routing may proceed. Reads only; callers hold the
+ * invoice row lock where it matters, and the webhook takes the same lock
+ * before appending an adjustment, so a committed adjustment is always seen.
  *
- * Threads are (provider, provider_reference, kind): a refund and a dispute
- * observed on the same provider charge must not mask each other, so each
- * kind's latest state is evaluated independently.
+ * Threads are (provider, provider_reference, kind) with the adjustment's own
+ * reference: a refund and a dispute on the same payment never mask each
+ * other, and two disputes on one payment are independent threads — resolving
+ * one does not resolve another.
  */
 export const findBlockingAdjustment = (db: PoolClient, values: unknown[]) =>
   db.query(
@@ -483,17 +499,18 @@ export const findBlockingAdjustment = (db: PoolClient, values: unknown[]) =>
        WHERE business_id=$1 AND invoice_id=$2
        ORDER BY provider, provider_reference, kind, created_at DESC, id DESC
      )
-     SELECT kind, status FROM latest
-     WHERE (kind='refund' AND status IN ('pending','completed'))
-        OR (kind='dispute' AND status='open')
+     SELECT kind, status FROM (
+       SELECT kind, status FROM latest
+       WHERE (kind='refund' AND status IN ('pending','completed'))
+          OR (kind='dispute' AND status='open')
+       UNION ALL
+       SELECT 'intent' AS kind, status
+       FROM payment_intents
+       WHERE business_id=$1 AND invoice_id=$2
+         AND status IN ('refunded','partially_refunded','disputed',
+                        'reconciliation_required')
+     ) blocking
      LIMIT 1`,
-    values,
-  );
-
-/** The open dispute adjustment for one intent, if any (D6 resolution sync). */
-export const findOpenDisputeAdjustment = (db: PoolClient, values: unknown[]) =>
-  db.query(
-    "SELECT id FROM payment_adjustments WHERE business_id=$1 AND invoice_id=$2 AND intent_id=$3 AND kind='dispute' AND status='open' LIMIT 1",
     values,
   );
 

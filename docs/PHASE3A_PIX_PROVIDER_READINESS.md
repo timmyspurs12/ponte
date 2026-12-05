@@ -300,8 +300,11 @@ Operator ──POST /api/v1/invoices/:id/charges──▶ service
 
 `POST /api/webhooks/pix/[provider]` — raw body retained (own cap, 64 KiB), **no session auth**, no `Idempotency-Key`, no same-origin requirement (server-to-server). Only exists for providers whose adapter implements `verifyWebhook`.
 
+**Body handling (review correction):** the fail-closed gates (mode → registry → configuration) run **before the body is read**, then the body is read **incrementally from the request stream** with the 64 KiB cap enforced **cumulatively while streaming** — the stream is cancelled the moment the limit is crossed, so an unauthenticated sender can never force an unbounded read. `Content-Length`, when present, is only a cheap early reject, never the sole bound. Raw bytes are preserved for signature verification. A gate rejection or 413 performs **zero database writes**.
+
 ```
-provider ──▶ 1. read raw body
+provider ──▶ 0. mode/registry/config gates  ── fail ──▶ 409/404/503, zero writes, body never read
+             1. read raw body incrementally (64 KiB cumulative, cancel on overflow → 413, zero writes)
              2. adapter.verifyWebhook(raw, headers)  ── fail ──▶ 401, zero writes
              3. INSERT provider_webhook_events(provider, event_id, payload, …)
                   ON CONFLICT DO NOTHING
@@ -361,8 +364,9 @@ The single write that sets `invoices.status='Funded'` for a provider-backed invo
 ### 5.6 Refunds and disputes (D6)
 
 - Refund/dispute events **never change `invoices.status`** and never write a fabricated reversal identifier or chain effect (settlements' `transaction_hash` stays NULL; no invented blockchain state).
-- They write to the **refund/dispute record layer** (§6): intent `refunded_minor`, a `disputed` flag, plus immutable `payment_events` entries attributed to the provider actor (D3).
-- **Routing guard:** before any `Funded → Routing` transition (and inside routing orchestration preflight), the service checks the invoice's payment/intent for `moneyMovementRisk` (partial/full refund open, dispute open, funds no longer available) and rejects with 409 `FUNDS_UNAVAILABLE` while true. Settlement of an already-Routing invoice when a refund lands is a **reconciliation case**, handled manually under D8 — never an automatic state change.
+- They write to the **refund/dispute record layer** (`payment_adjustments`, §6), plus the intent's money-state column, plus immutable `payment_events` entries attributed to the provider actor (D3).
+- **Adjustment identity (review correction):** each refund/dispute carries its OWN provider reference (refund id / dispute id) — never the payment reference. Every webhook delivery appends one row per adjustment observation, replay-guarded by `UNIQUE (provider, provider_reference, kind, provider_event_id)` behind the inbox's `(provider, event_id)` claim. Successive observations of the same adjustment from different deliveries (a refund growing 200 → 500, a dispute reopened after resolution) therefore persist as their own append-only rows instead of colliding, and multiple disputes on one payment are independent threads.
+- **Routing guard:** before any `Funded → Routing` transition (and inside routing orchestration preflight), the service reads the **latest row per (reference, kind) thread** under the invoice row lock the webhook also takes: any pending/completed refund or open dispute → 409 `FUNDS_UNAVAILABLE`. The guard also fails closed when adjustment state is ambiguous — an intent in a money state (`refunded`/`partially_refunded`/`disputed`) or flagged `reconciliation_required` blocks regardless of rows. Resolving a dispute unblocks **its own thread only**. Settlement of an already-Routing invoice when a refund lands is a **reconciliation case**, handled manually under D8 — never an automatic state change.
 - Which provider events set `disputed` (Woovi `OPENPIX:DISPUTE_*`, MED flows, Asaas chargeback events) is adapter-specific classification, unit-tested.
 
 ### 5.7 Confirmation paths without webhooks (D1 + D8)
@@ -384,6 +388,30 @@ Three distinct actor kinds, no fake humans:
 | `provider` | NULL | Provider-originated events; the provider identity + provider event id live in the event payload/correlation fields |
 
 Existing rows backfill as `user`. The append-only trigger is untouched. See §6 for the exact schema shape (pending approval, §10).
+
+### 5.9 External-call transaction boundaries — Phase 3A.2 gate
+
+**Status: design required and recorded here BEFORE any real provider adapter is written. No real adapter, no provider credentials, and no network payment operation exists in Phase 3A.1.**
+
+Phase 3A.1 is safe with in-process calls, but two current boundaries would be **blocking defects** against a real provider API:
+
+1. **Charge creation calls the adapter from inside the database transaction.** `POST /invoices/:id/charges` runs `adapter.createCharge(...)` while the invoice row is locked `FOR UPDATE` inside one transaction (readiness §5.2 steps 2–5). With a real API this holds an invoice lock across a network round-trip (latency, timeouts, lock pile-up) and orphans a provider-side charge if the subsequent `INSERT payment_intents` fails — the provider has the charge, we have no row.
+2. **Webhook processing performs the authoritative provider re-fetch while the database transaction is open.** `fetchCharge` (step 4 of §5.3) runs after the inbox claim inside the processing transaction. With a real API every delivery would hold transaction state — including the inbox claim row lock — across a network call, and an uncertain (timeout) outcome would entangle provider state with transaction rollback.
+
+**Required design before Phase 3A.2 implements external calls:**
+
+1. **Durable intent-first charge creation (three short phases, no network inside any transaction):**
+   - *Phase A (tx):* validate (Pending payment, no live intent), `INSERT payment_intents` with a **client-derived idempotency key = our intent UUID**, commit. No provider call.
+   - *Phase B (no tx):* `adapter.createCharge({ intentId, ... })` outside every transaction and outside every row lock. The adapter **must** pass the intent UUID as the provider-side idempotency key so a retry of the same logical request never creates a second provider charge.
+   - *Phase C (tx):* persist `provider_payment_id`, QR payload, expiry, and the audit event; commit. Locks held only for this short write.
+   - *Failure between B and C:* the intent row (Phase A) is the durable marker; a reconciliation run (D8) re-reads the provider **by our idempotency key** and completes Phase C or marks the intent terminal — the provider charge is never orphaned because it is findable by a key we already persisted.
+   - *Concurrent duplicate requests:* the API-level idempotency key (§1.4) collapses retries; the partial unique live-intent index arbitrates the residual race, and the losing side's provider charge is reversed/expired via the adapter using the same idempotency key.
+2. **Two-phase webhook processing (no network inside the transaction):**
+   - *Phase 1 (no tx):* gates → bounded body read → signature verify → parse → **`fetchCharge` before any transaction opens**. An outage is now a clean 503 with zero writes (no claim to roll back); an unknown charge is recorded as reconciliation in a tiny follow-up transaction.
+   - *Phase 2 (one short tx):* inbox claim → intent lock → correlation → adjustment sync → classification → outcome → commit. The claim still serialises duplicate deliveries; the facts are at most one fetch old, and drift between fetch and commit is bounded by the intent lock — a conflict surfaces as `reconciliation_required` (sticky, D8), never as a silent wrong write.
+3. **Uncertain outcomes are never blind-retried:** provider timeouts/5xx during Phase B are resolved by consulting the provider with the idempotency key before any retry; webhook-side uncertainty keeps the current semantics (retryable 503, idempotent re-delivery via the inbox).
+
+**Gate:** Phase 3A.2 starts only when this three-phase creation flow and the pre-transaction webhook fetch are implemented, contract-tested with a fault-injecting adapter (latency, timeout, mid-flight failure), and reviewed. Until then `resolvePixAdapter()` fails closed for every non-`fake` adapter.
 
 ---
 
@@ -439,6 +467,8 @@ One forward migration when implementation is approved (`010_payment_provider_san
 - **D6 proof:** refund/dispute recorded; `Funded → Routing` rejected with `FUNDS_UNAVAILABLE` while open; no invoice state change; `transaction_hash` remains NULL.
 
 ### Phase 3A.2 — first provider sandbox (only after D1 selection + your sandbox account)
+
+**Precondition:** the §5.9 transaction-boundary design (durable intent-first creation, provider-side idempotency, pre-transaction webhook fetch) is implemented and fault-injection tested — no provider API call inside a database transaction.
 
 End-to-end, recorded as evidence in a Phase 3A.2 doc, with request-id/event-id logs from the provider panel:
 

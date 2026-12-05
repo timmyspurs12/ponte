@@ -136,12 +136,21 @@ CREATE TRIGGER immutable_webhook_events BEFORE UPDATE OR DELETE
 -- 5) payment_adjustments: refund/dispute facts, separate from invoice state
 --    (D6/P3). Append-only: every observed state of an adjustment is its own
 --    immutable row; `payment_events` carries the full audit trail.
---    UNIQUE (provider, provider_reference, status) makes re-observing the
---    same adjustment state idempotent. The status CHECK pairs kind with the
+--    `provider_reference` is the adjustment's OWN provider identity (refund
+--    id / dispute id) — never the payment reference — so multiple disputes
+--    against one payment are independent threads and successive refund
+--    observations do not collide.
+--    UNIQUE (provider, provider_reference, kind, provider_event_id) is the
+--    replay guard at adjustment granularity: one delivery records each
+--    adjustment observation at most once (belt-and-braces behind the inbox's
+--    (provider, event_id) claim), while successive observations from
+--    DIFFERENT events — a refund growing, a dispute reopened — each persist
+--    as their own append-only row. The status CHECK pairs kind with the
 --    statuses that kind can legally hold.
---    The routing guard reads the LATEST row per (provider_reference, kind)
---    thread: a completed or pending refund, or an open dispute, blocks
---    routing; a resolved dispute stops blocking its own thread only.
+--    The routing guard reads the LATEST row per (provider, provider_reference,
+--    kind) thread: a completed or pending refund, or an open dispute, blocks
+--    routing; a resolved dispute stops blocking its own thread only; a
+--    money-state or reconciliation intent blocks regardless of rows.
 -- ---------------------------------------------------------------------------
 CREATE TABLE payment_adjustments (
   id uuid PRIMARY KEY,
@@ -160,7 +169,7 @@ CREATE TABLE payment_adjustments (
   provider_event_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (business_id, invoice_id) REFERENCES invoices(business_id, id),
-  UNIQUE (provider, provider_reference, status)
+  UNIQUE (provider, provider_reference, kind, provider_event_id)
 );
 CREATE INDEX adjustment_invoice
   ON payment_adjustments (business_id, invoice_id, created_at DESC);

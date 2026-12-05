@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { after, test } from "node:test";
+import { after, before, test } from "node:test";
+import type { PoolClient } from "pg";
 import type { Invoice } from "../src/lib/models";
-import { pool } from "../src/server/repository";
+import { findBlockingAdjustment, pool } from "../src/server/repository";
 import { execute, ApiError } from "../src/server/service";
 import { fixtures } from "./helpers/fixtures";
 import {
@@ -55,7 +56,26 @@ function useSandbox(): void {
     process.env.PONTE_LOCAL_EVIDENCE_TEST_REGISTRY_ADDRESS ?? REGISTRY;
 }
 
+/**
+ * This suite is a deliberate burst of authenticated calls against the
+ * development identity. The production rate limiter (120 hits/minute,
+ * covered by foundation.test.ts) would otherwise trip mid-suite and poison
+ * the shared window for later suites on this disposable database — so the
+ * window is cleared at suite start and suite end, same cleanup pattern
+ * foundation.test.ts uses after its own limiter assertion.
+ */
+async function clearRateLimitWindow(): Promise<void> {
+  await fixtures("DELETE FROM rate_limits WHERE identity=$1", [
+    `${business}:${devUser}`,
+  ]);
+}
+
+before(async () => {
+  await clearRateLimitWindow();
+});
+
 after(async () => {
+  await clearRateLimitWindow();
   restoreEnv();
   __testOnlyResetFakeProvider();
   await pool.end();
@@ -182,7 +202,7 @@ async function invoiceEventRows(invoiceId: string, kind: string) {
 
 async function adjustmentRows(invoiceId: string) {
   const result = await pool.query<Record<string, any>>(
-    "SELECT kind,status,amount_minor FROM payment_adjustments WHERE business_id=$1 AND invoice_id=$2 ORDER BY created_at,id",
+    "SELECT kind,status,amount_minor,provider_reference FROM payment_adjustments WHERE business_id=$1 AND invoice_id=$2 ORDER BY created_at,id",
     [business, invoiceId],
   );
   return result.rows;
@@ -640,9 +660,10 @@ test("provider outage rolls the inbox claim back and the retry succeeds (503)", 
 test("refund adjustments block routing until operator reconciliation (D6)", async () => {
   useSandbox();
   const { invoice, charge } = await fundedCharge();
+  const refundRef = `fake_refund_${charge.providerPaymentId}`;
   __testOnlySetFakeChargeState(charge.providerPaymentId, {
     status: "refunded",
-    refundedMinor: "2500001",
+    refunds: [{ id: refundRef, amountMinor: "2500001", status: "completed" }],
   });
   const result = await deliver({
     eventId: randomUUID(),
@@ -656,6 +677,9 @@ test("refund adjustments block routing until operator reconciliation (D6)", asyn
   assert.equal(adjustments[0].kind, "refund");
   assert.equal(adjustments[0].status, "completed");
   assert.equal(String(adjustments[0].amount_minor), "2500001");
+  // The adjustment reference is the refund's own identity, not the payment's.
+  assert.equal(adjustments[0].provider_reference, refundRef);
+  assert.notEqual(adjustments[0].provider_reference, charge.providerPaymentId);
   // Refunds never reverse invoice state (D6).
   assert.equal(await invoiceStatus(invoice.id), "Funded");
   assert.equal((await intentRow(charge.id)).status, "refunded");
@@ -673,10 +697,11 @@ test("refund adjustments block routing until operator reconciliation (D6)", asyn
 test("dispute open blocks routing; dispute resolved unblocks the latest row (D6)", async () => {
   useSandbox();
   const { invoice, charge } = await fundedCharge();
+  const disputeRef = `fake_dispute_${charge.providerPaymentId}`;
 
   __testOnlySetFakeChargeState(charge.providerPaymentId, {
     status: "disputed",
-    disputed: true,
+    disputes: [{ id: disputeRef, status: "open" }],
   });
   const opened = await deliver({
     eventId: randomUUID(),
@@ -688,6 +713,9 @@ test("dispute open blocks routing; dispute resolved unblocks the latest row (D6)
   assert.equal(adjustments.length, 1);
   assert.equal(adjustments[0].kind, "dispute");
   assert.equal(adjustments[0].status, "open");
+  // The dispute keeps its own reference, distinct from the payment's.
+  assert.equal(adjustments[0].provider_reference, disputeRef);
+  assert.notEqual(adjustments[0].provider_reference, charge.providerPaymentId);
   assert.equal(await invoiceStatus(invoice.id), "Funded");
   assert.equal((await intentRow(charge.id)).status, "disputed");
 
@@ -702,7 +730,7 @@ test("dispute open blocks routing; dispute resolved unblocks the latest row (D6)
   // `resolved`, so the guard no longer blocks this thread.
   __testOnlySetFakeChargeState(charge.providerPaymentId, {
     status: "paid",
-    disputed: false,
+    disputes: [{ id: disputeRef, status: "resolved" }],
   });
   const resolved = await deliver({
     eventId: randomUUID(),
@@ -724,6 +752,383 @@ test("dispute open blocks routing; dispute resolved unblocks the latest row (D6)
     routingBody(quote.id),
   )) as Invoice;
   assert.equal(routed.status, "Routing");
+});
+
+test("successive refund observations append: 200 partial then 500 cumulative (D6)", async () => {
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+  const refundRef = `fake_refund_${charge.providerPaymentId}`;
+
+  // First observation: a partial refund of 200.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "partially_refunded",
+    refunds: [{ id: refundRef, amountMinor: "200", status: "completed" }],
+  });
+  const partial = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.refunded",
+  });
+  assert.equal(partial.body.data.outcome, "processed");
+  let adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 1);
+  assert.equal(String(adjustments[0].amount_minor), "200");
+
+  // Second observation: the same refund thread now reports 500 cumulative.
+  // A different delivery, so the row must APPEND — the old
+  // (provider, reference, status) identity would have silently dropped it.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "refunded",
+    refunds: [{ id: refundRef, amountMinor: "500", status: "completed" }],
+  });
+  const cumulative = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.refunded",
+  });
+  assert.equal(cumulative.body.data.outcome, "processed");
+  adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 2);
+  assert.deepEqual(
+    adjustments.map((row) => String(row.amount_minor)),
+    ["200", "500"],
+  );
+  assert.equal(adjustments[1].provider_reference, refundRef);
+
+  // Invoice unchanged (D6); the latest cumulative amount blocks routing.
+  const blocked = await findBlockingAdjustment(pool as unknown as PoolClient, [
+    business,
+    invoice.id,
+  ]);
+  assert.equal(blocked.rowCount, 1);
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  assert.equal((await intentRow(charge.id)).status, "refunded");
+});
+
+test("dispute reopened after resolution blocks routing again (D6)", async () => {
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+  const disputeRef = `fake_dispute_${charge.providerPaymentId}`;
+  const quote = await createQuote(invoice.id);
+  const deliverDispute = async (eventType: string) => {
+    const result = await deliver({
+      eventId: randomUUID(),
+      providerPaymentId: charge.providerPaymentId,
+      eventType,
+    });
+    assert.equal(result.body.data.outcome, "processed");
+  };
+
+  // Open → blocked.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "disputed",
+    disputes: [{ id: disputeRef, status: "open" }],
+  });
+  await deliverDispute("charge.dispute_opened");
+  assert.equal(
+    (
+      await findBlockingAdjustment(pool as unknown as PoolClient, [
+        business,
+        invoice.id,
+      ])
+    ).rowCount,
+    1,
+  );
+
+  // Resolved → this thread stops blocking.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    disputes: [{ id: disputeRef, status: "resolved" }],
+  });
+  await deliverDispute("charge.dispute_resolved");
+  const cleared = await findBlockingAdjustment(pool as unknown as PoolClient, [
+    business,
+    invoice.id,
+  ]);
+  assert.equal(cleared.rowCount, 0);
+  assert.equal((await intentRow(charge.id)).status, "paid");
+
+  // Reopened → a FRESH open observation on the same thread must append and
+  // block again; a stale "latest = resolved" read would wrongly allow the
+  // route selection to proceed.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "disputed",
+    disputes: [{ id: disputeRef, status: "open" }],
+  });
+  await deliverDispute("charge.dispute_opened");
+  const adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 3);
+  assert.equal(adjustments[2].status, "open");
+  assert.equal(adjustments[2].provider_reference, disputeRef);
+  await assert.rejects(
+    request(`/${invoice.id}/transitions`, routingBody(quote.id)),
+    fails("FUNDS_UNAVAILABLE"),
+  );
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  assert.equal((await intentRow(charge.id)).status, "disputed");
+});
+
+test("multiple disputes are independent; resolving one does not resolve another (D6)", async () => {
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+  const disputeA = `fake_dispute_a_${charge.providerPaymentId}`;
+  const disputeB = `fake_dispute_b_${charge.providerPaymentId}`;
+  const quote = await createQuote(invoice.id);
+
+  // Two disputes open at once — each its own thread.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "disputed",
+    disputes: [
+      { id: disputeA, status: "open" },
+      { id: disputeB, status: "open" },
+    ],
+  });
+  await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.dispute_opened",
+  });
+  let adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 2);
+  assert.deepEqual(
+    new Set(adjustments.map((row) => row.provider_reference)),
+    new Set([disputeA, disputeB]),
+  );
+  assert.equal(
+    (
+      await findBlockingAdjustment(pool as unknown as PoolClient, [
+        business,
+        invoice.id,
+      ])
+    ).rowCount,
+    1,
+  );
+
+  // Resolve dispute A only — dispute B must keep blocking.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "disputed",
+    disputes: [
+      { id: disputeA, status: "resolved" },
+      { id: disputeB, status: "open" },
+    ],
+  });
+  await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.dispute_resolved",
+  });
+  adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 4);
+  await assert.rejects(
+    request(`/${invoice.id}/transitions`, routingBody(quote.id)),
+    fails("FUNDS_UNAVAILABLE"),
+  );
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+
+  // Resolve dispute B as well — now the guard is clear and routing proceeds.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    disputes: [
+      { id: disputeA, status: "resolved" },
+      { id: disputeB, status: "resolved" },
+    ],
+  });
+  await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.dispute_resolved",
+  });
+  const routed = (await request(
+    `/${invoice.id}/transitions`,
+    routingBody(quote.id),
+  )) as Invoice;
+  assert.equal(routed.status, "Routing");
+});
+
+test("duplicate delivery of a refund event creates no duplicate adjustment (D6)", async () => {
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+  const refundRef = `fake_refund_${charge.providerPaymentId}`;
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "refunded",
+    refunds: [{ id: refundRef, amountMinor: "2500001", status: "completed" }],
+  });
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.refunded",
+  };
+  const first = await deliver(body);
+  assert.equal(first.body.data.outcome, "processed");
+  const replay = await deliver(body);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.body.data.outcome, "duplicate");
+  const adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 1);
+  assert.equal(adjustments[0].provider_reference, refundRef);
+});
+
+test("an adjustment committed before route selection cannot be bypassed by concurrency (D6)", async () => {
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+  const quote = await createQuote(invoice.id);
+  const client = await pool.connect();
+  try {
+    // Mirror the webhook's own pattern: take the invoice lock, append the
+    // adjustment, and only then let route selection proceed.
+    await client.query("BEGIN");
+    await client.query(
+      "SELECT id FROM invoices WHERE business_id=$1 AND id=$2 FOR UPDATE",
+      [business, invoice.id],
+    );
+    await client.query(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
+      [
+        randomUUID(),
+        business,
+        invoice.id,
+        charge.id,
+        `fake_refund_${charge.providerPaymentId}`,
+        `evt-${randomUUID()}`,
+      ],
+    );
+    // Route selection contends for the same invoice lock while the
+    // adjustment is uncommitted, then must observe it after the commit.
+    const attempt = request(
+      `/${invoice.id}/transitions`,
+      routingBody(quote.id),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await client.query("COMMIT");
+    await assert.rejects(attempt, fails("FUNDS_UNAVAILABLE"));
+  } finally {
+    client.release();
+  }
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+});
+
+test("normal-sized signed webhook passes the bounded reader and is recorded", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.paid",
+  };
+  const result = await deliver(body);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.data.outcome, "processed");
+  const inbox = await inboxRow(body.eventId);
+  assert.equal(inbox?.outcome, "processed");
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+});
+
+test("oversized webhook bodies are cut off at 64 KiB — with and without Content-Length (413, zero writes)", async () => {
+  useSandbox();
+
+  // (a) Declared Content-Length over the cap: rejected before reading.
+  const declaredId = randomUUID();
+  const declaredText = JSON.stringify({
+    eventId: declaredId,
+    providerPaymentId: "fake_limit",
+    eventType: "charge.paid",
+    pad: "x".repeat(65536),
+  });
+  const declared = await webhookPOST(
+    new Request("http://localhost/api/webhooks/pix/fake", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": String(Buffer.byteLength(declaredText)),
+        "x-fake-signature": fakeWebhookSignature(declaredText, FAKE_SECRET),
+      },
+      body: declaredText,
+    }),
+    { params: Promise.resolve({ provider: "fake" }) },
+  );
+  assert.equal(declared.status, 413);
+  assert.equal(
+    ((await declared.json()) as any).error.code,
+    "BODY_TOO_LARGE",
+  );
+  assert.equal(await inboxRow(declaredId), undefined);
+
+  // (b) No Content-Length: the stream itself is enforced cumulatively — the
+  // first chunk fits under the cap, the second crosses it and is cancelled.
+  const streamedId = randomUUID();
+  const streamedText = JSON.stringify({
+    eventId: streamedId,
+    providerPaymentId: "fake_limit",
+    eventType: "charge.paid",
+    pad: "y".repeat(65536),
+  });
+  const encoder = new TextEncoder();
+  const cut = 40000;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(streamedText.slice(0, cut)));
+      controller.enqueue(encoder.encode(streamedText.slice(cut)));
+      controller.close();
+    },
+  });
+  const streamed = await webhookPOST(
+    new Request("http://localhost/api/webhooks/pix/fake", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-fake-signature": fakeWebhookSignature(streamedText, FAKE_SECRET),
+      },
+      body: stream as unknown as BodyInit,
+      duplex: "half",
+    } as unknown as RequestInit),
+    { params: Promise.resolve({ provider: "fake" }) },
+  );
+  assert.equal(streamed.status, 413);
+  assert.equal(
+    ((await streamed.json()) as any).error.code,
+    "BODY_TOO_LARGE",
+  );
+  assert.equal(await inboxRow(streamedId), undefined);
+});
+
+test("webhook mode gate fires before the body is read (409 on oversized body, zero writes)", async () => {
+  useSandbox();
+  process.env.PONTE_PAYMENTS_MODE = "off";
+  try {
+    const gatedId = randomUUID();
+    const gatedText = JSON.stringify({
+      eventId: gatedId,
+      providerPaymentId: "fake_off",
+      eventType: "charge.paid",
+      pad: "x".repeat(65536),
+    });
+    // Oversized AND disabled: the gate's 409 must win over the body
+    // limit's 413, proving the gate ran before the body was consumed.
+    const response = await webhookPOST(
+      new Request("http://localhost/api/webhooks/pix/fake", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(gatedText)),
+        },
+        body: gatedText,
+      }),
+      { params: Promise.resolve({ provider: "fake" }) },
+    );
+    assert.equal(response.status, 409);
+    assert.equal(
+      ((await response.json()) as any).error.code,
+      "WEBHOOKS_DISABLED",
+    );
+    assert.equal(await inboxRow(gatedId), undefined);
+  } finally {
+    useSandbox();
+  }
 });
 
 test("unknown provider status routes the intent to reconciliation (D5)", async () => {
@@ -859,8 +1264,13 @@ test("database constraints reject actor, provider, intent, and adjustment tamper
     unique,
   );
 
-  // Adjustment rows are append-only for every identity.
+  // Adjustment rows are append-only for every identity; the replay guard is
+  // (provider, provider_reference, kind, provider_event_id) — one delivery
+  // records an adjustment once, a different delivery observing the same
+  // adjustment appends (successive refund growth, dispute reopening).
   const adjustmentId = randomUUID();
+  const adjustmentRef = `fake_refund_${charge.id}`;
+  const adjustmentEvent = `evt-${randomUUID()}`;
   await fixtures(
     "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
     [
@@ -868,7 +1278,32 @@ test("database constraints reject actor, provider, intent, and adjustment tamper
       business,
       invoice.id,
       charge.id,
-      charge.providerPaymentId,
+      adjustmentRef,
+      adjustmentEvent,
+    ],
+  );
+  await assert.rejects(
+    fixtures(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
+      [
+        randomUUID(),
+        business,
+        invoice.id,
+        charge.id,
+        adjustmentRef,
+        adjustmentEvent,
+      ],
+    ),
+    unique,
+  );
+  await fixtures(
+    "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','750',$5,$6)",
+    [
+      randomUUID(),
+      business,
+      invoice.id,
+      charge.id,
+      adjustmentRef,
       `evt-${randomUUID()}`,
     ],
   );

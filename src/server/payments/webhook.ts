@@ -76,12 +76,17 @@ interface WebhookWorkArgs {
   charge: AuthoritativeCharge;
 }
 
-export async function processProviderWebhook(
-  provider: string,
-  rawBody: Uint8Array,
-  headers: Headers,
-): Promise<WebhookResult> {
-  // Fail-closed gate order; nothing before verification writes anything.
+/**
+ * Fail-closed gate chain (mode → registry → configuration → webhook
+ * capability), runnable BEFORE the request body is read so a disabled or
+ * misconfigured deployment never consumes unauthenticated bytes.
+ * `processProviderWebhook` repeats it as defence in depth.
+ * Returns the resolved adapter with its verifier attached.
+ */
+export function preauthorizeWebhook(provider: string): {
+  adapter: PixProviderAdapter;
+  verify: NonNullable<PixProviderAdapter["verifyWebhook"]>;
+} {
   if (paymentsMode() !== "sandbox")
     throw new ApiError(409, "WEBHOOKS_DISABLED");
   if (!isRegisteredAdapter(provider)) throw new ApiError(404, "NOT_FOUND");
@@ -89,6 +94,16 @@ export async function processProviderWebhook(
   if (adapter.id !== provider) throw new ProviderConfigError();
   const verify = adapter.verifyWebhook;
   if (!verify) throw new ApiError(404, "NOT_FOUND");
+  return { adapter, verify };
+}
+
+export async function processProviderWebhook(
+  provider: string,
+  rawBody: Uint8Array,
+  headers: Headers,
+): Promise<WebhookResult> {
+  // Fail-closed gate order; nothing before verification writes anything.
+  const { adapter, verify } = preauthorizeWebhook(provider);
   const event = verify.call(adapter, rawBody, headers); // 401 / 400
   let payload: unknown;
   try {
@@ -213,29 +228,22 @@ export async function processProviderWebhook(
 }
 
 /**
- * Write refund/dispute adjustment rows from authoritative facts (D6). The
- * invoice row is locked FOR UPDATE only when a write is needed, so the
- * routing guard (which reads under the same lock) serialises correctly.
+ * Write refund/dispute adjustment rows from authoritative facts (D6). One
+ * row per provider-side adjustment identity per observing event: refund and
+ * dispute objects each carry their OWN provider reference, so successive
+ * observations (a refund growing, a dispute reopened) append instead of
+ * colliding, and multiple disputes on one payment stay independent threads.
+ * The invoice row is locked FOR UPDATE before any write, so the routing
+ * guard (which reads under the same lock) serialises correctly.
  * Returns `reconciliation_required` only for the defensive missing-invoice
- * case; the adjustment itself is idempotent per (provider, reference, state).
+ * case; inserts are idempotent per (provider, reference, kind, event).
  */
 async function syncAdjustments(
   db: PoolClient,
   args: Pick<WebhookWorkArgs, "provider" | "eventId" | "intent" | "charge">,
 ): Promise<void | "reconciliation_required"> {
   const { provider, eventId, intent, charge } = args;
-  const wantsRefund = BigInt(charge.refundedMinor) > 0n;
-  const wantsDisputeOpen = charge.disputed;
-  let wantsDisputeResolve = false;
-  if (!charge.disputed) {
-    const open = await repository.findOpenDisputeAdjustment(db, [
-      intent.business_id,
-      intent.invoice_id,
-      intent.id,
-    ]);
-    wantsDisputeResolve = Boolean(open.rowCount);
-  }
-  if (!wantsRefund && !wantsDisputeOpen && !wantsDisputeResolve) return;
+  if (!charge.refunds.length && !charge.disputes.length) return;
   const invoiceRows = await repository.findInvoice(
     db,
     intent.business_id,
@@ -248,8 +256,7 @@ async function syncAdjustments(
     intent.invoice_id,
   ]);
   const paymentId = paymentRows.rows[0]?.id ?? null;
-  const reference = intent.provider_payment_id;
-  if (wantsRefund)
+  for (const refund of charge.refunds)
     await repository.insertPaymentAdjustment(db, [
       randomUUID(),
       intent.business_id,
@@ -258,12 +265,12 @@ async function syncAdjustments(
       paymentId,
       provider,
       "refund",
-      "completed",
-      charge.refundedMinor,
-      reference,
+      refund.status,
+      refund.amountMinor,
+      refund.id,
       eventId,
     ]);
-  if (wantsDisputeOpen)
+  for (const dispute of charge.disputes)
     await repository.insertPaymentAdjustment(db, [
       randomUUID(),
       intent.business_id,
@@ -272,23 +279,9 @@ async function syncAdjustments(
       paymentId,
       provider,
       "dispute",
-      "open",
+      dispute.status,
       String(intent.amount_minor),
-      reference,
-      eventId,
-    ]);
-  if (wantsDisputeResolve)
-    await repository.insertPaymentAdjustment(db, [
-      randomUUID(),
-      intent.business_id,
-      intent.invoice_id,
-      intent.id,
-      paymentId,
-      provider,
-      "dispute",
-      "resolved",
-      String(intent.amount_minor),
-      reference,
+      dispute.id,
       eventId,
     ]);
 }
@@ -377,9 +370,18 @@ async function classifyAndApply(
 
   if (MONEY.has(cls.normalized)) {
     // D6: adjustments were already synced; record the money state on the
-    // intent and never touch invoice state.
+    // intent and never touch invoice state. The invoice lock is taken first
+    // so the routing guard (which reads adjustment + intent state under the
+    // same lock) can never select a route concurrently with this write.
     if (intent.status === cls.normalized) return "processed";
     if (TERMINAL.has(intent.status)) return "reconciliation_required";
+    const invoiceRows = await repository.findInvoice(
+      db,
+      intent.business_id,
+      intent.invoice_id,
+      true,
+    );
+    if (!invoiceRows.rowCount) return "reconciliation_required";
     await repository.updatePaymentIntentStatus(db, [
       intent.id,
       cls.normalized,

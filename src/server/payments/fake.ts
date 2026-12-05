@@ -49,14 +49,32 @@ export type FakeChargeStatus =
   | "partially_refunded"
   | "disputed";
 
+/** One refund in the fake provider's ledger; `id` is the adjustment identity. */
+interface FakeRefund {
+  id: string;
+  amountMinor: MoneyMinor;
+  status: "pending" | "completed" | "failed";
+}
+
+/** One dispute in the fake provider's ledger; `id` is the adjustment identity. */
+interface FakeDispute {
+  id: string;
+  status: "open" | "resolved";
+}
+
 interface FakeChargeState {
   providerPaymentId: string;
   amountMinor: MoneyMinor;
   externalReference: string;
   status: FakeChargeStatus;
   paidAt: string | null;
-  refundedMinor: MoneyMinor;
-  disputed: boolean;
+  /**
+   * Refund/dispute ledgers are the single source of truth (D6): the
+   * charge-level `refundedMinor`/`disputed` summaries are derived from them
+   * on every re-read, so a test can never observe inconsistent facts.
+   */
+  refunds: FakeRefund[];
+  disputes: FakeDispute[];
   expiresAt: string;
 }
 
@@ -167,8 +185,8 @@ export const fakeAdapter: PixProviderAdapter = {
       externalReference: input.externalReference,
       status: "pending",
       paidAt: null,
-      refundedMinor: "0",
-      disputed: false,
+      refunds: [],
+      disputes: [],
       expiresAt: input.expiresAt,
     };
     charges.set(providerPaymentId, state);
@@ -183,6 +201,10 @@ export const fakeAdapter: PixProviderAdapter = {
   async fetchCharge(providerPaymentId: string): Promise<AuthoritativeCharge> {
     if (providerDown) throw new ProviderUnavailableError();
     const charge = readCharge(providerPaymentId);
+    // Summaries are derived from the ledgers so the two can never disagree.
+    const refundedMinor = charge.refunds
+      .reduce((sum, refund) => sum + BigInt(refund.amountMinor), 0n)
+      .toString();
     return {
       providerStatus: charge.status,
       classification: classify(charge.status),
@@ -190,8 +212,10 @@ export const fakeAdapter: PixProviderAdapter = {
       currency: "BRL",
       externalReference: charge.externalReference,
       paidAt: charge.paidAt,
-      refundedMinor: charge.refundedMinor,
-      disputed: charge.disputed,
+      refundedMinor,
+      disputed: charge.disputes.some((dispute) => dispute.status === "open"),
+      refunds: charge.refunds.map((refund) => ({ ...refund })),
+      disputes: charge.disputes.map((dispute) => ({ ...dispute })),
     };
   },
 

@@ -20,7 +20,9 @@ import { fakeAdapter } from "./fake";
  * 3. Only `paid` + `fundsAvailable` is fundable. `funds_pending` (early
  *    confirmation) must never fund.
  * 4. `moneyMovementRisk` marks refund/dispute/funds-no-longer-available states
- *    that block routing (D6).
+ *    that block routing (D6). The refund/dispute FACTS themselves come from
+ *    `charge.refunds` / `charge.disputes` — one entry per provider-side
+ *    adjustment identity — never from the summary flags.
  * 5. `verifyWebhook` verifies authenticity against the RAW body bytes and
  *    throws without writing anything on failure.
  * 6. Provider base URLs are compile-time constants per environment; no
@@ -55,6 +57,31 @@ export interface StatusClassification {
   moneyMovementRisk: boolean;
 }
 
+/**
+ * One refund observed on a provider charge. Each refund carries its OWN
+ * provider identity: adjustment rows are keyed by `id`, never by the payment
+ * reference, so successive refund observations (a refund growing from a
+ * partial amount to a cumulative total) each persist as their own row.
+ */
+export interface AuthoritativeRefund {
+  /** Provider-side refund id — the adjustment's own reference (D6). */
+  id: string;
+  amountMinor: MoneyMinor;
+  status: "pending" | "completed" | "failed";
+}
+
+/**
+ * One dispute/chargeback observed on a provider charge. A payment can carry
+ * several disputes at once; each dispute id is an independent thread, so
+ * resolving one never resolves another and a reopened dispute is a fresh
+ * `open` observation on the same thread.
+ */
+export interface AuthoritativeDispute {
+  /** Provider-side dispute id — the adjustment's own reference (D6). */
+  id: string;
+  status: "open" | "resolved";
+}
+
 /** Authoritative re-read of one provider charge. */
 export interface AuthoritativeCharge {
   /** Raw provider vocabulary, for audit. */
@@ -64,8 +91,17 @@ export interface AuthoritativeCharge {
   currency: "BRL";
   externalReference: string;
   paidAt: string | null;
+  /**
+   * Cumulative refunded total — an operator-facing summary only. Refund
+   * adjustment rows are written from `refunds`, never from this field.
+   */
   refundedMinor: MoneyMinor;
+  /** True while any dispute is open — a summary; rows come from `disputes`. */
   disputed: boolean;
+  /** Individual refund observations (D6); the source of truth for rows. */
+  refunds: readonly AuthoritativeRefund[];
+  /** Individual dispute observations (D6); the source of truth for rows. */
+  disputes: readonly AuthoritativeDispute[];
 }
 
 /** A webhook payload after signature verification (never trusted for money facts). */

@@ -511,8 +511,13 @@ async function main() {
       ],
     );
     // Adjustment rows are append-only: re-observed state is a new row, never
-    // an UPDATE.
+    // an UPDATE. The replay identity is (provider, provider_reference, kind,
+    // provider_event_id): one delivery records an adjustment once, while a
+    // successive observation of the SAME adjustment from a different event
+    // (a refund growing, a dispute reopened) appends instead of colliding.
     const adjustmentId = randomUUID();
+    const adjustmentRef = `fake_refund_${liveIntent}`;
+    const adjustmentEvent = `evt-${randomUUID()}`;
     await db.query(
       "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
       [
@@ -520,7 +525,34 @@ async function main() {
         paymentContext.businessId,
         paymentContext.invoiceId,
         liveIntent,
-        `fake_${liveIntent}`,
+        adjustmentRef,
+        adjustmentEvent,
+      ],
+    );
+    // Same adjustment identity from the same delivery — replayed, refused.
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          liveIntent,
+          adjustmentRef,
+          adjustmentEvent,
+        ],
+      ),
+      unique,
+    );
+    // A different delivery observing the same adjustment appends a row.
+    await db.query(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','750',$5,$6)",
+      [
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        liveIntent,
+        adjustmentRef,
         `evt-${randomUUID()}`,
       ],
     );
