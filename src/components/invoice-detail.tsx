@@ -2,7 +2,7 @@
 import { isMessageKey } from "@/lib/i18n/messages";
 import { useLocale } from "@/lib/i18n/provider";
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUpRight,
@@ -16,7 +16,7 @@ import {
   GitBranch,
   CircleHelp,
 } from "lucide-react";
-import { Invoice, Status } from "@/lib/models";
+import { Invoice, PaymentsMode, Status } from "@/lib/models";
 import { minorToDisplayNumber } from "@/lib/quotes";
 import { invoiceService as service, ApiRequestError } from "@/lib/services";
 import { Badge } from "./ui";
@@ -43,6 +43,24 @@ export function InvoiceDetail({
   const [route, setRoute] = useState(invoice.selectedRoute || "direct");
   const [error, setError] = useState("");
   const [confirm, setConfirm] = useState(false);
+  // Server payment mode (D7): null until the read resolves, so the simulated
+  // confirmation control fails closed (disabled) rather than assuming
+  // simulation. Any fetch error keeps it disabled too.
+  const [mode, setMode] = useState<PaymentsMode | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    service
+      .paymentsMode()
+      .then((result) => {
+        if (!cancelled) setMode(result.mode);
+      })
+      .catch(() => {
+        // Fail closed: the control stays disabled when the mode is unknown.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   function closeConfirmation() {
     document.querySelector("dialog")?.close();
     setConfirm(false);
@@ -294,7 +312,7 @@ export function InvoiceDetail({
                   </div>
                   {invoice.status === "Pending payment" ? (
                     <button
-                      disabled={busy || readOnly}
+                      disabled={busy || readOnly || mode !== "simulation"}
                       className="button full-button"
                       onClick={() => transition("Funded")}
                     >

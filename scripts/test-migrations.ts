@@ -388,6 +388,167 @@ async function main() {
     await db.query("BEGIN");
     await db.query(await migration("006_github_external_identities"));
     await db.query("COMMIT");
+    await db.query("BEGIN");
+    await db.query(await migration("007_evidence_outbox_pending_default"));
+    await db.query("COMMIT");
+    // Migrations 008/009 carry SET ROLE choreography that only the real
+    // runner (SET LOCAL ROLE ponte_owner) performs — they are exercised by
+    // their dedicated suites and by the fresh-schema child below. Migration
+    // 010 is plain DDL and is applied raw here so its constraints can be
+    // driven directly.
+    await db.query("BEGIN");
+    await db.query(await migration("010_payment_provider_sandbox"));
+    await db.query("COMMIT");
+
+    // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
+    // these statements reach the constraints and triggers themselves rather
+    // than stopping at a privilege check.
+    const paymentContext = await createContext(db, "payment-sandbox");
+    // D3 actor model: user rows carry actor_id with no ref; provider/system
+    // actors are ref-only. Every other combination is rejected.
+    await db.query(
+      "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,$4,'user',NULL,$5,'invoice.created',$6,'Draft','Draft')",
+      [
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        paymentContext.userId,
+        randomUUID(),
+        JSON.stringify({ status: "Draft" }),
+      ],
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,$4,'provider',NULL,$5,'invoice.created',$6,'Draft','Draft')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          paymentContext.userId,
+          randomUUID(),
+          JSON.stringify({ status: "Draft" }),
+        ],
+      ),
+      constraint,
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,NULL,'user',NULL,$4,'invoice.created',$5,'Draft','Draft')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          randomUUID(),
+          JSON.stringify({ status: "Draft" }),
+        ],
+      ),
+      constraint,
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,NULL,'system','provider:nope',$4,'invoice.created',$5,'Draft','Draft')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          randomUUID(),
+          JSON.stringify({ status: "Draft" }),
+        ],
+      ),
+      constraint,
+    );
+    // payments.provider whitelist: only simulation and the adapters that exist.
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payments(id,business_id,invoice_id,provider,provider_reference,funding_minor) VALUES($1,$2,$3,'evil',$4,'2500001')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          `EVIL-${randomUUID()}`,
+        ],
+      ),
+      constraint,
+    );
+    // One live intent per invoice; terminal intents drop out so a D4
+    // replacement charge can be created.
+    const liveIntent = randomUUID();
+    await db.query(
+      "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','pending',$6)",
+      [
+        liveIntent,
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        `fake_${liveIntent}`,
+        `${paymentContext.businessId}:${paymentContext.invoiceId}`,
+        `pix-fake://pay/fake_${liveIntent}`,
+      ],
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','pending',$6)",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          `fake_${randomUUID()}`,
+          `${paymentContext.businessId}:${paymentContext.invoiceId}`,
+          "pix-fake://pay/replacement",
+        ],
+      ),
+      unique,
+    );
+    const terminalIntent = randomUUID();
+    await db.query(
+      "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','expired',$6)",
+      [
+        terminalIntent,
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        `fake_${terminalIntent}`,
+        `${paymentContext.businessId}:${paymentContext.invoiceId}`,
+        "pix-fake://pay/terminal",
+      ],
+    );
+    // Adjustment rows are append-only: re-observed state is a new row, never
+    // an UPDATE.
+    const adjustmentId = randomUUID();
+    await db.query(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
+      [
+        adjustmentId,
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        liveIntent,
+        `fake_${liveIntent}`,
+        `evt-${randomUUID()}`,
+      ],
+    );
+    await assert.rejects(
+      db.query("UPDATE payment_adjustments SET status='pending' WHERE id=$1", [
+        adjustmentId,
+      ]),
+      /Events are append only/,
+    );
+    // Inbox: payload/event identity are immutable while the maintenance
+    // columns (processed_at, outcome) stay updatable — step 8 of §5.3.
+    const webhookEventId = `evt-${randomUUID()}`;
+    await db.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.paid',$2)",
+      [webhookEventId, JSON.stringify({ eventId: webhookEventId })],
+    );
+    await assert.rejects(
+      db.query(
+        "UPDATE provider_webhook_events SET payload='{}'::jsonb WHERE provider='fake' AND event_id=$1",
+        [webhookEventId],
+      ),
+      /Webhook events are append only/,
+    );
+    await db.query(
+      "UPDATE provider_webhook_events SET processed_at=now(),outcome='processed' WHERE provider='fake' AND event_id=$1",
+      [webhookEventId],
+    );
+
     const preservedGcpProvenance = await db.query(
       "SELECT kms_provider,wrapped_dek_algorithm,wrapped_dek_format,kms_key_reference,kms_key_version FROM route_decision_evidence WHERE id=$1",
       [historicalGcpEvidence.id],
@@ -749,6 +910,7 @@ async function main() {
           "007_evidence_outbox_pending_default",
           "008_routing_lock_functions",
           "009_dek_wrapping_revisions",
+          "010_payment_provider_sandbox",
         ],
       );
 

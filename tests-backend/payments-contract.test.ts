@@ -1,0 +1,908 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { after, test } from "node:test";
+import type { Invoice } from "../src/lib/models";
+import { pool } from "../src/server/repository";
+import { execute, ApiError } from "../src/server/service";
+import { fixtures } from "./helpers/fixtures";
+import {
+  __testOnlyResetFakeProvider,
+  __testOnlySetFakeChargeState,
+  __testOnlySetFakeProviderDown,
+  fakeWebhookSignature,
+} from "../src/server/payments/fake";
+import { POST as webhookPOST } from "../src/app/api/webhooks/pix/[provider]/route";
+
+/**
+ * Phase 3A.1 payment-provider contract suite (readiness §7):
+ * mode gate (D7), charge creation (D1/§5.2), verified webhook processing
+ * (D5/D6/§5.3), audit actors (D3), database constraints (010), tenant
+ * isolation, and fail-closed configuration. Tests are sequential and share
+ * one process: the fake adapter's charge state and the process environment
+ * are saved/restored around the suite.
+ */
+
+const token = process.env.PONTE_DEV_TOKEN!;
+const business = process.env.PONTE_DEV_BUSINESS_ID!;
+const devUser = process.env.PONTE_DEV_USER_ID!;
+const FAKE_SECRET = "ponte-contract-webhook-secret-0123456789";
+const REGISTRY = "0x1111111111111111111111111111111111111111";
+
+const originalEnv = {
+  PONTE_PAYMENTS_MODE: process.env.PONTE_PAYMENTS_MODE,
+  PONTE_PIX_PROVIDER: process.env.PONTE_PIX_PROVIDER,
+  PONTE_FAKE_WEBHOOK_SECRET: process.env.PONTE_FAKE_WEBHOOK_SECRET,
+  PONTE_LOCAL_EVIDENCE_TEST_PROVIDER:
+    process.env.PONTE_LOCAL_EVIDENCE_TEST_PROVIDER,
+  PONTE_LOCAL_EVIDENCE_TEST_REGISTRY_ADDRESS:
+    process.env.PONTE_LOCAL_EVIDENCE_TEST_REGISTRY_ADDRESS,
+};
+
+function restoreEnv(): void {
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+}
+
+/** Full sandbox configuration: mode + fake adapter + local routing evidence. */
+function useSandbox(): void {
+  process.env.PONTE_PAYMENTS_MODE = "sandbox";
+  process.env.PONTE_PIX_PROVIDER = "fake";
+  process.env.PONTE_FAKE_WEBHOOK_SECRET = FAKE_SECRET;
+  process.env.PONTE_LOCAL_EVIDENCE_TEST_PROVIDER = "1";
+  process.env.PONTE_LOCAL_EVIDENCE_TEST_REGISTRY_ADDRESS =
+    process.env.PONTE_LOCAL_EVIDENCE_TEST_REGISTRY_ADDRESS ?? REGISTRY;
+}
+
+after(async () => {
+  restoreEnv();
+  __testOnlyResetFakeProvider();
+  await pool.end();
+});
+
+const fails = (code: string) => (error: unknown) =>
+  error instanceof ApiError && error.code === code;
+
+function input() {
+  return {
+    reference: `PAYCON-${randomUUID()}`,
+    supplier: "Contract supplier",
+    wallet: `0x${"a".repeat(40)}`,
+    fundingMinor: "2500001",
+    due: "2027-12-20",
+    description: "Phase 3A.1 contract test",
+  };
+}
+
+function apiRequest(
+  resource: string,
+  path: string,
+  body?: unknown,
+  key = randomUUID(),
+  method = "POST",
+) {
+  return execute(
+    new Request(`http://localhost/api/v1/${resource}${path}`, {
+      method: body === undefined ? "GET" : method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "idempotency-key": key,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+    [resource, ...path.split("/").filter(Boolean)],
+  );
+}
+
+function request(path: string, body?: unknown, key = randomUUID()) {
+  return apiRequest("invoices", path, body, key);
+}
+
+async function createPending(): Promise<Invoice> {
+  const invoice = (await request("", input())) as Invoice;
+  await request(`/${invoice.id}/transitions`, { status: "Pending payment" });
+  return invoice;
+}
+
+interface ChargeResult {
+  id: string;
+  provider: string;
+  providerPaymentId: string;
+  status: string;
+  qrPayload: string;
+  expiresAt: string;
+}
+
+async function createCharge(invoiceId: string): Promise<ChargeResult> {
+  return (await request(`/${invoiceId}/charges`, {})) as ChargeResult;
+}
+
+interface WebhookBody {
+  eventId: string;
+  providerPaymentId: string;
+  eventType: string;
+}
+
+async function deliver(
+  body: WebhookBody,
+  opts: { secret?: string | null; provider?: string } = {},
+): Promise<{ status: number; body: Record<string, any> }> {
+  const text = JSON.stringify(body);
+  const provider = opts.provider ?? "fake";
+  const secret = opts.secret === undefined ? FAKE_SECRET : opts.secret;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (secret !== null)
+    headers["x-fake-signature"] = fakeWebhookSignature(text, secret);
+  const response = await webhookPOST(
+    new Request(`http://localhost/api/webhooks/pix/${provider}`, {
+      method: "POST",
+      headers,
+      body: text,
+    }),
+    { params: Promise.resolve({ provider }) },
+  );
+  return { status: response.status, body: (await response.json()) as any };
+}
+
+async function invoiceStatus(id: string): Promise<string | undefined> {
+  const result = await pool.query<{ status: string }>(
+    "SELECT status FROM invoices WHERE business_id=$1 AND id=$2",
+    [business, id],
+  );
+  return result.rows[0]?.status;
+}
+
+async function paymentRows(invoiceId: string) {
+  const result = await pool.query(
+    "SELECT id,provider,provider_reference,funding_minor FROM payments WHERE business_id=$1 AND invoice_id=$2",
+    [business, invoiceId],
+  );
+  return result.rows;
+}
+
+async function intentRow(intentId: string) {
+  const result = await pool.query<Record<string, any>>(
+    "SELECT * FROM payment_intents WHERE business_id=$1 AND id=$2",
+    [business, intentId],
+  );
+  return result.rows[0];
+}
+
+async function invoiceEventRows(invoiceId: string, kind: string) {
+  const result = await pool.query<Record<string, any>>(
+    "SELECT actor_kind,actor_id,actor_ref,correlation_id,kind,previous_state,new_state FROM payment_events WHERE business_id=$1 AND invoice_id=$2 AND kind=$3 ORDER BY created_at,id",
+    [business, invoiceId, kind],
+  );
+  return result.rows;
+}
+
+async function adjustmentRows(invoiceId: string) {
+  const result = await pool.query<Record<string, any>>(
+    "SELECT kind,status,amount_minor FROM payment_adjustments WHERE business_id=$1 AND invoice_id=$2 ORDER BY created_at,id",
+    [business, invoiceId],
+  );
+  return result.rows;
+}
+
+async function inboxRow(eventId: string) {
+  const result = await pool.query<{
+    outcome: string | null;
+    processed_at: Date | null;
+  }>(
+    "SELECT outcome,processed_at FROM provider_webhook_events WHERE provider='fake' AND event_id=$1",
+    [eventId],
+  );
+  return result.rows[0];
+}
+
+async function evidenceCount(invoiceId: string): Promise<number> {
+  const result = await pool.query<{ count: string }>(
+    "SELECT count(*)::text AS count FROM route_decision_evidence WHERE business_id=$1 AND invoice_id=$2",
+    [business, invoiceId],
+  );
+  return Number(result.rows[0].count);
+}
+
+/** Create a Pending-payment invoice, a charge, and fund it via webhook. */
+async function fundedCharge() {
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+  const result = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.paid",
+  });
+  assert.equal(result.body.data.outcome, "processed");
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  return { invoice, charge };
+}
+
+async function createQuote(invoiceId: string): Promise<{ id: string }> {
+  return (await request(`/${invoiceId}/quotes`, {})) as { id: string };
+}
+
+function routingBody(quoteId: string) {
+  return { status: "Routing", route: "split", quoteId };
+}
+
+// ---------------------------------------------------------------------------
+
+test("payment mode defaults to simulation and reads through the API", async () => {
+  delete process.env.PONTE_PAYMENTS_MODE;
+  assert.deepEqual(await apiRequest("payments", "/mode"), {
+    mode: "simulation",
+  });
+});
+
+test("sandbox mode rejects browser confirmations server-side (D7)", async () => {
+  process.env.PONTE_PAYMENTS_MODE = "sandbox";
+  const invoice = await createPending();
+  await assert.rejects(
+    request(`/${invoice.id}/payments`, {}),
+    fails("SIMULATION_DISABLED"),
+  );
+  await assert.rejects(
+    request(`/${invoice.id}/transitions`, { status: "Funded" }),
+    fails("SIMULATION_DISABLED"),
+  );
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+  assert.deepEqual(await apiRequest("payments", "/mode"), { mode: "sandbox" });
+});
+
+test("off mode disables payment writes, charges, and webhooks; reads keep working", async () => {
+  process.env.PONTE_PAYMENTS_MODE = "off";
+  const invoice = await createPending();
+  await assert.rejects(
+    request(`/${invoice.id}/payments`, {}),
+    fails("PAYMENTS_OFF"),
+  );
+  await assert.rejects(
+    request(`/${invoice.id}/charges`, {}),
+    fails("CHARGES_DISABLED"),
+  );
+  const hook = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: "fake_off",
+    eventType: "charge.paid",
+  });
+  assert.equal(hook.status, 409);
+  assert.equal(hook.body.error.code, "WEBHOOKS_DISABLED");
+  assert.deepEqual(await apiRequest("payments", "/mode"), { mode: "off" });
+  const read = (await request(`/${invoice.id}`)) as Invoice;
+  assert.equal(read.status, "Pending payment");
+});
+
+test("an invalid payment mode fails closed as 503", async () => {
+  process.env.PONTE_PAYMENTS_MODE = "not-a-mode";
+  await assert.rejects(
+    apiRequest("payments", "/mode"),
+    fails("PAYMENTS_MODE_INVALID"),
+  );
+  const invoice = await createPending();
+  await assert.rejects(
+    request(`/${invoice.id}/payments`, {}),
+    fails("PAYMENTS_MODE_INVALID"),
+  );
+});
+
+test("charges and webhooks fail closed without complete provider configuration", async () => {
+  process.env.PONTE_PAYMENTS_MODE = "sandbox";
+  delete process.env.PONTE_PIX_PROVIDER;
+  delete process.env.PONTE_FAKE_WEBHOOK_SECRET;
+  const invoice = await createPending();
+  await assert.rejects(
+    request(`/${invoice.id}/charges`, {}),
+    fails("PROVIDER_NOT_CONFIGURED"),
+  );
+  const noProvider = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: "fake_x",
+    eventType: "charge.paid",
+  });
+  assert.equal(noProvider.status, 503);
+  assert.equal(noProvider.body.error.code, "PROVIDER_NOT_CONFIGURED");
+
+  process.env.PONTE_PIX_PROVIDER = "fake";
+  process.env.PONTE_FAKE_WEBHOOK_SECRET = "too-short";
+  await assert.rejects(
+    request(`/${invoice.id}/charges`, {}),
+    fails("PROVIDER_NOT_CONFIGURED"),
+  );
+
+  process.env.PONTE_FAKE_WEBHOOK_SECRET = FAKE_SECRET;
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: "fake_x",
+    eventType: "charge.paid",
+  };
+  const unknownSegment = await deliver(body, { provider: "bogus" });
+  assert.equal(unknownSegment.status, 404);
+  const mismatched = await deliver(body, { provider: "woovi" });
+  assert.equal(mismatched.status, 503);
+  assert.equal(mismatched.body.error.code, "PROVIDER_NOT_CONFIGURED");
+});
+
+test("charge lifecycle: create, idempotent replay, duplicate blocked, GET 404 (§5.2)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const key = randomUUID();
+  const charge = (await request(`/${invoice.id}/charges`, {}, key)) as ChargeResult;
+  assert.equal(charge.provider, "fake");
+  assert.equal(charge.status, "pending");
+  assert.equal(charge.providerPaymentId, `fake_${charge.id}`);
+  assert.ok(charge.qrPayload.includes(charge.providerPaymentId));
+  assert.ok(Date.parse(charge.expiresAt) > Date.now());
+
+  const intent = await intentRow(charge.id);
+  assert.equal(intent.status, "pending");
+  assert.equal(intent.provider, "fake");
+  assert.equal(intent.provider_payment_id, charge.providerPaymentId);
+  assert.equal(intent.external_reference, `${business}:${invoice.id}`);
+  assert.equal(intent.amount_minor, "2500001");
+  assert.equal(intent.qr_payload, charge.qrPayload);
+  assert.ok(intent.provider_expires_at);
+
+  const events = await invoiceEventRows(invoice.id, "payment_intent.created");
+  assert.equal(events.length, 1);
+  assert.equal(events[0].actor_kind, "user");
+  assert.equal(events[0].actor_id, devUser);
+  assert.equal(events[0].actor_ref, null);
+  assert.equal(events[0].correlation_id, charge.id);
+  assert.equal(events[0].previous_state, "Pending payment");
+  assert.equal(events[0].new_state, "Pending payment");
+
+  // Idempotent replay returns the stored response verbatim.
+  const replay = await request(`/${invoice.id}/charges`, {}, key);
+  assert.deepEqual(replay, charge);
+
+  // One live charge per invoice.
+  await assert.rejects(
+    request(`/${invoice.id}/charges`, {}),
+    fails("LIVE_INTENT_EXISTS"),
+  );
+  await assert.rejects(
+    apiRequest("invoices", `/${invoice.id}/charges`, undefined, randomUUID(), "GET"),
+    fails("NOT_FOUND"),
+  );
+
+  // Status gate: charges exist only for Pending payment.
+  const draft = (await request("", input())) as Invoice;
+  await assert.rejects(
+    request(`/${draft.id}/charges`, {}),
+    fails("INVALID_TRANSITION"),
+  );
+
+  // Route-level 201 for POST …/charges.
+  const { POST } = await import("../src/app/api/v1/[...path]/route");
+  const second = await createPending();
+  const response = await POST(
+    new Request(`http://localhost/api/v1/invoices/${second.id}/charges`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "idempotency-key": randomUUID(),
+      },
+      body: "{}",
+    }),
+    { params: Promise.resolve({ path: ["invoices", second.id, "charges"] }) },
+  );
+  assert.equal(response.status, 201);
+});
+
+test("forged webhook deliveries write nothing (401)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.paid",
+  };
+
+  const forged = await deliver(body, { secret: "wrong-secret-wrong-secret-x" });
+  assert.equal(forged.status, 401);
+  assert.equal(forged.body.error.code, "WEBHOOK_SIGNATURE_INVALID");
+  assert.equal(await inboxRow(body.eventId), undefined);
+
+  const unsigned = await deliver(
+    { ...body, eventId: randomUUID() },
+    { secret: null },
+  );
+  assert.equal(unsigned.status, 401);
+
+  const text = "{not-json";
+  const malformed = await webhookPOST(
+    new Request("http://localhost/api/webhooks/pix/fake", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-fake-signature": fakeWebhookSignature(text, FAKE_SECRET),
+      },
+      body: text,
+    }),
+    { params: Promise.resolve({ provider: "fake" }) },
+  );
+  assert.equal(malformed.status, 400);
+  assert.equal(((await malformed.json()) as any).error.code, "INVALID_WEBHOOK_EVENT");
+
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+  assert.equal((await intentRow(charge.id)).status, "pending");
+});
+
+test("verified paid webhook funds exactly once with provider audit attribution (D3/D5)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  const paidAt = "2026-12-05T12:00:00.000Z";
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    paidAt,
+  });
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.paid",
+  };
+
+  const first = await deliver(body);
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.data, {
+    outcome: "processed",
+    eventId: body.eventId,
+    providerPaymentId: charge.providerPaymentId,
+  });
+
+  const funded = (await request(`/${invoice.id}`)) as Invoice;
+  assert.equal(funded.status, "Funded");
+  assert.equal(funded.payment?.simulated, false);
+  assert.equal(funded.payment?.provider, "fake");
+  assert.equal(funded.payment?.receivedAt, paidAt);
+
+  const payments = await paymentRows(invoice.id);
+  assert.equal(payments.length, 1);
+  assert.equal(payments[0].provider, "fake");
+  assert.equal(payments[0].provider_reference, charge.providerPaymentId);
+  assert.equal(String(payments[0].funding_minor), "2500001");
+
+  const events = await invoiceEventRows(invoice.id, "invoice.Funded");
+  assert.equal(events.length, 1);
+  assert.equal(events[0].actor_kind, "provider");
+  assert.equal(events[0].actor_id, null);
+  assert.equal(events[0].actor_ref, "provider:fake");
+  assert.equal(events[0].correlation_id, payments[0].id);
+  assert.equal(events[0].previous_state, "Pending payment");
+  assert.equal(events[0].new_state, "Funded");
+
+  const intent = await intentRow(charge.id);
+  assert.equal(intent.status, "paid");
+  assert.ok(intent.paid_at);
+
+  const inbox = await inboxRow(body.eventId);
+  assert.equal(inbox?.outcome, "processed");
+  assert.ok(inbox?.processed_at);
+
+  // Duplicate delivery of the same event id is a no-op.
+  const duplicate = await deliver(body);
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.body.data.outcome, "duplicate");
+  assert.equal((await paymentRows(invoice.id)).length, 1);
+  assert.equal((await invoiceEventRows(invoice.id, "invoice.Funded")).length, 1);
+
+  // A distinct second paid event records processed but never double-funds.
+  const second = await deliver({ ...body, eventId: randomUUID() });
+  assert.equal(second.body.data.outcome, "processed");
+  assert.equal((await paymentRows(invoice.id)).length, 1);
+  assert.equal((await invoiceEventRows(invoice.id, "invoice.Funded")).length, 1);
+});
+
+test("unknown event types are recorded and ignored (no state change)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.mystery",
+  };
+  const result = await deliver(body);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.data.outcome, "ignored");
+  assert.equal((await inboxRow(body.eventId))?.outcome, "ignored");
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await intentRow(charge.id)).status, "pending");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+  assert.equal((await adjustmentRows(invoice.id)).length, 0);
+});
+
+test("correlation mismatch flags reconciliation and writes no invoice/payment state (D5)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    amountMinor: "9999999",
+  });
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.paid",
+  };
+  const result = await deliver(body);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.data.outcome, "reconciliation_required");
+  assert.equal((await intentRow(charge.id)).status, "reconciliation_required");
+  assert.equal((await inboxRow(body.eventId))?.outcome, "reconciliation_required");
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+
+  // Reconciliation is sticky: fixing the provider facts does not silently
+  // resume automation on a flagged intent.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    amountMinor: "2500001",
+  });
+  const retry = await deliver({ ...body, eventId: randomUUID() });
+  assert.equal(retry.body.data.outcome, "reconciliation_required");
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+});
+
+test("early confirmation records funds_pending on the intent and never funds (D5)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "confirmed_no_funds",
+  });
+  const result = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.confirmed",
+  });
+  assert.equal(result.body.data.outcome, "processed");
+  assert.equal((await intentRow(charge.id)).status, "funds_pending");
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+});
+
+test("expired intent leaves the invoice Pending payment and allows a replacement charge (D4)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "expired",
+  });
+  const result = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.expired",
+  });
+  assert.equal(result.body.data.outcome, "processed");
+  assert.equal((await intentRow(charge.id)).status, "expired");
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+
+  const replacement = await createCharge(invoice.id);
+  assert.notEqual(replacement.id, charge.id);
+  assert.equal((await intentRow(replacement.id)).status, "pending");
+  const count = await pool.query<{ count: string }>(
+    "SELECT count(*)::text AS count FROM payment_intents WHERE business_id=$1 AND invoice_id=$2",
+    [business, invoice.id],
+  );
+  assert.equal(Number(count.rows[0].count), 2);
+});
+
+test("provider outage rolls the inbox claim back and the retry succeeds (503)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.paid",
+  };
+  __testOnlySetFakeProviderDown(true);
+  try {
+    const result = await deliver(body);
+    assert.equal(result.status, 503);
+    assert.equal(result.body.error.code, "PROVIDER_UNAVAILABLE");
+    // The claim rolled back with the transaction: no inbox row, no state.
+    assert.equal(await inboxRow(body.eventId), undefined);
+    assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  } finally {
+    __testOnlySetFakeProviderDown(false);
+  }
+  const retry = await deliver(body);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.body.data.outcome, "processed");
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  assert.equal((await paymentRows(invoice.id)).length, 1);
+});
+
+test("refund adjustments block routing until operator reconciliation (D6)", async () => {
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "refunded",
+    refundedMinor: "2500001",
+  });
+  const result = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.refunded",
+  });
+  assert.equal(result.body.data.outcome, "processed");
+
+  const adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 1);
+  assert.equal(adjustments[0].kind, "refund");
+  assert.equal(adjustments[0].status, "completed");
+  assert.equal(String(adjustments[0].amount_minor), "2500001");
+  // Refunds never reverse invoice state (D6).
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  assert.equal((await intentRow(charge.id)).status, "refunded");
+  assert.equal((await paymentRows(invoice.id)).length, 1);
+
+  const quote = await createQuote(invoice.id);
+  await assert.rejects(
+    request(`/${invoice.id}/transitions`, routingBody(quote.id)),
+    fails("FUNDS_UNAVAILABLE"),
+  );
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  assert.equal(await evidenceCount(invoice.id), 0);
+});
+
+test("dispute open blocks routing; dispute resolved unblocks the latest row (D6)", async () => {
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "disputed",
+    disputed: true,
+  });
+  const opened = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.dispute_opened",
+  });
+  assert.equal(opened.body.data.outcome, "processed");
+  let adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 1);
+  assert.equal(adjustments[0].kind, "dispute");
+  assert.equal(adjustments[0].status, "open");
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  assert.equal((await intentRow(charge.id)).status, "disputed");
+
+  const quote = await createQuote(invoice.id);
+  await assert.rejects(
+    request(`/${invoice.id}/transitions`, routingBody(quote.id)),
+    fails("FUNDS_UNAVAILABLE"),
+  );
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+
+  // Resolution: the charge returns to paid and the latest dispute row is
+  // `resolved`, so the guard no longer blocks this thread.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    disputed: false,
+  });
+  const resolved = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.dispute_resolved",
+  });
+  assert.equal(resolved.body.data.outcome, "processed");
+  adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 2);
+  assert.equal(adjustments[1].kind, "dispute");
+  assert.equal(adjustments[1].status, "resolved");
+  // Intent recovers to paid; the payment row is never written twice.
+  assert.equal((await intentRow(charge.id)).status, "paid");
+  assert.equal((await paymentRows(invoice.id)).length, 1);
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+
+  const routed = (await request(
+    `/${invoice.id}/transitions`,
+    routingBody(quote.id),
+  )) as Invoice;
+  assert.equal(routed.status, "Routing");
+});
+
+test("unknown provider status routes the intent to reconciliation (D5)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  // The fake state machine only accepts known statuses; cast keeps the
+  // deliberate unknown vocabulary out of the adapter's union.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "mystery_state",
+  } as never);
+  const body: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.paid",
+  };
+  const result = await deliver(body);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.data.outcome, "reconciliation_required");
+  assert.equal((await intentRow(charge.id)).status, "reconciliation_required");
+  assert.equal((await inboxRow(body.eventId))?.outcome, "reconciliation_required");
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+});
+
+test("cross-tenant invoice access is refused", async () => {
+  useSandbox();
+  const other = randomUUID();
+  await fixtures("INSERT INTO businesses(id,name) VALUES($1,$2)", [
+    other,
+    `Cross tenant ${other}`,
+  ]);
+  const foreign = randomUUID();
+  const foreignReference = `XT-${foreign}`;
+  // Full snapshot: the generated descriptive columns and the
+  // invoice_snapshot_consistent CHECK both derive from `data`.
+  const foreignData = {
+    id: foreign,
+    reference: foreignReference,
+    status: "Pending payment",
+    fundingMinor: "2500001",
+    amount: 25000.01,
+    supplier: "Cross-tenant supplier",
+    wallet: `0x${"b".repeat(40)}`,
+    fundingCurrency: "BRL",
+    settlementCurrency: "USDG",
+    due: "2027-12-20",
+    description: "Cross-tenant fixture invoice",
+  };
+  await fixtures(
+    "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Pending payment',$4)",
+    [foreign, other, foreignReference, JSON.stringify(foreignData)],
+  );
+  await assert.rejects(
+    request(`/${foreign}/charges`, {}),
+    fails("NOT_FOUND"),
+  );
+  await assert.rejects(
+    request(`/${foreign}/transitions`, { status: "Funded" }),
+    fails("NOT_FOUND"),
+  );
+  await assert.rejects(
+    request(`/${foreign}/payments`, {}),
+    fails("NOT_FOUND"),
+  );
+  const intents = await pool.query(
+    "SELECT id FROM payment_intents WHERE business_id=$1",
+    [other],
+  );
+  assert.equal(intents.rowCount, 0);
+});
+
+test("database constraints reject actor, provider, intent, and adjustment tampering", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  const constraint = (error: unknown) =>
+    (error as { code?: string }).code === "23514";
+  const unique = (error: unknown) =>
+    (error as { code?: string }).code === "23505";
+
+  // D3 actor combinations reach the CHECK (owner-elevated fixture write).
+  await assert.rejects(
+    fixtures(
+      "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,$4,'provider',NULL,$5,'invoice.created',$6,'Pending payment','Pending payment')",
+      [
+        randomUUID(),
+        business,
+        invoice.id,
+        devUser,
+        randomUUID(),
+        JSON.stringify({ status: "Pending payment" }),
+      ],
+    ),
+    constraint,
+  );
+  await assert.rejects(
+    fixtures(
+      "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,NULL,'user',NULL,$4,'invoice.created',$5,'Pending payment','Pending payment')",
+      [
+        randomUUID(),
+        business,
+        invoice.id,
+        randomUUID(),
+        JSON.stringify({ status: "Pending payment" }),
+      ],
+    ),
+    constraint,
+  );
+
+  // payments.provider whitelist.
+  await assert.rejects(
+    fixtures(
+      "INSERT INTO payments(id,business_id,invoice_id,provider,provider_reference,funding_minor) VALUES($1,$2,$3,'evil',$4,'2500001')",
+      [randomUUID(), business, invoice.id, `EVIL-${randomUUID()}`],
+    ),
+    constraint,
+  );
+
+  // One live intent per invoice (the charge above already holds the slot).
+  await assert.rejects(
+    fixtures(
+      "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','pending',$6)",
+      [
+        randomUUID(),
+        business,
+        invoice.id,
+        `fake_${randomUUID()}`,
+        `${business}:${invoice.id}`,
+        "pix-fake://pay/duplicate",
+      ],
+    ),
+    unique,
+  );
+
+  // Adjustment rows are append-only for every identity.
+  const adjustmentId = randomUUID();
+  await fixtures(
+    "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
+    [
+      adjustmentId,
+      business,
+      invoice.id,
+      charge.id,
+      charge.providerPaymentId,
+      `evt-${randomUUID()}`,
+    ],
+  );
+  await assert.rejects(
+    fixtures("UPDATE payment_adjustments SET status='pending' WHERE id=$1", [
+      adjustmentId,
+    ]),
+    /Events are append only/,
+  );
+
+  // Inbox payload is immutable; the maintenance columns stay updatable and
+  // the application identity holds exactly that column-scoped UPDATE.
+  const eventId = `evt-${randomUUID()}`;
+  await fixtures(
+    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.paid',$2)",
+    [eventId, JSON.stringify({ eventId })],
+  );
+  await assert.rejects(
+    fixtures(
+      "UPDATE provider_webhook_events SET payload='{}'::jsonb WHERE provider='fake' AND event_id=$1",
+      [eventId],
+    ),
+    /Webhook events are append only/,
+  );
+  const updated = await pool.query(
+    "UPDATE provider_webhook_events SET processed_at=now(),outcome='processed' WHERE provider='fake' AND event_id=$1",
+    [eventId],
+  );
+  assert.equal(updated.rowCount, 1);
+  await assert.rejects(
+    pool.query(
+      "UPDATE provider_webhook_events SET payload='{}'::jsonb WHERE provider='fake' AND event_id=$1",
+      [eventId],
+    ),
+    (error: unknown) => (error as { code?: string }).code === "42501",
+  );
+});

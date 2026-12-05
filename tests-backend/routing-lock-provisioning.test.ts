@@ -198,6 +198,7 @@ describe("routing lock migration and provisioning", {
           "007_evidence_outbox_pending_default",
           "008_routing_lock_functions",
           "009_dek_wrapping_revisions",
+          "010_payment_provider_sandbox",
         ]);
 
         // Both lock functions exist with the approved security properties.

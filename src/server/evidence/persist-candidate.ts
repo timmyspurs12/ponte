@@ -7,6 +7,7 @@ import { isHexString, keccak256 } from "ethers";
 import type { Invoice, PaymentQuote, RouteCandidate } from "../../lib/models";
 import {
   CommitOutcomeUnknownError,
+  findBlockingAdjustment,
   findIdempotency,
   findInvoice,
   insertPendingEvidenceOutbox,
@@ -513,6 +514,17 @@ async function persistNewCandidate(
   );
   if (lockedInvoice.rowCount !== 1) fail("INVOICE_OR_QUOTE_UNAVAILABLE");
   const invoice = lockedInvoice.rows[0];
+
+  // D6 routing guard: with the invoice row locked, re-check refund/dispute
+  // adjustments. The webhook handler takes the same invoice lock before
+  // appending an adjustment, so whichever transaction wins the lock decides:
+  // an adjustment committed first blocks routing here; one committed after
+  // this transaction is the documented already-Routing reconciliation case.
+  const blocking = await findBlockingAdjustment(db, [
+    context.businessId,
+    candidate.invoiceId,
+  ]);
+  if (blocking.rowCount) fail("FUNDS_UNAVAILABLE");
 
   const lockedQuote = await lockValidQuoteForEvidence(
     db,

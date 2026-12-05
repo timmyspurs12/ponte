@@ -22,6 +22,12 @@ import {
 import { mapEvidenceError } from "./evidence/error-boundary";
 import { resolveEvidencePreparationDependencies } from "./evidence/production-routing-config";
 import { invoiceEvidenceStatus } from "./evidence/status";
+import { paymentsMode } from "./payments/mode";
+import {
+  ProviderConfigError,
+  resolvePixAdapter,
+  type PixProviderAdapter,
+} from "./payments/provider";
 const uuid = z.uuid();
 const input = z
   .object({
@@ -159,6 +165,15 @@ async function executeWithDependencies(
         ).rows,
     );
   }
+  // Payment mode read for the UI (D7). Requires the same session as every
+  // other GET; an invalid PONTE_PAYMENTS_MODE fails closed as 503.
+  if (
+    parts[0] === "payments" &&
+    parts[1] === "mode" &&
+    parts.length === 2 &&
+    method === "GET"
+  )
+    return { mode: paymentsMode() };
   if (parts[0] !== "invoices") fail(404, "NOT_FOUND");
   const id = parts[1] ? uuid.parse(parts[1]) : undefined,
     resource = parts[2];
@@ -335,8 +350,8 @@ async function executeWithDependencies(
         i.status,
         JSON.stringify(i),
       ]);
-      await event(db, ctx, i, randomUUID(), "invoice.created", null);
-      result = await get(db, ctx, i.id);
+        await event(db, ctx, i, randomUUID(), "invoice.created", null);
+        result = await get(db, ctx, i.id);
     } else if (id) {
       const i = await get(db, ctx, id, true);
       if (resource === "quotes" && method === "POST") {
@@ -355,6 +370,84 @@ async function executeWithDependencies(
         ]);
         await event(db, ctx, i, qid, "quote.created", i.status);
         result = { id: qid, data: q, expires_at: expires };
+      } else if (resource === "charges" && method === "POST") {
+        // Phase 3A.1 charge creation (D1/D7, readiness §5.2): sandbox-only,
+        // adapter-backed, and it never touches invoice state — only the
+        // verified webhook may set Funded. The invoice is already locked FOR
+        // UPDATE by the caller above.
+        z.object({}).strict().parse(body);
+        if (paymentsMode() !== "sandbox") fail(409, "CHARGES_DISABLED");
+        let adapter: PixProviderAdapter;
+        try {
+          adapter = resolvePixAdapter();
+        } catch (error) {
+          if (error instanceof ProviderConfigError)
+            fail(503, "PROVIDER_NOT_CONFIGURED");
+          throw error;
+        }
+        if (i.status !== "Pending payment") fail(409, "INVALID_TRANSITION");
+        const live = await repository.findLivePaymentIntent(db, [
+          ctx.business,
+          id,
+        ]);
+        // One live charge per invoice; the partial unique index (23505) is the
+        // race backstop, this pre-check gives the documented 409 code.
+        if (live.rowCount) fail(409, "LIVE_INTENT_EXISTS");
+        const intentId = randomUUID(),
+          expiresAt = new Date(Date.now() + 30 * 60000).toISOString(),
+          externalReference = `${ctx.business}:${id}`;
+        const charge = await adapter.createCharge({
+          intentId,
+          businessId: ctx.business,
+          invoiceId: id,
+          amountMinor: i.fundingMinor!,
+          externalReference,
+          expiresAt,
+        });
+        const providerExpiresAt = charge.providerExpiresAt ?? expiresAt;
+        await repository.insertPaymentIntent(db, [
+          intentId,
+          ctx.business,
+          id,
+          adapter.id,
+          charge.providerPaymentId,
+          externalReference,
+          i.fundingMinor,
+          "pending",
+          null,
+          charge.qrPayload,
+          providerExpiresAt,
+        ]);
+        // Audit event for the charge request (D3): a human operator asked for
+        // it, so the actor is the session user — never a fabricated provider
+        // identity. Custom payload (not `event()`) because this is not a
+        // simulated confirmation: `data.status` mirrors the unchanged invoice
+        // state to satisfy the snapshot-consistency CHECK.
+        await repository.appendEvent(db, [
+          randomUUID(),
+          ctx.business,
+          id,
+          ctx.user,
+          intentId,
+          "payment_intent.created",
+          JSON.stringify({
+            status: i.status,
+            provider: adapter.id,
+            providerPaymentId: charge.providerPaymentId,
+            amountMinor: i.fundingMinor,
+            expiresAt: providerExpiresAt,
+          }),
+          i.status,
+          i.status,
+        ]);
+        result = {
+          id: intentId,
+          provider: adapter.id,
+          providerPaymentId: charge.providerPaymentId,
+          status: "pending",
+          qrPayload: charge.qrPayload,
+          expiresAt: providerExpiresAt,
+        };
       } else if (
         (resource === "transitions" && method === "POST") ||
         (resource === "payments" && method === "POST")
@@ -363,6 +456,13 @@ async function executeWithDependencies(
           resource === "payments"
             ? (z.object({}).strict().parse(body), { status: "Funded" as const })
             : change.parse(body);
+        // Simulation-regression gate (D7): browser-initiated Funded writes are
+        // only available in simulation mode. Sandbox mode must reach an invoice
+        // only through the verified provider webhook; "off" disables payment
+        // writes entirely. The configured mode is read server-side so an
+        // invalid PONTE_PAYMENTS_MODE fails closed as 503 before any write.
+        if (command.status === "Funded" && paymentsMode() !== "simulation")
+          fail(409, paymentsMode() === "off" ? "PAYMENTS_OFF" : "SIMULATION_DISABLED");
         const allowed: Record<Status, Status[]> = {
           Draft: ["Pending payment", "Failed"],
           "Pending payment": ["Funded", "Failed"],

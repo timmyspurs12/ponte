@@ -2,6 +2,12 @@
 export type MinorUnits = string;
 export type Status =
   "Draft" | "Pending payment" | "Funded" | "Routing" | "Settled" | "Failed";
+/**
+ * Server payment mode (D7, readiness §5.4): `simulation` (default, the
+ * unchanged simulated flow), `sandbox` (provider charges + webhooks; browser
+ * confirmations rejected), `off` (payment writes disabled).
+ */
+export type PaymentsMode = "off" | "simulation" | "sandbox";
 export interface Wallet {
   address: string;
   network: "Arbitrum";
@@ -16,7 +22,10 @@ export interface Payment {
   currency: "BRL";
   /** Phase 1 legacy major-unit field. Never use for real financial execution. */
   amount: number;
-  simulated: true;
+  /** True for SIM- records; false for provider-backed (Phase 3A.1) funding. */
+  simulated: boolean;
+  /** Provider identity for provider-backed funding rows (Phase 3A.1). */
+  provider?: string;
   receivedAt?: string;
 }
 export interface RouteCandidate {
@@ -174,4 +183,5 @@ export interface InvoiceService {
   create(input: InvoiceInput): Promise<Invoice>;
   transition(id: string, status: Status, route?: string): Promise<Invoice>;
   evidence(id: string, signal?: AbortSignal): Promise<InvoiceEvidenceStatus>;
+  paymentsMode(): Promise<{ mode: PaymentsMode }>;
 }

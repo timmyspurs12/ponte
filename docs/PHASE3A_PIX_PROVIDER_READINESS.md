@@ -1,0 +1,498 @@
+# PONTE Phase 3A — Real Payment Integration Readiness Assessment
+
+**Status:** assessment only — no implementation started, no PR opened, no deployment or database change made.
+**Revision 2 — 5 December 2026** (supersedes Revision 1 of the same date): provider eligibility reassessment under an eligibility-first selection rule; architecture decisions D1–D10 recorded; adapter, migration, sandbox and blocker sections updated accordingly.
+**Branch:** `arena/4aa6a003-ponte` (from `main` @ `73a93d6`).
+**Scope guardrails observed:** no real customer money, no production payment credentials, no secret requested or stored, no Render/Aiven change, no production database mutation, no PR merged or closed, no new implementation PR, all existing security controls retained, the simulation stays available for isolated development.
+
+Every claim below is tagged **[V]** verified in this repository or in provider documentation/terms fetched during this assessment, **[A]** assumed, or **[B]** blocked (cannot be resolved from here; needs your decision, provider support, or a later phase).
+
+---
+
+## 1. Source-grounded architecture assessment (unchanged from Revision 1)
+
+### 1.1 Request path and API surface
+
+- One catch-all route handler, `src/app/api/v1/[...path]/route.ts`, forwards to `execute(request, parts)` in `src/server/service.ts`. Success/error envelopes, `Cache-Control: no-store`, request IDs, and status mapping live there. **[V]**
+- Every request — read or write — passes through `authenticate()` (`src/server/auth.ts`) which resolves a `Context { business, user, role, authMode, isPublicDemo }` from a verified session and a fresh active-membership read. The browser never supplies tenant, role, or user IDs. **[V]**
+- Mutations additionally require: `admin|operator` role (viewers 403), `sameOrigin()` check (`src/server/security.ts`), `Content-Type: application/json`, a body ≤ 16 KiB, and a valid `Idempotency-Key` (8–128, `[\w-]+`). **[V]**
+- There is **no webhook route of any kind** today. `docs/API.md` states it explicitly: *"There is no public PSP webhook, actual payment initiation or chain execution."* **[V]**
+
+### 1.2 Invoice lifecycle and the current simulated Pix confirmation
+
+State machine (enforced by an explicit `allowed` map in `src/server/service.ts`, mirrored by a DB `CHECK` on `invoices.status`):
+
+```
+Draft → Pending payment → Funded → Routing → Settled
+                 ↘ Failed ↙   ↘ Failed ↙        (Failed and Settled are terminal)
+```
+
+Simulated Pix confirmation flow, end to end: **[V]**
+
+1. `POST /invoices/:id/transitions {"status":"Pending payment"}` — locks the invoice row `FOR UPDATE`, validates the edge, updates `invoices` (relational columns + JSONB snapshot in one statement), appends `invoice.Pending payment` to `payment_events`, stores the idempotent response.
+2. `POST /invoices/:id/payments` with body `{}` — the **browser-facing "Simulate Pix payment received" button** (`src/components/invoice-detail.tsx`). It inserts one `payments` row with `provider='simulation'`, `provider_reference = SIM-<uuid>` (globally unique), the exact invoice `funding_minor`, and `received_at=now()`, then transitions the invoice to `Funded` and appends `invoice.Funded` correlated to the payment UUID.
+3. From `Funded`, quotes/routing/settlement proceed exactly as documented in `docs/API.md`.
+
+**Critical property for this phase:** today any authenticated operator/browser call to `POST /invoices/:id/payments` marks the invoice paid. That is correct for a simulation and unacceptable for a provider-backed invoice — under **D7** this endpoint is rejected server-side for *all* invoices whenever sandbox mode is active, and its UI control is disabled (§5.4). **[V]**
+
+### 1.3 Persistence model relevant to payments
+
+From `migrations/001_foundation.sql` + `002_audit_metadata.sql`: **[V]**
+
+| Table | Constraint that matters for a real provider |
+| --- | --- |
+| `payments` | `invoice_id UNIQUE` (**exactly one payment ever per invoice**), `provider CHECK (provider='simulation')`, `provider_reference UNIQUE`, `status CHECK (status='Confirmed')`, `funding_currency CHECK (='BRL')`, composite FK `(business_id, invoice_id) → invoices` |
+| `payment_events` | append-only (`BEFORE UPDATE OR DELETE` trigger raises), `actor_id uuid NOT NULL REFERENCES users` (**no system/provider actor possible today — D3 changes this**), correlation to invoice |
+| `idempotency` | PK `(business_id, key)`, exact raw-body SHA-256 fingerprint, committed response replay |
+| `quotes` | `source CHECK (='simulation-fixed-525')`, `simulated CHECK (simulated = true)` — quotes are simulation-only by schema |
+| `settlements` | `transaction_hash CHECK IS NULL`, `simulated` implied by API response (`simulated: true` is server-added) |
+| `rate_limits` | per `business:user` fixed DB minute, 120 hits |
+
+There is **no** table for: a pending provider charge (QR code state), raw provider webhook events, provider-side IDs, expiry timestamps, refunds/disputes, or reconciliation state. **[V]**
+
+### 1.4 Idempotency and replay protection today
+
+- Client mutations: transaction-scoped `pg_advisory_xact_lock(hashtextextended(business:key))` → fingerprint compare → replay committed response or 409 `IDEMPOTENCY_CONFLICT`. Concurrent duplicates serialize; the invoice row lock + unique constraints make double-funding impossible (tested in `tests-backend/foundation.test.ts`). **[V]**
+- This mechanism keys on a **client-supplied header**. A provider webhook has no such header; webhook replay protection needs its own durable key (§5.5). **[V]**
+
+### 1.5 Authentication, tenant isolation, authorization
+
+- Production: Auth.js v5 GitHub OAuth, fail-closed `503 AUTH_NOT_CONFIGURED`, immutable `external_identities` mapping, per-request active-membership re-read, narrow bootstrap policy, public-demo tenant read-only. Local: `PONTE_DEV_*` bearer/cookie only, disabled in production. **[V]**
+- Tenant isolation is application-level predicates + composite FKs (RLS explicitly not claimed); cross-tenant reads are 404. Least-privilege role separation exists (`ponte_migrator` / `ponte_owner` / app identity; the app identity has column-level grants that make some writes unreachable). **[V]**
+- A webhook endpoint cannot use any of this: it has no session. It must be a **separate route with its own authenticity proof** (§5), and it must still land every write inside tenant-scoped transactions. **[V]**
+
+### 1.6 Migrations and deployment configuration
+
+- Forward-only versioned SQL under `migrations/` (001–009), applied by an advisory-locked runner; `npm run test:migrations` proves non-destructive upgrades and event-immutability after backfill. No automatic migration at request time. **[V]**
+- Deployment posture: Stage A Render runbook (Frankfurt, paid plans, manual steps) and a zero-cost Render Free + Neon path via `workflow_dispatch`; Aiven direct mode exists behind `PONTE_DATABASE_POOLING=aiven-direct` with CA pinning. Production auth fails closed. **Nothing is deployed by this assessment.** **[V]**
+- CI: PostgreSQL 18 service, backend tests on real PG, Playwright, lint/typecheck/build. **[V]**
+
+### 1.7 Gap list for a real integration
+
+1. `payments.provider`/`status` CHECKs hard-code the simulation. **[V]**
+2. One-payment-per-invoice + `status='Confirmed'` cannot represent *pending charge → paid / expired / failed / refunded / disputed*. **[V]**
+3. No durable record of a created provider charge (external ID, QR payload, expiry) before money arrives. **[V]**
+4. No raw-event inbox → no webhook replay defense. **[V]**
+5. `payment_events.actor_id NOT NULL → users` cannot attribute provider/system events without a fake user — **D3 forbids a fake user; schema must change**. **[V]**
+6. All `/api/v1` routes assume session auth + `Idempotency-Key` + same-origin; a webhook fits none of them. **[V]**
+7. `POST /invoices/:id/payments` lets the browser mark an invoice paid — rejected in sandbox mode under D7. **[V]**
+8. The TS `Payment` interface types `simulated: true` as a literal, and `service.ts` stamps `simulated: true` on every event payload; provider-backed records need provenance, not a forced literal. **[V]**
+
+---
+
+## 2. Revised provider comparison and eligibility findings
+
+### 2.1 Selection rule applied
+
+A provider is eligible for selection only if it offers **a plausible, legitimate path for PONTE's eventual operating entity to collect Pix** — not merely a good API or a working sandbox. A developer sandbox does not establish production eligibility. Where eligibility remains unresolved, the correct outcome is a **provider-neutral Pix adapter plus local contract tests with the provider selection left open** (recorded as **D1**). **[rule as directed]**
+
+### 2.2 The eight criteria, per provider
+
+#### Asaas
+
+| # | Criterion | Finding |
+| --- | --- | --- |
+| 1 | Nigerian-owned business legitimately obtain an account? | **Unresolved [B].** Account opening requests **CPF/CNPJ**, date of birth, address, phone, and selfie + ID photo (app) or a bank account (web); analysis up to 2 business days; foreign applicants' RNE/CRNM is an accepted ID **but a CPF is required**. A consular CPF is legitimate for an individual, but **no documented path exists for a non-resident foreign company** to hold an account. Subaccounts (the BaaS model) require a **CNPJ parent** (BCB Resolutions 16/17). **[V for the documented requirements, B for eligibility]** |
+| 2 | CNPJ required for the exact Pix charge-creation API? | **CNPJ not strictly; a Brazilian tax ID is. [V]** `POST /v3/payments` with `billingType: PIX` works from CPF (PF) and CNPJ (PJ) accounts alike — the docs even describe Pix behavior specific to PF accounts. The blocking requirement is the account itself (CPF or CNPJ), not CNPJ per se. |
+| 3 | International company access to sandbox? | **Unresolved [B].** Sandbox (`sandbox.asaas.com`, `api-sandbox.asaas.com/v3`, keys `$aact_hmlg_…`) is separate from production and auto-approves with valid data, but signup "follows the normal registration flow" — which asks for CPF/CNPJ. Whether a foreign company can complete it is undocumented. |
+| 4 | Sandbox charge → real test QR + lifecycle? | **Yes [V].** Customer → `POST /v3/payments` → `GET /v3/payments/{id}/pixQrCode` returns copia-e-cola `payload`, base64 `encodedImage`, `expirationDate`; payment simulated via `POST /v3/sandbox/payment/{id}/confirm` (sandbox-only) or the panel; webhooks fire; `GET /v3/payments/{id}` reads state. |
+| 5 | Signed webhooks? | **No payload signature [V].** Authenticity is a **static shared token** in the `asaas-access-token` header (32–255 chars, mandatory since the Feb 2026 changelog), optionally plus an official IP allowlist. The body is unsigned — amount/status must be re-fetched from the API before any state change. |
+| 6 | Charge queryable server-side after a webhook? | **Yes [V].** `GET /v3/payments/{id}` and `GET /v3/payments?externalReference=…`. |
+| 7 | Operate without false Brazilian identity / borrowed credentials? | **Only with genuinely obtained Brazilian credentials [V/B].** A personally held consular CPF is legitimate; using another person's CPF/CNPJ or borrowed credentials violates Asaas's terms and Brazilian rules and is excluded by **D2**. A foreign *company* account remains undocumented. |
+| 8 | What is required for eventual production access? | Account approval with documents + selfie, an active Pix key (recommended for dynamic QR), webhook token, IP allowlist, production key `$aact_prod_…`, and — for any platform/subaccount model — a CNPJ parent under regulatory evaluation limits (10 subaccounts / R$2,000 each / 60 days until homologation). Asaas provides **no IBAN/SWIFT and no international transfers** — BRL collection only. **[V]** |
+
+#### Woovi / OpenPix
+
+| # | Criterion | Finding |
+| --- | --- | --- |
+| 1 | Nigerian-owned business legitimately obtain an account? | **Plausible path exists; eligibility for Nigeria unresolved [V/B].** Woovi runs an explicit **international registration** for companies *without* CNPJ ("cadastro internacional", KYC performed by responsible PSAV partners), and a US-specific flow signs up LLCs/corporations with an **EIN, no CNPJ** after KYB. The general eFX page addresses "empresas de todo o mundo". Whether **Nigerian** (or other non-US, non-Brazilian) companies are accepted is not stated — open question **W1**. |
+| 2 | CNPJ required for the exact Pix charge-creation API? | **For the standard charge API with signed webhooks: effectively yes [V].** `POST /api/v1/charge` sits behind an activated **Conta Virtual**, whose activation requires **CNPJ, razão social, contrato social, every administrative sócio with CPF + selfie + ID** (review up to 3 business days); withdrawals go only to the CNPJ Pix key; each account needs a Pix key that charges default to. **The international account does NOT automatically enable this API [V]:** the no-CNPJ path maps to the **eFX pay-in API** (`GET /api/v1/efx/quote`, `POST /api/v1/efx/payment-in`, `GET /api/v1/efx/payment-in/{id}`), a different product surface. Worse, the merged eFX developer guide lists **CNPJ among its requirements** while the US marketing page says "no CNPJ needed" — a direct contradiction (open question **W2**). International registration therefore does **not** establish Pix charge-creation capability. |
+| 3 | International company access to sandbox? | **Partially [V/B].** `api.woovi-sandbox.com` and the sandbox panel are documented and used for charge/webhook development; signup requirements for international (non-CNPJ) registrants in the sandbox are undocumented — open question **W3**. Whether the **eFX** flow has any sandbox presence is undocumented. |
+| 4 | Sandbox charge → real test QR + lifecycle? | **Yes for the standard charge API [V]** (charge → QR/copia-e-cola → pay action in sandbox → `OPENPIX:CHARGE_COMPLETED` → query by `correlationID`; `return_existing=true` gives idempotent creation). **Unverified for eFX [B]** — no documented sandbox confirm path for `payment-in`. |
+| 5 | Signed webhooks? | **Yes for standard charges [V]:** `x-webhook-signature` = **RSA-SHA256 over the raw body** with Woovi's published public keys (accept any key in the rotated list), plus a deprecated HMAC-SHA1 `x-openpix-signature`. **But for the international/eFX product: "webhooks not available yet" [V]** — the documented flow is quote → create payment-in → show Pix → **poll status**. A poll-only confirmation path must be designed for (§5.7). |
+| 6 | Charge queryable server-side after a webhook? | **Yes [V].** `GET /api/v1/charge/{correlationID}` (standard); `GET /api/v1/efx/payment-in/{id}` and list endpoint (eFX). |
+| 7 | Operate without false Brazilian identity / borrowed credentials? | **Yes by design for the international path [V].** It onboard real foreign entities with formation documents and owner details — no Brazilian identity is needed or implied. The standard path requires a real CNPJ; fabricating one is excluded by **D2**. |
+| 8 | What is required for eventual production access? | KYB/KYC compliance review (company formation documents, owners, source of funds). For eFX specifically: a **non-resident BRL account (CNR)** per Res. BCB 277 arts. 67/68, CNPJ (per developer docs — see W2), a Pix key, the CNR registered at Woovi, eFX enabled, scopes `EFX_PAYMENT_CREATE`/`EFX_PAYMENT_LIST`, and BCB Resolution 561/2026 discipline (own customer paying from own account, no netting, **US$10k per operation** by PTAX, **no stablecoin settlement**). Pricing: R$0,50 per Pix transaction + 1% FX spread + 3.5% IOF; B2B invoices up to US$100k/operation. **[V]** |
+
+#### Mercado Pago (Brazil)
+
+| # | Criterion | Finding |
+| --- | --- | --- |
+| 1 | Nigerian-owned business legitimately obtain an account? | **Excluded for self-serve Brazil signup [V].** The official Terms and Conditions, clause **1.1.1.3**: *"Só poderão se cadastrar no Mercado Pago pessoas físicas ou jurídicas … que sejam **residentes no Brasil**."* Registration additionally requires an active CPF or CNPJ. A Nigerian company/resident cannot legitimately register on mercadopago.com.br. The only foreign-seller route is **Cross Border**, which businesses outside the seven LatAm countries **cannot sign up for themselves** — it "has to be set up by Mercado Pago's team", and **no eligible-country list is published** (secondary source, medium confidence) — open question **M1**. |
+| 2 | CNPJ required for the exact Pix charge-creation API? | **For a Brazilian account: a CPF or CNPJ suffices [V]** (Conta Negócio activates with CPF alone). The API itself (`Checkout API`, Pix) does not additionally demand CNPJ. The residency wall comes first. |
+| 3 | International company access to sandbox? | **Unresolved [B].** Test accounts (up to 15 per application) and a test-mode webhook URL exist, but creating an application presupposes an account — i.e., residency. Whether Cross Border accounts receive test mode is undocumented. |
+| 4 | Sandbox charge → real test QR + lifecycle? | **Partially verified [A/B].** Test cards and the notification **simulator** are documented; **test payments created with test credentials do not send notifications** — reception is tested only through the panel simulator. A fully documented *payable* test Pix QR lifecycle in test mode is not confirmed from the official pages read; third-party guides describe sandbox Pix flows, which remains an assumption pending **M2**. |
+| 5 | Signed webhooks? | **Yes — the strongest of the three [V].** `x-signature: ts=…,v1=…` where `v1` is **HMAC-SHA256** over the manifest `id:<data.id>;request-id:<x-request-id>;ts:<ts>;` keyed by the panel secret, constant-time compared, with a timestamp window; official SDK support exists. The body itself is unsigned — the signature covers the resource id in the query string, so a server-side re-fetch is still mandatory. |
+| 6 | Charge queryable server-side after a webhook? | **Yes [V].** `GET /v1/payments/{id}` with the same credential that created the payment; official guidance is to re-fetch on every notification. |
+| 7 | Operate without false Brazilian identity / borrowed credentials? | **No legitimate self-serve path for a non-resident [V].** Terms require Brazilian residency and a CPF/CNPJ in the registrant's own name; account sharing/renting is expressly prohibited (clause 1.3.2) and using another person's identity is excluded by **D2**. Cross Border is the only legitimate foreign route and is sales-team gated. |
+| 8 | What is required for eventual production access? | Either: a Brazilian-resident PF/PJ account with CPF/CNPJ in good standing, approved by Mercado Pago, with Pix keys registered; **or** Cross Border onboarding arranged by Mercado Pago's sales team — eligible countries unpublished, Pix API surface for Cross Border unverified, payout in USD abroad. Brazilian entity route implies local tax presence. **[V/B]** |
+
+### 2.3 Eligibility verdicts
+
+| Provider | Self-serve eligibility for PONTE's eventual entity | Verdict |
+| --- | --- | --- |
+| **Mercado Pago (BR)** | Non-residents barred by published terms; Cross Border undocumented for Pix | **Excluded as self-serve [V]; Cross Border unresolved [B]** |
+| **Woovi** | Explicit no-CNPJ international path exists, but maps to the **eFX** product (poll-only, no webhooks yet, CNPJ listed in its own dev requirements), not the full Pix charge API; Nigeria specifically unconfirmed | **Plausible path, capability gap unresolved [V/B]** |
+| **Asaas** | CPF/CNPJ account wall; excellent sandbox; foreign-company path undocumented; BRL-only | **Sandbox strong, production eligibility unresolved [B]** |
+
+**None of the three has a confirmed legitimate production path for PONTE's operating entity today.** Under the selection rule, the recommendation is therefore:
+
+> **Keep provider selection open (D1).** Build a **provider-neutral Pix adapter** and **local contract tests** against a recorded/fake provider now. Send the open questions in §3 to Woovi and Asaas (and optionally Mercado Pago's Cross Border team) and select only when a plausible legitimate path is confirmed. Do not pick a provider on API quality or sandbox ergonomics alone.
+
+**Woovi is the only candidate with a documented international onboarding path** and should be the first outreach, with these explicit caveats recorded: international registration ≠ Pix charge-creation capability; the eFX product is poll-only today; its developer docs contradict its marketing on the CNPJ requirement.
+
+Sources: Asaas — [Sandbox](https://docs.asaas.com/docs/sandbox), [account creation](https://central.ajuda.asaas.com/hc/pt-br/articles/31406336360987-Como-criar-minha-conta-no-Asaas), [Conta digital](https://www.asaas.com/conta-digital), [subaccounts/CNPJ](https://docs.asaas.com/docs/criacao-de-subcontas), [Pix QR](https://docs.asaas.com/docs/payments-via-pix-or-dynamic-qr-code), [sandbox confirm](https://docs.asaas.com/reference/confirm-payment), [webhooks](https://docs.asaas.com/docs/sobre-os-webhooks), [no IBAN/SWIFT](https://central.ajuda.asaas.com/hc/pt-br/articles/32059697584027-Posso-solicitar-uma-transfer%C3%AAncia-internacional-para-minha-conta); Woovi — [international registration category](https://ajuda.woovi.com/hc/pt-br/categories/abertura-de-conta-e-envio-de-documentos-prazos-regras-e-checklist), [Conta Virtual activation](https://ajuda.woovi.com/hc/duvidas-frequentes/articles/como-ativar-a-conta-virtual-da-minha-empresa), [virtual account](https://developers.woovi.com/docs/faq/faq-virtual-account), [eFX product](https://woovi.com/produtos/efx/), [Pix USA](https://woovi.com/us/pix-usa/), [eFX docs PR #840](https://github.com/woovibr/woovi-developers/pull/840), [webhook signature](https://developers.woovi.com/en/docs/tags/webhook), [charge](https://developers.woovi.com/en/docs/charge); Mercado Pago — [Terms clause 1.1.1.3](https://www.mercadopago.com.br/ajuda/termos-e-condicoes_300), [webhooks + HMAC](https://www.mercadopago.com.br/developers/en/docs/your-integrations/notifications/webhooks), [CPF requirement](https://www.mercadopago.com.br/blog/cpf-obrigatorio-abrir-conta-digital), [Cross Border overview](https://www.theinternets.money/providers/mercado-pago) (secondary).
+
+---
+
+## 3. Open questions for provider support teams
+
+To be sent by you (no outreach is made by this assessment). Drafted to be answerable with yes/no + pointer to docs.
+
+### Woovi (priority — only documented international path)
+
+- **W1.** Does Woovi accept **Nigerian**-incorporated (or generally non-US, non-Brazilian) companies through the international registration / eFX onboarding? Which countries are supported? What formation documents are required?
+- **W2.** The eFX developer guide lists **CNPJ** among requirements while the Pix-USA page says "no CNPJ needed". Which is correct for a foreign company? Is a **non-resident CNPJ** (CDNR/Redesim) required, or can onboarding complete with the foreign tax ID alone?
+- **W3.** Can an international (no-CNPJ) account obtain **sandbox** access? Does the sandbox include the **eFX** payment-in flow, and is there a test-confirm mechanism?
+- **W4.** Does an international/eFX account have access to **`POST /api/v1/charge`** (standard Pix charge with RSA-signed webhooks), or only the eFX pay-in API? If only eFX: confirm **"webhooks not available yet"** is still current, and what the recommended confirmation path is (polling interval, status diagram, eventual webhook ETA).
+- **W5.** For eFX, confirm the status vocabulary of `GET /api/v1/efx/payment-in/{id}` end-to-end (pending → paid → settled/expired/refunded) and which status means **funds are irrevocably available** to us (relevant to D5).
+- **W6.** Refunds, MED disputes and partial returns for international accounts: which are API-driven, which are support-driven, and what events/statuses must we track (D6)?
+- **W7.** Production timeline and artifacts: KYB SLA, CNR account partner, eFX enablement, limits under Res. 561 (US$10k/operation), and anything specific to African-domiciled owners.
+
+### Asaas
+
+- **A1.** Can a company **owned by non-Brazilian residents** (Nigeria) open an Asaas account? Which documents? Is a CPF required for the legal representative, and can it be obtained consularly?
+- **A2.** Can a foreign individual with a **consular CPF** complete sandbox signup today? And production?
+- **A3.** For `billingType: PIX` charge creation, is an activated account + Pix key required first, or can charges be created immediately after signup?
+- **A4.** Confirm webhook authenticity is limited to the static `asaas-access-token` header (+ optional IP allowlist); is an HMAC over the body on the roadmap?
+- **A5.** Are there country restrictions, source-of-funds requirements, or enhanced review for foreign-owned businesses? Expected approval SLA?
+
+### Mercado Pago (optional — Cross Border)
+
+- **M1.** Which countries/entities are eligible for **Cross Border**, who must initiate it, and does Cross Border expose a **Pix charge-creation API** with signed webhooks — or only managed collection?
+- **M2.** Do Cross Border accounts receive **test mode**, and is there a payable test Pix QR lifecycle (vs. the notification simulator only)?
+- **M3.** Confirm that no self-serve path exists for non-residents beyond Cross Border.
+
+---
+
+## 4. Recorded architecture decisions (D1–D10)
+
+Recorded as decided. These are not pending; implementation must conform to them.
+
+| # | Decision |
+| --- | --- |
+| **D1** | **Keep provider selection open pending eligibility confirmation.** No provider is chosen on API/sandbox quality alone. Build provider-neutral now; select only after a plausible legitimate collection path is confirmed. |
+| **D2** | **Do not incorporate a Brazilian company solely for this hackathon, and never use another person's identity or borrowed credentials.** Verify the entity's existing legitimate business eligibility first. |
+| **D3** | **Represent human, system and provider actions distinctly in the audit model. Do not create a fake human user for webhook events.** |
+| **D4** | **Expired payment intents do not automatically fail or reverse invoices.** The invoice remains `Pending payment` and may receive a replacement intent. |
+| **D5** | **Only a provider-verified final payment state with the required funds available can fund an invoice.** Provider-specific statuses must be mapped carefully; unknown statuses never fund. |
+| **D6** | **Record refunds and disputes separately from invoice state.** Prevent routing when a refund or dispute makes the funds unavailable. Do not fabricate automatic blockchain reversals. |
+| **D7** | **Keep simulation unchanged in simulation mode. In sandbox mode, reject all simulated payment confirmations at the server and disable their UI controls.** |
+| **D8** | **Begin with operator-controlled reconciliation.** Do not introduce a paid scheduler and do not depend solely on webhook delivery. |
+| **D9** | **Defer the USDG integration** until the Pix collection architecture and legal/partner feasibility are separately assessed. |
+| **D10** | **Prefer provider-neutral payment intent and webhook event tables, with provider-specific adapters.** |
+
+---
+
+## 5. Updated adapter and webhook architecture
+
+All design below conforms to D1–D10. Server-only modules; no client import; `server-only` enforced. No code exists yet — this is the spec implementation must follow.
+
+### 5.1 Provider-neutral adapter boundary
+
+`src/server/payments/provider.ts` — the only module that knows provider URLs, credential headers, and status vocabularies. Because selection is open (D1), **no provider adapter is implemented first**; the seam ships with a `fake` adapter used exclusively by local contract tests.
+
+```ts
+// All amounts are integer BRL minor units (centavos), matching funding_minor.
+type MoneyMinor = string;
+
+/** Normalized lifecycle states. Provider vocabularies map INTO this, never out. */
+type NormalizedStatus =
+  | "pending"          // charge open, awaiting payer
+  | "funds_pending"    // payer paid, funds not yet irrevocably available
+  | "paid"             // D5: final state, funds available — the ONLY fundable state
+  | "expired"
+  | "failed"
+  | "cancelled"
+  | "refunded"         // D6: full money-back
+  | "partially_refunded"
+  | "disputed"         // D6: MED/chargeback-type hold
+  | "unknown";         // never fundable; routes to reconciliation_required
+
+interface StatusClassification {
+  normalized: NormalizedStatus;
+  fundable: boolean;        // true only for "paid"
+  fundsAvailable: boolean;  // D5 — distinguishes e.g. Asaas CONFIRMED vs RECEIVED
+  moneyMovementRisk: boolean; // refunded/partial/disputed/funds-not-available → blocks routing (D6)
+}
+
+interface PixProviderAdapter {
+  readonly id: "fake" | "asaas" | "woovi" | "mercadopago"; // grows only by reviewed change
+
+  createCharge(input: {
+    businessId: string;
+    invoiceId: string;
+    amountMinor: MoneyMinor;      // must equal invoices.funding_minor
+    externalReference: string;    // "<businessId>:<invoiceId>"
+    expiresAt: string;            // our expiry, clamped to provider limits
+  }): Promise<{
+    providerPaymentId: string;
+    qrPayload: string;
+    qrImageBase64: string;
+    providerExpiresAt: string | null;
+  }>;
+
+  /** Authoritative re-read. NEVER trust a webhook body for money facts (D5). */
+  fetchCharge(providerPaymentId: string): Promise<{
+    providerStatus: string;       // raw provider vocabulary, for audit
+    classification: StatusClassification;
+    amountMinor: MoneyMinor;
+    externalReference: string;
+    paidAt: string | null;
+    refundedMinor: MoneyMinor;
+    disputed: boolean;
+  }>;
+
+  /**
+   * Verify webhook authenticity against RAW body bytes and headers.
+   * Throws WebhookAuthError → 401 with zero writes.
+   * Asaas: constant-time asaas-access-token compare (+ IP allowlist if configured).
+   * Woovi: RSA-SHA256 over raw body against published key list.
+   * Mercado Pago: HMAC-SHA256 manifest + timestamp window.
+   * A provider with no webhook product (eFX today) simply has no implementation
+   * of this method; confirmation then flows through polling/reconciliation (D8).
+   */
+  verifyWebhook?(rawBody: Uint8Array, headers: Headers): VerifiedWebhookEvent;
+
+  /** Map raw status → classification. Unit-tested per provider; unknown → "unknown". */
+  classifyStatus(providerStatus: string): StatusClassification;
+}
+
+// VerifiedWebhookEvent = { eventId, providerPaymentId, eventType, receivedAt }
+```
+
+Boundary rules:
+
+1. **Only `fetchCharge`-verified `paid` funds an invoice (D5).** The webhook/poll payload says *which* charge changed; the re-fetch supplies *whether/how much/funds available*. Amount, currency (BRL only), `externalReference`→invoice/tenant binding, and classification all come from the re-fetch.
+2. Provider base URLs are **compile-time constants per environment**; no outbound URL derives from payload data (SSRF guard).
+3. Credentials are server-only env vars (`PONTE_PIX_PROVIDER`, `PONTE_PIX_API_KEY`, `PONTE_PIX_WEBHOOK_TOKEN`, …), fail closed when missing in sandbox mode (mirroring `AUTH_NOT_CONFIGURED`), never `NEXT_PUBLIC_*`, never logged. **No secret is requested here.**
+4. Adapters are additive (D10): selecting a provider later means adding one adapter module + its status-classification table + its contract-test fixtures — not reshaping tables or routes.
+
+### 5.2 Creating a charge for an invoice
+
+```
+Operator ──POST /api/v1/invoices/:id/charges──▶ service
+   1. authenticate() + role/origin/idempotency (unchanged)
+   2. lock invoice FOR UPDATE; require status = "Pending payment"
+   3. require sandbox mode ON and no live intent (partial unique index, §6)
+   4. adapter.createCharge({ amountMinor = funding_minor,
+                             externalReference = "<business>:<invoice>" })
+   5. INSERT payment_intents(... provider_payment_id UNIQUE ...)
+   6. append payment_events kind = "pix.charge.created",
+      actor_kind = "provider" | "system" (D3 — never a user row)
+   7. return { chargeId, qrPayload, qrImageBase64, expiresAt } → UI renders QR
+```
+
+- Failure at step 4 leaves the invoice untouched (`Pending payment`, no intent). **[design]**
+- **D4:** an expired/failed intent never touches invoice state; the partial unique index excludes terminal-dead intents so a **replacement intent** can be created while the invoice stays `Pending payment`. **[design]**
+
+### 5.3 Webhook flow (new route, outside `/api/v1`)
+
+`POST /api/webhooks/pix/[provider]` — raw body retained (own cap, 64 KiB), **no session auth**, no `Idempotency-Key`, no same-origin requirement (server-to-server). Only exists for providers whose adapter implements `verifyWebhook`.
+
+```
+provider ──▶ 1. read raw body
+             2. adapter.verifyWebhook(raw, headers)  ── fail ──▶ 401, zero writes
+             3. INSERT provider_webhook_events(provider, event_id, payload, …)
+                  ON CONFLICT DO NOTHING
+                  ── duplicate ──▶ 200 {duplicate:true}          (replay safe)
+             4. adapter.fetchCharge(providerPaymentId)  ── provider down ──▶ 500 → provider retries
+             5. resolve intent by provider_payment_id (tenant-scoped);
+                  missing → 200 + reconciliation_required flag (no storm)
+             6. validate re-fetched facts:
+                  amountMinor === intent.amount === invoice.funding_minor
+                  currency === BRL (schema-enforced)
+                  externalReference === "<business>:<invoice>"
+                  ── mismatch ──▶ 200 + reconciliation_required, NO state change, alert
+             7. classification = adapter.classifyStatus(raw status)   (D5)
+                  fundable && fundsAvailable && all matches →
+                      one transaction, invoice locked FOR UPDATE:
+                        INSERT payments(provider, provider_reference, …)
+                        invoice Pending payment → Funded
+                        append payment_events "invoice.Funded"
+                          actor_kind="provider", actor identity = provider+event (D3)
+                        intent → paid
+                  "funds_pending" → record on intent only; wait for the
+                      funds_available event (never fund early)            (D5)
+                  "expired"/"failed"/"cancelled" → intent terminal;
+                      invoice UNTOUCHED (stays Pending payment)           (D4)
+                  "refunded"/"partially_refunded"/"disputed" →
+                      D6 branch (§5.6); invoice state unchanged
+                  "unknown" → reconciliation_required, no state change    (D5)
+                  already paid + this event → idempotent no-op
+             8. UPDATE provider_webhook_events SET processed_at, outcome
+             9. COMMIT ──▶ exactly HTTP 200 AFTER persistence
+```
+
+- **Out-of-order events** are harmless: every handler re-fetches and only applies forward transitions; a stale `PAYMENT_CREATED` after `RECEIVED` re-reads `paid` and no-ops. **[design]**
+- **Unknown event types:** recorded, 200, ignored — never 500 (no retry storms). **[design]**
+
+### 5.4 Simulation vs sandbox mode (D7)
+
+Single server-only switch `PONTE_PAYMENTS_MODE = off | simulation | sandbox` (default `simulation`):
+
+- **`simulation` — unchanged, byte-for-byte.** The simulated button, `POST /invoices/:id/payments`, `SIM-` records, all existing tests: identical behavior. **[design]**
+- **`sandbox` — all simulated confirmations rejected server-side:** `POST /invoices/:id/payments` returns 409 (`SIMULATION_DISABLED`) for **every** invoice, not only those with intents; the UI control is disabled/hidden (not merely ignored); charge creation + webhook route enabled. **[design]**
+- `off`: charges/webhooks disabled, reads only.
+- Production deployment of `sandbox` mode is a separate approval gate (§8).
+
+### 5.5 Confirmation-only-from-verified-events invariant
+
+The single write that sets `invoices.status='Funded'` for a provider-backed invoice lives in the webhook/poll transaction above (step 7). Contract tests prove:
+
+- `POST /invoices/:id/payments` cannot fund anything in sandbox mode (D7);
+- forged webhook (bad token/signature) writes nothing;
+- valid webhook with tampered amount (re-fetch mismatch) writes nothing;
+- a `funds_pending` status never funds (D5);
+- an `unknown` status never funds (D5);
+- duplicate delivery writes exactly one `payments` row and one `invoice.Funded` event;
+- expired intent leaves invoice `Pending payment` and permits a replacement intent (D4).
+
+### 5.6 Refunds and disputes (D6)
+
+- Refund/dispute events **never change `invoices.status`** and never write a fabricated reversal identifier or chain effect (settlements' `transaction_hash` stays NULL; no invented blockchain state).
+- They write to the **refund/dispute record layer** (§6): intent `refunded_minor`, a `disputed` flag, plus immutable `payment_events` entries attributed to the provider actor (D3).
+- **Routing guard:** before any `Funded → Routing` transition (and inside routing orchestration preflight), the service checks the invoice's payment/intent for `moneyMovementRisk` (partial/full refund open, dispute open, funds no longer available) and rejects with 409 `FUNDS_UNAVAILABLE` while true. Settlement of an already-Routing invoice when a refund lands is a **reconciliation case**, handled manually under D8 — never an automatic state change.
+- Which provider events set `disputed` (Woovi `OPENPIX:DISPUTE_*`, MED flows, Asaas chargeback events) is adapter-specific classification, unit-tested.
+
+### 5.7 Confirmation paths without webhooks (D1 + D8)
+
+Some candidate products are poll-first (Woovi eFX today). The architecture therefore treats webhooks as **one notification input, never the sole path**:
+
+1. **Webhook** (when the adapter supports it) → fast confirmation, same verification pipeline.
+2. **Operator-controlled reconciliation (D8):** a read-only-then-transactional command (CLI script or admin-only endpoint invoked manually — no scheduler, no paid cron) that scans open intents past a threshold, calls `fetchCharge`, and runs the identical step-7 logic. This is the recovery path for missed webhooks and the *primary* path for poll-only providers.
+3. **Optional lightweight poll** while a user has the QR screen open (client asks server; server calls `fetchCharge` at a bounded rate) — convenience only, still verified server-side.
+
+### 5.8 Audit actor model (D3)
+
+Three distinct actor kinds, no fake humans:
+
+| `actor_kind` | `actor_id` | Produced by |
+| --- | --- | --- |
+| `user` | UUID → `users` (FK, nullable) | Session-authenticated human actions (today's events, unchanged) |
+| `system` | NULL | PONTE-internal automated actions (expiry bookkeeping, reconciliation runs — attributed to the command, not a person) |
+| `provider` | NULL | Provider-originated events; the provider identity + provider event id live in the event payload/correlation fields |
+
+Existing rows backfill as `user`. The append-only trigger is untouched. See §6 for the exact schema shape (pending approval, §10).
+
+---
+
+## 6. Database migration implications
+
+One forward migration when implementation is approved (`010_payment_provider_sandbox.sql`), versioned, non-destructive, runner-compatible, explicit grants — **not created or applied now**. **[design]**
+
+1. **`payment_intents` (new, provider-neutral — D10):**
+   `id uuid PK`, `business_id`, `invoice_id`, `provider text`, `provider_payment_id text`,
+   `amount_minor bigint CHECK > 0`, `funding_currency text CHECK (='BRL')`,
+   `status text CHECK IN ('pending','funds_pending','paid','expired','failed','cancelled','refunded','partially_refunded','disputed','reconciliation_required')`,
+   `provider_status text` (raw vocabulary for audit),
+   `qr_payload text`, `provider_expires_at timestamptz`, `paid_at timestamptz`,
+   `refunded_minor bigint NOT NULL DEFAULT 0`, `disputed boolean NOT NULL DEFAULT false`,
+   `created_at/updated_at` (DB-maintained trigger pattern),
+   `UNIQUE(provider, provider_payment_id)`,
+   `UNIQUE(business_id, invoice_id) WHERE status IN ('pending','funds_pending','paid')` — partial unique index: at most one *live-or-funding* intent per invoice; expired/failed/cancelled intents drop out so **D4 replacement intents** work,
+   composite FK `(business_id, invoice_id) → invoices`.
+
+2. **`provider_webhook_events` (new, provider-neutral — D10):**
+   `provider text`, `event_id text`, `event_type text`, `payload jsonb`, `received_at`, `processed_at timestamptz NULL`, `outcome text`,
+   `PRIMARY KEY (provider, event_id)`, append-only trigger (same pattern as `payment_events`).
+
+3. **`payment_events` actor model (D3):**
+   add `actor_kind text NOT NULL DEFAULT 'user' CHECK (actor_kind IN ('user','system','provider'))`;
+   relax `actor_id` to **nullable** with a conditional constraint `(actor_kind = 'user') = (actor_id IS NOT NULL)`; keep the existing FK to `users` (satisfied whenever non-null); backfill existing rows as `user`. The append-only trigger and all immutability tests are unchanged. *(Exact representation — conditional CHECK vs. separate principals table — is pending approval, §10.)*
+
+4. **`payments` — widen, don't rewrite:**
+   `provider` CHECK → `IN ('simulation','asaas','woovi','mercadopago',…)` (whitelist grows only by reviewed migration);
+   `status` CHECK → `IN ('Confirmed','Refunded','PartiallyRefunded','Disputed')`;
+   add `refunded_minor bigint NOT NULL DEFAULT 0`, `disputed boolean NOT NULL DEFAULT false`, `provider_metadata jsonb` (nullable, bounded);
+   existing `simulation` rows untouched. *(If D6's "separately" is read strictly, refunds/disputes can instead live only on `payment_intents` + a `payment_adjustments` table; both shapes are pending approval, §10.)*
+
+5. **Refund/dispute layer (D6):** either the columns above or a small `payment_adjustments` table (`kind CHECK IN ('refund','dispute_open','dispute_resolved')`, amount, provider ref, timestamps, FK to intent/payment). The Routing guard (§5.6) reads whichever shape is approved.
+
+6. **Grants** — app identity: `INSERT/SELECT` on new tables; `UPDATE` only on `payment_intents` status columns and `provider_webhook_events.processed_at/outcome`; **no UPDATE/DELETE** on either event store. Follows the column-level least-privilege pattern of migration 007. **[design]**
+
+7. **Explicitly *not* changed:** `invoices.status` CHECK/state machine (reuse `Pending payment → Funded`), `idempotency`, `rate_limits`, quote/settlement simulation constraints, event immutability, snapshot-consistency CHECK. Simulation keeps working with zero schema friction (D7). **[design]**
+
+8. **TS model:** `Payment.simulated` becomes provenance (`simulated: boolean` or `provider` field); API keeps stamping `simulated: true` for `provider='simulation'` rows; settlement responses unchanged. **[design]**
+
+---
+
+## 7. Sandbox acceptance criteria
+
+### Phase 3A.1 — seam + schema, zero network (runs before any provider exists)
+
+- Migration applies twice idempotently on a disposable local DB; `test:migrations` green; full `test:backend`, lint, typecheck, build, Playwright green.
+- `fake` adapter implements the §5.1 interface; contract-test suite exercises every §5.5 invariant against it (forged webhook, tampered amount, funds_pending, unknown status, duplicate delivery, expired→replacement intent, refund→routing block).
+- **D7 proof:** in `simulation` mode every existing test passes unchanged; in `sandbox` mode `POST /invoices/:id/payments` returns 409 for *all* invoices and the UI control is disabled (Playwright assertion).
+- **D3 proof:** provider/system events persist with correct `actor_kind`; no row is inserted into `users` by any webhook path; immutability trigger still rejects UPDATE/DELETE.
+- **D4 proof:** expired intent → invoice still `Pending payment`, replacement intent insert succeeds.
+- **D6 proof:** refund/dispute recorded; `Funded → Routing` rejected with `FUNDS_UNAVAILABLE` while open; no invoice state change; `transaction_hash` remains NULL.
+
+### Phase 3A.2 — first provider sandbox (only after D1 selection + your sandbox account)
+
+End-to-end, recorded as evidence in a Phase 3A.2 doc, with request-id/event-id logs from the provider panel:
+
+1. Invoice → `Pending payment` → real sandbox charge + QR rendered.
+2. Provider-side payment simulation → webhook (or poll run for poll-only providers) → **exactly one** `Funded`.
+3. Duplicate provider resend → no-op; forged token/signature → 401, zero rows.
+4. Amount/reference tamper injection → `reconciliation_required`, no state change.
+5. Funds-not-available state observed → no funding until funds-available (D5).
+6. Expiry → intent expired, invoice `Pending payment`, replacement works (D4).
+7. Refund/dispute event → recorded, routing blocked, invoice unchanged (D6).
+8. Provider-down window → operator reconciliation run recovers the missed event (D8).
+9. Poll-only provider variant: confirmation achieved via operator reconciliation alone, webhooks absent.
+
+Real-sandbox suites stay manual/opt-in; the stubbed equivalents run in CI.
+
+---
+
+## 8. Production blockers
+
+All unresolved; none may be bypassed by sandbox success.
+
+1. **Provider eligibility (D1, D2):** answers to §3 needed; then your explicit provider selection approval. No Brazilian incorporation solely for this hackathon; no borrowed identity.
+2. **Operating entity & compliance:** the eventual entity's KYB/KYC package, Brazilian tax/residency posture (or a legitimate non-resident/CNR structure), IOF and Res. 561/521 treatment, AML screening — legal/accounting review, not engineering.
+3. **Regulatory lane for collection:** whether PONTE collects directly (needs the provider account) or through an eFX/acquiring partner (different architecture — a separate feasibility study).
+4. **Deployment approval:** any hosted webhook endpoint requires an approved Render/deployment change and secret-manager provisioning — explicitly out of scope until separately approved.
+5. **Security review** of the webhook surface, secrets handling, and least-privilege grants before any production credential exists.
+6. **D5/D6 provider status tables:** the concrete `classifyStatus` mappings for the selected provider, approved at selection time.
+7. **D9:** USDG/FX leg deferred — separate Pix-collection-architecture and legal/partner assessment first.
+8. **No production credential** may exist in any environment before blockers 1–5 clear.
+
+---
+
+## 9. Verified / assumed / blocked — summary
+
+**Verified [V]:** all repository facts in §1; Mercado Pago's residency clause (1.1.1.3) and CPF/CNPJ requirement from official terms/help; MP HMAC webhook scheme; Woovi's international no-CNPJ registration category, US EIN flow, Conta Virtual CNPJ activation requirements, eFX product scope and requirements (CNPJ listed, poll-only, "webhooks not available yet", Res. 561 limits, pricing) from official docs/PR, RSA webhook signature; Asaas account requirements (CPF/CNPJ, docs, selfie), sandbox mechanics incl. payment-confirm endpoint, static-token webhooks, CNPJ-only subaccounts, no IBAN/SWIFT; BCB Resolutions 561/521 effects.
+
+**Assumed [A]:** that MP's third-party-described sandbox Pix flows exist as described (official pages emphasize cards + notification simulator); that Woovi's international path will accept a Nigerian entity pending **W1**; that tunnel-based local webhook exposure remains acceptable for sandbox testing.
+
+**Blocked [B]:** eligibility answers from all three providers (§3); live sandbox execution (needs your account; no credential requested here); production deployment of any kind; the eventual provider choice (D1); eFX sandbox existence; Cross Border Pix API surface; USDG/FX partner choice (D9).
+
+**Not done, by instruction:** no implementation, no migration created or applied, no database resource touched, no Render/Aiven contact, no PR merged or closed, no implementation PR opened, no credential created or requested, no security control removed, simulation untouched.
+
+---
+
+## 10. Decisions still requiring your approval
+
+**D1–D10 are recorded as decided — they are not on this list.** The following remain open:
+
+| # | Pending decision | Recommendation |
+| --- | --- | --- |
+| **P1** | **Start Phase 3A.1 implementation** (migration 010 + provider-neutral tables + adapter seam + `fake` adapter + contract tests + mode switch). This revision explicitly forbade code; nothing begins until you say go. | Proceed with 3A.1 only — it is provider-independent and unblocks everything else without betting on a provider. |
+| **P2** | **Schema shape for D3's actor model:** (a) `actor_kind` CHECK column + nullable `actor_id` with a conditional constraint (recommended — minimal, keeps the FK), or (b) a separate `principals`/actors table. | Option (a). |
+| **P3** | **Refund/dispute storage shape for D6:** columns on `payments`/`payment_intents` (simpler) vs. a dedicated `payment_adjustments` table (cleaner audit, more joins). | Dedicated `payment_adjustments` table — refunds are events with identity and time, not just counters. |
+| **P4** | **Send the §3 open-question package** to Woovi (priority), Asaas, and optionally Mercado Pago — you send it; confirm recipients/edits first. | Send W1–W7 and A1–A5 as drafted. |
+| **P5** | **Approve the §7 sandbox acceptance criteria** as the gate for Phase 3A.2. | Approve as written. |
+| **P6** | **Provider selection itself** — remains open by D1; when eligibility answers arrive, the chosen provider **and** its D5 `classifyStatus` mapping table come back to you for explicit approval before any provider adapter is written. | Deferred by design; no action now. |
+| **P7** | **Webhook route/table naming** (cosmetic): `/api/webhooks/pix/[provider]`, `payment_intents`, `provider_webhook_events`. | Approve as proposed, or rename during P1. |
