@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { NextRequest } from "next/server";
+import type { NextRequest } from "next/server";
 import {
   isProductionRuntime,
   readProductionAuthConfig,
@@ -96,7 +96,13 @@ async function githubSessionFromRequest(
     claims = githubSessionClaims(authRequest.auth);
     return new Response(null, { status: 204 });
   });
-  const response = await withAuth(new NextRequest(request), {
+  // Next.js always delivers route-handler requests as a NextRequest-derived
+  // object. Reconstructing it with `new NextRequest(request)` makes Node 24's
+  // Undici throw ("Cannot read private member #state from an object whose
+  // class did not declare it") because the delivered object can fail
+  // `instanceof NextRequest` in a production build, which surfaced as
+  // AUTH_UNAVAILABLE. Pass the original framework request straight through.
+  const response = await withAuth(request as NextRequest, {
     params: Promise.resolve({}),
   });
   if (!(response instanceof Response) || !response.ok) return null;

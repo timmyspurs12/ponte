@@ -21,6 +21,7 @@ import {
 import { ApiError, __testOnlyExecute } from "../src/server/service";
 import { pool } from "../src/server/repository";
 import { GET as authRouteGet, POST as authRoutePost } from "../src/app/api/auth/[...nextauth]/route";
+import { GET as authContextGet } from "../src/app/api/auth/context/route";
 import { GET as apiRouteGet } from "../src/app/api/v1/[...path]/route";
 import {
   browserSession,
@@ -864,4 +865,86 @@ test("OAuth state and PKCE, redirect destination, and browser session projection
     JSON.stringify(session).includes("not-returned@example.test"),
     false,
   );
+});
+
+test("Workspace authentication context passes NextRequest-like framework requests through without reconstruction", async () => {
+  // Mirrors the production build condition: the framework request is
+  // NextRequest-derived, carries `nextUrl`, but fails `instanceof NextRequest`.
+  // The context route must pass it straight through to Auth.js; reconstructing
+  // it with `new NextRequest(request)` throws on Node 24 and surfaces as
+  // AUTH_UNAVAILABLE.
+  const requestLike = (cookie?: string) => ({
+    method: "GET",
+    url: "https://ponte.example.test/api/auth/context",
+    headers: new Headers(cookie ? { cookie } : {}),
+    nextUrl: {
+      href: "https://ponte.example.test/api/auth/context",
+      origin: "https://ponte.example.test",
+      pathname: "/api/auth/context",
+      search: "",
+    },
+  });
+  assert.equal(requestLike() instanceof NextRequest, false);
+
+  await withProductionAuthEnvironment({}, async () => {
+    // A valid session must reach Auth.js and the identity store. The framework
+    // request and a real NextRequest produce the same outcome, and neither
+    // fails request reconstruction with AUTH_UNAVAILABLE. (With a provisioned
+    // identity store this is the authenticated projection: 403 with
+    // authenticated:true and access:null when no identity or active
+    // membership exists; the local sandbox database has no identity table, so
+    // the identity lookup itself fails first.)
+    const cookie = await githubSessionCookie("9000000001");
+    const cookieHeader = `__Secure-ponte-auth.session-token=${cookie}`;
+    const likeResponse = await authContextGet(
+      requestLike(cookieHeader) as unknown as Request,
+    );
+    const realResponse = await authContextGet(
+      new NextRequest("https://ponte.example.test/api/auth/context", {
+        headers: { cookie: cookieHeader },
+      }),
+    );
+    assert.equal(likeResponse.status, realResponse.status);
+    const likeBody = (await likeResponse.json()) as {
+      error?: { code: string };
+    };
+    assert.notEqual(likeBody.error?.code, "AUTH_UNAVAILABLE");
+
+    // A missing session resolves to the unauthenticated boundary.
+    const anonymous = await authContextGet(
+      requestLike() as unknown as Request,
+    );
+    assert.equal(anonymous.status, 401);
+    assert.deepEqual((await anonymous.json()).error, {
+      code: "UNAUTHENTICATED",
+    });
+  });
+});
+
+test("Workspace authentication context fails closed on missing configuration and unexpected request failures", async () => {
+  // Missing or invalid production configuration never reaches Auth.js.
+  await withProductionAuthEnvironment(
+    { AUTH_SECRET: undefined },
+    async () => {
+      const response = await authContextGet(
+        new NextRequest("https://ponte.example.test/api/auth/context"),
+      );
+      assert.equal(response.status, 503);
+      assert.deepEqual((await response.json()).error, {
+        code: "AUTH_NOT_CONFIGURED",
+      });
+    },
+  );
+
+  // A request that Auth.js cannot adapt (no framework `nextUrl`) stays
+  // fail-closed instead of becoming an authenticated request.
+  await withProductionAuthEnvironment({}, async () => {
+    const response = await authContextGet(
+      { method: "GET", headers: new Headers() } as unknown as Request,
+    );
+    assert.equal(response.status, 503);
+    assert.deepEqual((await response.json()).error, {
+      code: "AUTH_UNAVAILABLE",
+    });
+  });
 });
