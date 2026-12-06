@@ -237,10 +237,27 @@ export async function transactionWithCommitOutcome<T>(
   }
 }
 
-export const appendEvent = (db: PoolClient, values: unknown[]) =>
+/**
+ * Append one immutable payment event.
+ *
+ * `values` is `[id, business_id, invoice_id, actor_id, correlation_id, kind,
+ * data, previous_state, new_state]`. `actor` widens the audit model (D3/P2):
+ * human actions keep the default `{kind:"user", ref:null}` (actor_id from
+ * `values`), while webhook/system events pass `{kind:"provider"|"system",
+ * ref:"provider:fake"}` with a null `actor_id` — no fake human user rows.
+ * The database CHECK constraints reject any other combination.
+ */
+export const appendEvent = (
+  db: PoolClient,
+  values: unknown[],
+  actor: { kind: "user" | "system" | "provider"; ref: string | null } = {
+    kind: "user",
+    ref: null,
+  },
+) =>
   db.query(
-    "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-    values,
+    "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    [values[0], values[1], values[2], values[3], actor.kind, actor.ref, ...values.slice(4)],
   );
 export const listInvoices = (db: PoolClient, values: unknown[]) =>
   db.query(
@@ -364,6 +381,146 @@ export const insertPayment = (db: PoolClient, values: unknown[]) =>
     "INSERT INTO payments(id,business_id,invoice_id,provider,provider_reference,funding_minor,received_at) VALUES($1,$2,$3,'simulation',$4,$5,now())",
     values,
   );
+
+/**
+ * Insert the immutable funding row for a provider-backed payment (Phase 3A.1).
+ * `insertPayment` above stays byte-for-byte simulation-only; this variant
+ * carries the provider identity and the provider's payment reference so the
+ * original payment history is preserved exactly (P3/D6).
+ */
+export const insertProviderPayment = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "INSERT INTO payments(id,business_id,invoice_id,provider,provider_reference,funding_minor,received_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
+    values,
+  );
+
+// ---------------------------------------------------------------------------
+// Phase 3A.1 payment-intent / webhook-inbox / adjustment persistence.
+// All statements are tenant-scoped by business_id; the webhook handler resolves
+// the intent by (provider, provider_payment_id) and then reads the invoice
+// under the intent's own business_id — a payload can never pick the tenant.
+// ---------------------------------------------------------------------------
+
+export const insertPaymentIntent = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,provider_status,qr_payload,provider_expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    values,
+  );
+
+/** The live (non-terminal) intent for an invoice; enforces "one live charge". */
+export const findLivePaymentIntent = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "SELECT * FROM payment_intents WHERE business_id=$1 AND invoice_id=$2 AND status NOT IN ('expired','failed','cancelled') LIMIT 1",
+    values,
+  );
+
+export const findPaymentIntentByProviderRef = (
+  db: PoolClient,
+  values: unknown[],
+) =>
+  db.query(
+    "SELECT * FROM payment_intents WHERE provider=$1 AND provider_payment_id=$2",
+    values,
+  );
+
+export const lockPaymentIntent = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "SELECT * FROM payment_intents WHERE provider=$1 AND provider_payment_id=$2 FOR UPDATE",
+    values,
+  );
+
+/**
+ * Advance intent status/provider_status/paid_at; forward-only via caller
+ * checks. `updated_at` is deliberately NOT named: the column-scoped UPDATE
+ * grant covers only these three columns and the `touch_updated_at` trigger
+ * maintains the timestamp.
+ */
+export const updatePaymentIntentStatus = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "UPDATE payment_intents SET status=$2,provider_status=$3,paid_at=$4 WHERE id=$1",
+    values,
+  );
+
+/**
+ * Claim one webhook delivery. `ON CONFLICT DO NOTHING` is the replay guard:
+ * rowCount 0 means the event id was already claimed (duplicate delivery).
+ */
+export const insertWebhookEvent = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES($1,$2,$3,$4) ON CONFLICT (provider,event_id) DO NOTHING",
+    values,
+  );
+
+export const markWebhookProcessed = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "UPDATE provider_webhook_events SET processed_at=now(),outcome=$3 WHERE provider=$1 AND event_id=$2",
+    values,
+  );
+
+/**
+ * Append one refund/dispute observation. The replay identity is
+ * (provider, provider_reference, kind, provider_event_id): one delivery can
+ * record each adjustment at most once, while successive observations of the
+ * SAME adjustment from different events (a refund growing, a dispute
+ * reopened) persist as their own append-only rows. `provider_reference` is
+ * the adjustment's OWN provider identity (refund id / dispute id), never the
+ * payment reference.
+ */
+export const insertPaymentAdjustment = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (provider,provider_reference,kind,provider_event_id) DO NOTHING",
+    values,
+  );
+
+/**
+ * D6 routing guard: the latest observed state per adjustment reference,
+ * plus a fail-closed check on the intent's own money state.
+ * Returns a blocking row when:
+ *   - a refund thread is pending/completed (funds went or may go back), or
+ *   - a dispute thread is open (funds contested), or
+ *   - the intent itself is in a money state or flagged reconciliation —
+ *     ambiguous adjustment state (a money-moving intent with no rows to
+ *     prove it) blocks rather than routes.
+ * Empty result means routing may proceed. Reads only; callers hold the
+ * invoice row lock where it matters, and the webhook takes the same lock
+ * before appending an adjustment, so a committed adjustment is always seen.
+ *
+ * Threads are (provider, provider_reference, kind) with the adjustment's own
+ * reference: a refund and a dispute on the same payment never mask each
+ * other, and two disputes on one payment are independent threads — resolving
+ * one does not resolve another.
+ */
+export const findBlockingAdjustment = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    `WITH latest AS (
+       SELECT DISTINCT ON (provider, provider_reference, kind)
+         kind, status, created_at
+       FROM payment_adjustments
+       WHERE business_id=$1 AND invoice_id=$2
+       ORDER BY provider, provider_reference, kind, created_at DESC, id DESC
+     )
+     SELECT kind, status FROM (
+       SELECT kind, status FROM latest
+       WHERE (kind='refund' AND status IN ('pending','completed'))
+          OR (kind='dispute' AND status='open')
+       UNION ALL
+       SELECT 'intent' AS kind, status
+       FROM payment_intents
+       WHERE business_id=$1 AND invoice_id=$2
+         AND status IN ('refunded','partially_refunded','disputed',
+                        'reconciliation_required')
+     ) blocking
+     LIMIT 1`,
+    values,
+  );
+
+/** The immutable funding row for an invoice, if it has one (D6 linkage). */
+export const findPaymentIdForInvoice = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "SELECT id FROM payments WHERE business_id=$1 AND invoice_id=$2",
+    values,
+  );
+
 export const findValidQuote = (db: PoolClient, values: unknown[]) =>
   db.query(
     "SELECT * FROM quotes WHERE business_id=$1 AND invoice_id=$2 AND id=$3 AND expires_at>clock_timestamp()",

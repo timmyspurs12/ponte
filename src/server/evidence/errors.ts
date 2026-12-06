@@ -84,6 +84,7 @@ export type EvidencePersistenceErrorCode =
   | "CANDIDATE_INVALID"
   | "CANDIDATE_MISMATCH"
   | "INVOICE_OR_QUOTE_UNAVAILABLE"
+  | "FUNDS_UNAVAILABLE"
   | "COMMIT_OUTCOME_UNKNOWN"
   | "PERSISTENCE_FAILED";
 
@@ -99,6 +100,8 @@ const PERSISTENCE_ERROR_MESSAGES: Readonly<
     "prepared evidence candidate no longer matches persisted state",
   INVOICE_OR_QUOTE_UNAVAILABLE:
     "invoice or quote is unavailable for evidence persistence",
+  FUNDS_UNAVAILABLE:
+    "invoice funds are refunded, disputed, or otherwise unavailable",
   COMMIT_OUTCOME_UNKNOWN: "evidence persistence commit outcome is unknown",
   PERSISTENCE_FAILED: "evidence persistence failed",
 });

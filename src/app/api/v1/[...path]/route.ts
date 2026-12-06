@@ -12,7 +12,8 @@ async function handler(
     const data = await execute(request, path);
     const created =
       request.method === "POST" &&
-      (path.length === 1 || ["quotes", "payments"].includes(path[2]));
+      (path.length === 1 ||
+        ["quotes", "payments", "charges"].includes(path[2]));
     return Response.json(
       { data, requestId },
       { status: created ? 201 : 200, headers: { "Cache-Control": "no-store" } },

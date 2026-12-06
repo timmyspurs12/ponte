@@ -4,6 +4,7 @@ import type {
   InvoiceService,
   BusinessActivityEvent,
   InvoiceEvidenceStatus,
+  PaymentsMode,
   Status,
   WorkspaceAuthentication,
 } from "./models";
@@ -116,5 +117,8 @@ export const invoiceService: InvoiceService = {
       "invoices",
       signal,
     );
+  },
+  paymentsMode() {
+    return api<{ mode: PaymentsMode }>("/mode", undefined, "GET", "payments");
   },
 };

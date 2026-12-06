@@ -388,6 +388,407 @@ async function main() {
     await db.query("BEGIN");
     await db.query(await migration("006_github_external_identities"));
     await db.query("COMMIT");
+    await db.query("BEGIN");
+    await db.query(await migration("007_evidence_outbox_pending_default"));
+    await db.query("COMMIT");
+    // Migrations 008/009 carry SET ROLE choreography that only the real
+    // runner (SET LOCAL ROLE ponte_owner) performs — they are exercised by
+    // their dedicated suites and by the fresh-schema child below. Migration
+    // 010 is plain DDL and is applied raw here so its constraints can be
+    // driven directly.
+    await db.query("BEGIN");
+    await db.query(await migration("010_payment_provider_sandbox"));
+    await db.query("COMMIT");
+
+    // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
+    // these statements reach the constraints and triggers themselves rather
+    // than stopping at a privilege check.
+    const paymentContext = await createContext(db, "payment-sandbox");
+    // D3 actor model: user rows carry actor_id with no ref; provider/system
+    // actors are ref-only. Every other combination is rejected.
+    await db.query(
+      "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,$4,'user',NULL,$5,'invoice.created',$6,'Draft','Draft')",
+      [
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        paymentContext.userId,
+        randomUUID(),
+        JSON.stringify({ status: "Draft" }),
+      ],
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,$4,'provider',NULL,$5,'invoice.created',$6,'Draft','Draft')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          paymentContext.userId,
+          randomUUID(),
+          JSON.stringify({ status: "Draft" }),
+        ],
+      ),
+      constraint,
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,NULL,'user',NULL,$4,'invoice.created',$5,'Draft','Draft')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          randomUUID(),
+          JSON.stringify({ status: "Draft" }),
+        ],
+      ),
+      constraint,
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,NULL,'system','provider:nope',$4,'invoice.created',$5,'Draft','Draft')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          randomUUID(),
+          JSON.stringify({ status: "Draft" }),
+        ],
+      ),
+      constraint,
+    );
+    // payments.provider whitelist: only simulation and the adapters that exist.
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payments(id,business_id,invoice_id,provider,provider_reference,funding_minor) VALUES($1,$2,$3,'evil',$4,'2500001')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          `EVIL-${randomUUID()}`,
+        ],
+      ),
+      constraint,
+    );
+    // One live intent per invoice; terminal intents drop out so a D4
+    // replacement charge can be created.
+    const liveIntent = randomUUID();
+    await db.query(
+      "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','pending',$6)",
+      [
+        liveIntent,
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        `fake_${liveIntent}`,
+        `${paymentContext.businessId}:${paymentContext.invoiceId}`,
+        `pix-fake://pay/fake_${liveIntent}`,
+      ],
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','pending',$6)",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          `fake_${randomUUID()}`,
+          `${paymentContext.businessId}:${paymentContext.invoiceId}`,
+          "pix-fake://pay/replacement",
+        ],
+      ),
+      unique,
+    );
+    const terminalIntent = randomUUID();
+    await db.query(
+      "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','expired',$6)",
+      [
+        terminalIntent,
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        `fake_${terminalIntent}`,
+        `${paymentContext.businessId}:${paymentContext.invoiceId}`,
+        "pix-fake://pay/terminal",
+      ],
+    );
+    // Adjustment rows are append-only: re-observed state is a new row, never
+    // an UPDATE. The replay identity is (provider, provider_reference, kind,
+    // provider_event_id): one delivery records an adjustment once, while a
+    // successive observation of the SAME adjustment from a different event
+    // (a refund growing, a dispute reopened) appends instead of colliding.
+    const adjustmentId = randomUUID();
+    const adjustmentRef = `fake_refund_${liveIntent}`;
+    const adjustmentEvent = `evt-${randomUUID()}`;
+    // Adjustments cite a REAL inbox event of the same provider (composite
+    // FK adjustment_webhook_event_fkey); the claim row precedes the row.
+    await db.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.refunded',$2)",
+      [adjustmentEvent, JSON.stringify({ eventId: adjustmentEvent })],
+    );
+    await db.query(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
+      [
+        adjustmentId,
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        liveIntent,
+        adjustmentRef,
+        adjustmentEvent,
+      ],
+    );
+    // Valid lifecycle case: before funding there is no payment row yet, and
+    // the adjustment binds its own intent, invoice, provider and event.
+    const baseline = await db.query<{ payment_id: string | null }>(
+      "SELECT payment_id FROM payment_adjustments WHERE id=$1",
+      [adjustmentId],
+    );
+    assert.equal(baseline.rows[0].payment_id, null);
+    // Same adjustment identity from the same delivery — replayed, refused.
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          paymentContext.invoiceId,
+          liveIntent,
+          adjustmentRef,
+          adjustmentEvent,
+        ],
+      ),
+      unique,
+    );
+    // A different delivery observing the same adjustment appends a row.
+    const secondObservationEvent = `evt-${randomUUID()}`;
+    await db.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.refunded',$2)",
+      [secondObservationEvent, JSON.stringify({ eventId: secondObservationEvent })],
+    );
+    await db.query(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','750',$5,$6)",
+      [
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        liveIntent,
+        adjustmentRef,
+        secondObservationEvent,
+      ],
+    );
+    await assert.rejects(
+      db.query("UPDATE payment_adjustments SET status='pending' WHERE id=$1", [
+        adjustmentId,
+      ]),
+      /Events are append only/,
+    );
+
+    // ---- Tenant-integrity matrix: every invalid combination fails at the
+    // ---- database layer (composite FKs added by 010).
+    const insertAdjustment = (values: unknown[]) =>
+      db.query(
+        "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,$5,'fake','refund','completed',$6,$7,$8)",
+        values,
+      );
+    const insertIntent = (values: unknown[], provider = "fake", status = "pending") =>
+      db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,$4,$5,$6,'2500001',$7,$8)",
+        [values[0], values[1], values[2], provider, values[3], values[4], status, values[5]],
+      );
+    const matrixEvent = `evt-${randomUUID()}`;
+    await db.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.refunded',$2)",
+      [matrixEvent, JSON.stringify({ eventId: matrixEvent })],
+    );
+    const matrixRef = (tag: string) => `fake_refund_${tag}_${randomUUID()}`;
+
+    // (a) Tenant A adjustment referencing Tenant B's payment intent.
+    const foreignContext = await createContext(db, "adjustment-foreign");
+    const foreignIntent = randomUUID();
+    await insertIntent([
+      foreignIntent,
+      foreignContext.businessId,
+      foreignContext.invoiceId,
+      `fake_${foreignIntent}`,
+      `${foreignContext.businessId}:${foreignContext.invoiceId}`,
+      "pix-fake://pay/foreign",
+    ]);
+    await assert.rejects(
+      insertAdjustment([
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        foreignIntent,
+        null,
+        "100",
+        matrixRef("tenant"),
+        matrixEvent,
+      ]),
+      foreignKey,
+    );
+
+    // (b) Invoice A adjustment referencing an intent for invoice B within
+    // the same tenant.
+    const siblingInvoiceId = randomUUID();
+    const siblingData = invoiceData(
+      siblingInvoiceId,
+      `EVIDENCE-adjustment-sibling-${siblingInvoiceId}`,
+    );
+    await db.query(
+      "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,$4,$5,$6)",
+      [
+        siblingInvoiceId,
+        paymentContext.businessId,
+        siblingData.reference,
+        siblingData.fundingMinor,
+        siblingData.status,
+        JSON.stringify(siblingData),
+      ],
+    );
+    const siblingIntent = randomUUID();
+    await insertIntent([
+      siblingIntent,
+      paymentContext.businessId,
+      siblingInvoiceId,
+      `fake_${siblingIntent}`,
+      `${paymentContext.businessId}:${siblingInvoiceId}`,
+      "pix-fake://pay/sibling",
+    ]);
+    await assert.rejects(
+      insertAdjustment([
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        siblingIntent,
+        null,
+        "100",
+        matrixRef("invoice"),
+        matrixEvent,
+      ]),
+      foreignKey,
+    );
+
+    // (c) Provider A adjustment referencing a Provider B intent. The
+    // single-provider whitelist means a foreign intent provider only exists
+    // while its CHECK is dropped inside this rolled-back transaction — the
+    // composite FK still refuses the cross-provider binding.
+    await db.query("BEGIN");
+    await db.query(
+      "ALTER TABLE payment_intents DROP CONSTRAINT payment_intents_provider_check",
+    );
+    const otherProviderIntent = randomUUID();
+    await insertIntent(
+      [
+        otherProviderIntent,
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        `other_${otherProviderIntent}`,
+        `${paymentContext.businessId}:${paymentContext.invoiceId}`,
+        "pix-other://pay/x",
+      ],
+      "other",
+      "expired",
+    );
+    await assert.rejects(
+      insertAdjustment([
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        otherProviderIntent,
+        null,
+        "100",
+        matrixRef("provider"),
+        matrixEvent,
+      ]),
+      foreignKey,
+    );
+    await db.query("ROLLBACK");
+
+    // (d) Adjustment referencing a payment that belongs to another invoice.
+    const foreignPaymentId = randomUUID();
+    await db.query(
+      "INSERT INTO payments(id,business_id,invoice_id,provider,provider_reference,funding_minor) VALUES($1,$2,$3,'simulation',$4,'2500001')",
+      [
+        foreignPaymentId,
+        paymentContext.businessId,
+        siblingInvoiceId,
+        `SIM-${randomUUID()}`,
+      ],
+    );
+    await assert.rejects(
+      insertAdjustment([
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        liveIntent,
+        foreignPaymentId,
+        "100",
+        matrixRef("payment"),
+        matrixEvent,
+      ]),
+      foreignKey,
+    );
+
+    // (e1) Adjustment citing an inbox event that does not exist for its
+    // provider — refused by the (provider, provider_event_id) FK.
+    await assert.rejects(
+      insertAdjustment([
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        liveIntent,
+        null,
+        "100",
+        matrixRef("missing-event"),
+        `evt-${randomUUID()}`,
+      ]),
+      foreignKey,
+    );
+    // (e2) Adjustment citing an event that belongs to ANOTHER provider's
+    // inbox: with the whitelist widened inside this rolled-back transaction
+    // the event genuinely exists — under a different provider — and the
+    // composite FK still refuses it.
+    await db.query("BEGIN");
+    await db.query(
+      "ALTER TABLE provider_webhook_events DROP CONSTRAINT provider_webhook_events_provider_check",
+    );
+    const foreignProviderEvent = `evt-${randomUUID()}`;
+    await db.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('other',$1,'charge.refunded',$2)",
+      [foreignProviderEvent, JSON.stringify({ eventId: foreignProviderEvent })],
+    );
+    await assert.rejects(
+      insertAdjustment([
+        randomUUID(),
+        paymentContext.businessId,
+        paymentContext.invoiceId,
+        liveIntent,
+        null,
+        "100",
+        matrixRef("foreign-event"),
+        foreignProviderEvent,
+      ]),
+      foreignKey,
+    );
+    await db.query("ROLLBACK");
+
+    // Inbox: payload/event identity are immutable while the maintenance
+    // columns (processed_at, outcome) stay updatable — step 8 of §5.3.
+    const webhookEventId = `evt-${randomUUID()}`;
+    await db.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.paid',$2)",
+      [webhookEventId, JSON.stringify({ eventId: webhookEventId })],
+    );
+    await assert.rejects(
+      db.query(
+        "UPDATE provider_webhook_events SET payload='{}'::jsonb WHERE provider='fake' AND event_id=$1",
+        [webhookEventId],
+      ),
+      /Webhook events are append only/,
+    );
+    await db.query(
+      "UPDATE provider_webhook_events SET processed_at=now(),outcome='processed' WHERE provider='fake' AND event_id=$1",
+      [webhookEventId],
+    );
+
     const preservedGcpProvenance = await db.query(
       "SELECT kms_provider,wrapped_dek_algorithm,wrapped_dek_format,kms_key_reference,kms_key_version FROM route_decision_evidence WHERE id=$1",
       [historicalGcpEvidence.id],
@@ -749,6 +1150,7 @@ async function main() {
           "007_evidence_outbox_pending_default",
           "008_routing_lock_functions",
           "009_dek_wrapping_revisions",
+          "010_payment_provider_sandbox",
         ],
       );
 

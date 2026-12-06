@@ -301,7 +301,7 @@ export const ROLE_HARDENING_ATTRIBUTES =
  * system, and `EXECUTE` is checked when a routine is called *as a function*.
  *
  * The one case that does need `EXECUTE` is an ordinary function called from a
- * trigger body. None of these four calls anything, so revoking is safe today.
+ * trigger body. None of these calls anything, so revoking is safe today.
  * If one later grows a call to a helper, grant that helper to `ponte_app` —
  * never restore `PUBLIC`.
  */
@@ -311,6 +311,7 @@ export const TRIGGER_FUNCTIONS = [
   "deny_route_decision_evidence_mutation()",
   "deny_external_identity_remap()",
   "deny_dek_wrapping_revision_mutation()",
+  "deny_webhook_payload_mutation()",
 ] as const;
 
 /**
@@ -328,6 +329,12 @@ export const UPDATABLE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   invoices: ["status", "data", "reference", "funding_minor"],
   settlements: ["status", "actual_minor", "settled_at"],
   rate_limits: ["hits", "window_start"],
+  // Phase 3A.1: the payment-intent lifecycle columns the webhook/charge
+  // handlers advance, and the inbox maintenance columns. Payload, identity and
+  // timestamps are deliberately absent — the inbox payload is immutable
+  // (deny_webhook_payload_mutation) and intent facts are insert-time.
+  payment_intents: ["status", "provider_status", "paid_at"],
+  provider_webhook_events: ["processed_at", "outcome"],
 };
 
 /**
@@ -345,6 +352,8 @@ export const APPEND_ONLY_TABLES = [
   "quotes",
   "payment_events",
   "idempotency",
+  // Phase 3A.1: refund/dispute adjustments are append-only history (P3/D6).
+  "payment_adjustments",
 ] as const;
 
 /** Tables granted `SELECT` only. */
@@ -367,6 +376,9 @@ export const EXPECTED_TABLES = [
   "route_decision_evidence",
   "evidence_outbox",
   "dek_wrapping_revision",
+  // Phase 3A.1: updatable-column tables are not auto-included above.
+  "payment_intents",
+  "provider_webhook_events",
 ] as const;
 
 /**
