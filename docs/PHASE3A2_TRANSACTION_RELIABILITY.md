@@ -348,6 +348,44 @@ Restrictions for this round were honored identically: PR #51 updated in
 place, no merge/deploy/Aiven/Render/production-migration action, no real
 provider adapter, credential or external payment API call.
 
+### 1.8 Deferred event identity consistency (same PR)
+
+One remaining replay-integrity issue: the deferred re-claim in
+`insertWebhookEvent()` was conditional only on
+`provider_webhook_events.outcome='deferred'` — it never compared the
+incoming NORMALIZED identity against the persisted row. A delivery that
+reused an event id with a different `provider_payment_id` (or a different
+`event_type`) could therefore re-claim the original deferred event and
+run the pipeline against a different payment.
+
+**Correction (no schema change):** the `ON CONFLICT … DO UPDATE` clause
+now requires ALL of — existing outcome `deferred`, persisted `event_type`
+`IS NOT DISTINCT FROM EXCLUDED.event_type`, and persisted
+`provider_payment_id` `IS NOT DISTINCT FROM EXCLUDED.provider_payment_id`
+(NULL-safe). The `DO UPDATE` still touches only the maintenance columns
+(`outcome`, `processed_at`) — the original normalized identity and raw
+payload are never overwritten. A conflicting identity gets `rowCount` 0
+and surfaces as the **`duplicate` no-op** at both claim sites (fresh-
+unknown-charge path and phase-2 claim), BEFORE intent lock, correlation,
+adjustment insertion or funding: the original row keeps its identity and
+stays `deferred`, the newly supplied payment is never correlated, no
+adjustment is inserted and no invoice is funded. The legitimate retry —
+same event id with matching `event_type` + `provider_payment_id`
+(provider redelivery or operator recovery, which builds its identity
+from the persisted columns) — re-claims and processes exactly as before.
+
+Regression test (contract suite, item 29): event X deferred for payment
+A → same event id delivered with payment B (completed, PAID intent — the
+case that would fund if wrongly re-claimed) → `duplicate` no-op, inbox row
+still `deferred` with A's identity and untouched maintenance columns,
+zero payments/adjustments on both invoices and both intents unchanged;
+same event id with payment A but `charge.refunded` → also `duplicate`,
+original `event_type` preserved; Phase C for A completes → genuine same-
+identity redelivery → `processed`, invoice A `Funded` with exactly one
+payment, further redelivery `duplicate`; payment B never funded. The
+existing concurrent provider/operator recovery tests are unchanged and
+green.
+
 ---
 
 ## 2. Transaction-boundary audit
@@ -389,12 +427,12 @@ Local disposable PostgreSQL, full chain:
 | `npm run lint` | pass |
 | `npx tsc --noEmit` | pass |
 | `npm run test:migrations` | pass — includes the 011 lifecycle block (Phase A shape, both creation states in the status CHECK, live-index blocking, per-business idempotency uniqueness, atomic Phase C completion with a single-writer guard), the 012 outcome-vocabulary block (`deferred` accepted, unknown outcome words still rejected), the 013 observation-identity block (recovery-sourced adjustment accepted, same-observation replay rejected 23505, both/neither identities rejected by `payment_adjustments_observation_source_check`), the 014 planned-expiry column, the 015 normalized inbox-identity block (column persisted at INSERT, trigger-immutable `provider_payment_id`), the 016 `clock_timestamp()` adjustment-observation default, and the full 010 tenant-integrity matrix |
-| `npm run test:backend` | **459 tests / 436 pass / 0 fail / 23 skip** (Phase 3A.1 baseline was 432/409/0/23; contract suite grew 36 → 55) |
+| `npm run test:backend` | **460 tests / 437 pass / 0 fail / 23 skip** (Phase 3A.1 baseline was 432/409/0/23; contract suite grew 36 → 56) |
 | `npm run build` | pass |
 | Playwright (`PONTE_BROWSER_FALLBACK=1 npm test`) | **25 passed** |
 
 New/changed contract tests (`tests-backend/payments-contract.test.ts`, suite
-now 55/55):
+now 56/56):
 
 1. duplicate charge-creation requests collapse onto one charge (same key →
    identical response, one intent, one provider charge, one audit event;
@@ -492,6 +530,14 @@ now 55/55):
     the later insert carries the later `created_at` and wins the exact
     `DISTINCT ON … created_at DESC` guard order; the blocking-adjustment
     guard still sees the thread.
+29. deferred re-claim identity consistency (§1.8): event X deferred for
+    payment A → same event id with payment B (completed PAID intent) →
+    `duplicate` no-op, inbox row keeps A's identity and stays deferred,
+    no payment/adjustment on either invoice; same id with payment A but
+    a different event type → also `duplicate`, original identity
+    preserved; Phase C for A completes → genuine retry processes and
+    funds exactly once (further redelivery `duplicate`); payment B never
+    funded.
 
 Existing coverage retained: forged webhook (401, zero writes), duplicate
 webhook delivery, provider-outage fetch (503, zero writes — now with no

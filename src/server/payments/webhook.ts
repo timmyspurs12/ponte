@@ -287,7 +287,12 @@ export async function processVerifiedEvent(
   return transaction(async (db) => {
     // 3. Durable replay guard, claimed inside this transaction. For a
     //    deferred row this is the ATOMIC re-claim (012): exactly one of a
-    //    concurrent provider redelivery / operator recovery wins.
+    //    concurrent provider redelivery / operator recovery wins — and
+    //    only when the incoming NORMALIZED identity (event_type +
+    //    provider_payment_id) matches the persisted one. A conflicting
+    //    delivery (same event id, different payment or event type) gets
+    //    rowCount 0 → `duplicate` no-op here, before lock/correlation/
+    //    adjustment/funding, leaving the original deferred row intact.
     const claimed = await repository.insertWebhookEvent(db, [
       provider,
       event.eventId,

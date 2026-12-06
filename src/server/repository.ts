@@ -533,9 +533,20 @@ export const updatePaymentIntentStatus = (db: PoolClient, values: unknown[]) =>
  * The claim/reset is one statement, so concurrent same-event deliveries
  * serialise on the row lock: exactly one reprocessing window at a time.
  */
+/**
+ * Claim one inbox row (fresh INSERT) or atomically re-claim a `deferred`
+ * one. The re-claim is conditional on the FULL normalized identity —
+ * outcome `deferred` AND persisted `event_type` AND persisted
+ * `provider_payment_id` (NULL-safe) matching the incoming row: a delivery
+ * that reuses an event id with a different payment id or event type can
+ * never re-claim the original deferred event, so it fails closed as a
+ * no-op (rowCount 0 → `duplicate`) before any correlation, adjustment or
+ * funding. The DO UPDATE touches only the maintenance columns — the
+ * original normalized identity and raw payload are never overwritten.
+ */
 export const insertWebhookEvent = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,provider_payment_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT (provider,event_id) DO UPDATE SET outcome=NULL,processed_at=NULL WHERE provider_webhook_events.outcome='deferred'",
+    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,provider_payment_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT (provider,event_id) DO UPDATE SET outcome=NULL,processed_at=NULL WHERE provider_webhook_events.outcome='deferred' AND provider_webhook_events.event_type IS NOT DISTINCT FROM EXCLUDED.event_type AND provider_webhook_events.provider_payment_id IS NOT DISTINCT FROM EXCLUDED.provider_payment_id",
     values,
   );
 

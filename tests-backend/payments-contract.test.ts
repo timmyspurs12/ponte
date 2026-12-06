@@ -3540,3 +3540,177 @@ test("adjustment guard order follows the actual insert instant, not transaction 
   ]);
   assert.ok(blocking, "completed refund observation must block");
 });
+
+
+/**
+ * Deferred-event identity consistency (final review): the deferred
+ * re-claim requires the FULL normalized identity to match — outcome
+ * `deferred` AND persisted `event_type` AND persisted
+ * `provider_payment_id`. A delivery that reuses an event id with a
+ * different payment id (or event type) fails closed as a no-op: the
+ * original row keeps its identity and stays deferred, nothing is
+ * correlated, adjusted or funded, and the genuine same-identity retry
+ * still processes exactly once after Phase C completes.
+ */
+test("deferred re-claim requires full normalized identity match (identity consistency review)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+
+  // ---- Payment A: Phase A ran, provider kept the charge, Phase C has
+  // NOT completed → event X for A is deferred (no association yet). ----
+  const invoiceA = await createPending();
+  const keyA = randomUUID();
+  __testOnlySetFakeCreateChargeFault("timeout_after_create");
+  try {
+    await assert.rejects(
+      request(`/${invoiceA.id}/charges`, {}, keyA),
+      fails("PROVIDER_UNAVAILABLE"),
+    );
+  } finally {
+    __testOnlySetFakeCreateChargeFault("none");
+  }
+  const inFlightA = await fixtures(
+    "SELECT id,status FROM payment_intents WHERE invoice_id=$1",
+    [invoiceA.id],
+  );
+  assert.equal(inFlightA.rows[0].status, "creation_unknown");
+  const intentA = inFlightA.rows[0].id as string;
+  const providerA = `fake_${intentA}`;
+  assert.ok(__testOnlyGetFakeCharge(providerA));
+
+  const eventId = randomUUID();
+  const first = await deliver({
+    eventId,
+    providerPaymentId: providerA,
+    eventType: "charge.paid",
+  });
+  assert.equal(first.status, 503);
+  assert.equal(first.body.error.code, "WEBHOOK_DEFERRED");
+
+  const inboxRowFull = async () => {
+    const result = await pool.query<{
+      provider_payment_id: string;
+      event_type: string;
+      outcome: string | null;
+      processed_at: Date | null;
+      payload: Record<string, any>;
+    }>(
+      "SELECT provider_payment_id,event_type,outcome,processed_at,payload FROM provider_webhook_events WHERE provider='fake' AND event_id=$1",
+      [eventId],
+    );
+    assert.equal(result.rowCount, 1, "exactly one inbox row for event X");
+    return result.rows[0];
+  };
+  const original = await inboxRowFull();
+  assert.equal(original.provider_payment_id, providerA);
+  assert.equal(original.event_type, "charge.paid");
+  assert.equal(original.outcome, "deferred");
+
+  // ---- Payment B: a fully completed intent with a PAID charge — if the
+  // conflicting delivery were wrongly re-claimed it would fund invoice B. ----
+  const invoiceB = await createPending();
+  const chargeB = await createCharge(invoiceB.id);
+  __testOnlySetFakeChargeState(chargeB.providerPaymentId, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+
+  // ---- Same event id X, DIFFERENT payment id (separately signed body). ----
+  const conflict = await deliver({
+    eventId,
+    providerPaymentId: chargeB.providerPaymentId,
+    eventType: "charge.paid",
+  });
+  assert.equal(conflict.status, 200);
+  assert.equal(
+    conflict.body.data.outcome,
+    "duplicate",
+    "conflicting identity must be a no-op, never processed",
+  );
+  // Original row keeps payment A's identity and stays deferred.
+  const afterConflict = await inboxRowFull();
+  assert.equal(afterConflict.provider_payment_id, providerA);
+  assert.equal(afterConflict.event_type, "charge.paid");
+  assert.equal(afterConflict.outcome, "deferred");
+  assert.equal(
+    String(afterConflict.processed_at),
+    String(original.processed_at),
+    "conflicting delivery must not touch the maintenance columns",
+  );
+  assert.equal(afterConflict.payload.data, undefined, "raw payload untouched");
+  // Neither payment was funded; nothing was adjusted.
+  assert.equal((await paymentRows(invoiceA.id)).length, 0);
+  assert.equal((await paymentRows(invoiceB.id)).length, 0);
+  assert.equal(await invoiceStatus(invoiceB.id), "Pending payment");
+  assert.equal((await adjustmentRows(invoiceA.id)).length, 0);
+  assert.equal((await adjustmentRows(invoiceB.id)).length, 0);
+  const intentAAfter = await fixtures(
+    "SELECT status,provider_payment_id FROM payment_intents WHERE id=$1",
+    [intentA],
+  );
+  assert.equal(intentAAfter.rows[0].status, "creation_unknown");
+  assert.equal(intentAAfter.rows[0].provider_payment_id, null);
+  const intentBAfter = await fixtures(
+    "SELECT status,provider_payment_id FROM payment_intents WHERE invoice_id=$1",
+    [invoiceB.id],
+  );
+  assert.equal(intentBAfter.rows[0].status, "pending");
+  assert.equal(
+    intentBAfter.rows[0].provider_payment_id,
+    chargeB.providerPaymentId,
+  );
+
+  // ---- Same payment id A, DIFFERENT event type, while X is deferred:
+  // must not re-claim the original event either. ----
+  const typeConflict = await deliver({
+    eventId,
+    providerPaymentId: providerA,
+    eventType: "charge.refunded",
+  });
+  assert.equal(typeConflict.status, 200);
+  assert.equal(typeConflict.body.data.outcome, "duplicate");
+  const afterTypeConflict = await inboxRowFull();
+  assert.equal(afterTypeConflict.provider_payment_id, providerA);
+  assert.equal(afterTypeConflict.event_type, "charge.paid");
+  assert.equal(afterTypeConflict.outcome, "deferred");
+  assert.equal((await adjustmentRows(invoiceA.id)).length, 0);
+  assert.equal((await paymentRows(invoiceA.id)).length, 0);
+
+  // ---- Complete Phase C for A, then the GENUINE same-identity retry
+  // processes and funds exactly once. ----
+  __testOnlySetFakeChargeState(providerA, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+  const completedA = (await request(
+    `/${invoiceA.id}/charges`,
+    {},
+    keyA,
+  )) as ChargeResult;
+  assert.equal(completedA.providerPaymentId, providerA);
+
+  const genuine = await deliver({
+    eventId,
+    providerPaymentId: providerA,
+    eventType: "charge.paid",
+  });
+  assert.equal(genuine.body.data.outcome, "processed");
+  assert.equal((await inboxRowFull()).outcome, "processed");
+  assert.equal(await invoiceStatus(invoiceA.id), "Funded");
+  assert.equal((await paymentRows(invoiceA.id)).length, 1);
+
+  // Exactly once: a further genuine redelivery is a no-op.
+  const again = await deliver({
+    eventId,
+    providerPaymentId: providerA,
+    eventType: "charge.paid",
+  });
+  assert.equal(again.body.data.outcome, "duplicate");
+  assert.equal((await paymentRows(invoiceA.id)).length, 1);
+  assert.equal(await invoiceStatus(invoiceA.id), "Funded");
+
+  // Payment B was never funded by any of the conflicting deliveries.
+  assert.equal((await paymentRows(invoiceB.id)).length, 0);
+  assert.equal(await invoiceStatus(invoiceB.id), "Pending payment");
+  assert.equal((await adjustmentRows(invoiceB.id)).length, 0);
+});
