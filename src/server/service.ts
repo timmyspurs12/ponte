@@ -24,8 +24,13 @@ import { resolveEvidencePreparationDependencies } from "./evidence/production-ro
 import { invoiceEvidenceStatus } from "./evidence/status";
 import { paymentsMode } from "./payments/mode";
 import {
+  ChargeNotFoundError,
   ProviderConfigError,
+  ProviderRejectedError,
+  ProviderUnavailableError,
   resolvePixAdapter,
+  type AuthoritativeCharge,
+  type CreateChargeResult,
   type PixProviderAdapter,
 } from "./payments/provider";
 const uuid = z.uuid();
@@ -104,6 +109,19 @@ interface ExecuteTestDependencies {
   routingOrchestrationHooks?: RoutingOrchestrationTestHooks;
   /** Test-only verified context injection; production always calls authenticate. */
   authenticate?: (request: Request) => Promise<Context>;
+  /** Test-only fault injection for the three-phase charge flow (§5.9). */
+  chargeCreationTestHooks?: ChargeCreationTestHooks;
+}
+
+/**
+ * Test-only fault injection points of the durable intent-first charge flow.
+ * `beforePhaseC` runs INSIDE the Phase C transaction before the provider
+ * result is persisted — throwing simulates a database failure after the
+ * provider already created the charge (the intent stays `creating` and a
+ * retry recovers it by idempotency key).
+ */
+export interface ChargeCreationTestHooks {
+  beforePhaseC?: () => void | Promise<void>;
 }
 
 /** Normal API entrypoint: Routing selects preparation dependencies through the fail-closed evidence composition point. */
@@ -317,6 +335,15 @@ async function executeWithDependencies(
       throw error;
     }
   }
+  // Phase 3A.2: charge creation runs its own three-phase flow OUTSIDE the
+  // single request transaction so the provider call never executes inside a
+  // database transaction or row lock (readiness §5.9).
+  if (id && resource === "charges" && method === "POST")
+    return createChargeIntent(ctx, id, body, {
+      key,
+      fingerprint,
+      hooks: dependencies?.chargeCreationTestHooks,
+    });
   return transaction(async (db) => {
     await repository.lockIdempotencyKey(db, [`${ctx.business}:${key}`]);
     const old = await repository.findIdempotency(db, [ctx.business, key]);
@@ -370,84 +397,6 @@ async function executeWithDependencies(
         ]);
         await event(db, ctx, i, qid, "quote.created", i.status);
         result = { id: qid, data: q, expires_at: expires };
-      } else if (resource === "charges" && method === "POST") {
-        // Phase 3A.1 charge creation (D1/D7, readiness §5.2): sandbox-only,
-        // adapter-backed, and it never touches invoice state — only the
-        // verified webhook may set Funded. The invoice is already locked FOR
-        // UPDATE by the caller above.
-        z.object({}).strict().parse(body);
-        if (paymentsMode() !== "sandbox") fail(409, "CHARGES_DISABLED");
-        let adapter: PixProviderAdapter;
-        try {
-          adapter = resolvePixAdapter();
-        } catch (error) {
-          if (error instanceof ProviderConfigError)
-            fail(503, "PROVIDER_NOT_CONFIGURED");
-          throw error;
-        }
-        if (i.status !== "Pending payment") fail(409, "INVALID_TRANSITION");
-        const live = await repository.findLivePaymentIntent(db, [
-          ctx.business,
-          id,
-        ]);
-        // One live charge per invoice; the partial unique index (23505) is the
-        // race backstop, this pre-check gives the documented 409 code.
-        if (live.rowCount) fail(409, "LIVE_INTENT_EXISTS");
-        const intentId = randomUUID(),
-          expiresAt = new Date(Date.now() + 30 * 60000).toISOString(),
-          externalReference = `${ctx.business}:${id}`;
-        const charge = await adapter.createCharge({
-          intentId,
-          businessId: ctx.business,
-          invoiceId: id,
-          amountMinor: i.fundingMinor!,
-          externalReference,
-          expiresAt,
-        });
-        const providerExpiresAt = charge.providerExpiresAt ?? expiresAt;
-        await repository.insertPaymentIntent(db, [
-          intentId,
-          ctx.business,
-          id,
-          adapter.id,
-          charge.providerPaymentId,
-          externalReference,
-          i.fundingMinor,
-          "pending",
-          null,
-          charge.qrPayload,
-          providerExpiresAt,
-        ]);
-        // Audit event for the charge request (D3): a human operator asked for
-        // it, so the actor is the session user — never a fabricated provider
-        // identity. Custom payload (not `event()`) because this is not a
-        // simulated confirmation: `data.status` mirrors the unchanged invoice
-        // state to satisfy the snapshot-consistency CHECK.
-        await repository.appendEvent(db, [
-          randomUUID(),
-          ctx.business,
-          id,
-          ctx.user,
-          intentId,
-          "payment_intent.created",
-          JSON.stringify({
-            status: i.status,
-            provider: adapter.id,
-            providerPaymentId: charge.providerPaymentId,
-            amountMinor: i.fundingMinor,
-            expiresAt: providerExpiresAt,
-          }),
-          i.status,
-          i.status,
-        ]);
-        result = {
-          id: intentId,
-          provider: adapter.id,
-          providerPaymentId: charge.providerPaymentId,
-          status: "pending",
-          qrPayload: charge.qrPayload,
-          expiresAt: providerExpiresAt,
-        };
       } else if (
         (resource === "transitions" && method === "POST") ||
         (resource === "payments" && method === "POST")
@@ -577,4 +526,267 @@ async function executeWithDependencies(
     ]);
     return result;
   });
+}
+
+/**
+ * Phase 3A.2 durable intent-first charge creation (readiness §5.9).
+ *
+ * Three distinct phases, each its own boundary:
+ *
+ *   Phase A (one short transaction):
+ *     advisory idempotency lock → replay check → invoice lock + validation →
+ *     duplicate/recovery lookup → INSERT the durable intent with status
+ *     `creating` (provider facts still NULL) → COMMIT. No provider call.
+ *
+ *   Phase B (outside every transaction and row lock):
+ *     `adapter.createCharge` — idempotent on the intent UUID, which IS the
+ *     provider-side idempotency key. An ambiguous outcome (timeout/lost
+ *     response) persists `creation_unknown` in a tiny follow-up transaction
+ *     and never blind-retries: the next request consults
+ *     `findChargeByIdempotencyKey` FIRST and only re-creates when the
+ *     provider confirms the key is unknown. A definite rejection goes
+ *     terminal (`failed`); a retry then needs a NEW idempotency key.
+ *
+ *   Phase C (one short transaction):
+ *     atomic completion (status guard prevents a double-write when a
+ *     concurrent recovery wins), the `payment_intent.created` audit event
+ *     (D3 — human actor, unchanged invoice state), and the idempotency
+ *     response. A failure here leaves the intent `creating` with the
+ *     provider charge intact and findable by key — the retry recovers it
+ *     without ever creating a second charge.
+ */
+async function createChargeIntent(
+  ctx: Context,
+  invoiceId: string,
+  body: unknown,
+  opts: { key: string; fingerprint: string; hooks?: ChargeCreationTestHooks },
+): Promise<unknown> {
+  const { key, fingerprint, hooks } = opts;
+  z.object({}).strict().parse(body);
+  if (paymentsMode() !== "sandbox") fail(409, "CHARGES_DISABLED");
+  let adapter: PixProviderAdapter;
+  try {
+    adapter = resolvePixAdapter();
+  } catch (error) {
+    if (error instanceof ProviderConfigError)
+      fail(503, "PROVIDER_NOT_CONFIGURED");
+    throw error;
+  }
+  const externalReference = `${ctx.business}:${invoiceId}`;
+
+  // ---- Phase A: durable intent-first write, no provider contact ----
+  const phaseA = await transaction(async (db) => {
+    await repository.lockIdempotencyKey(db, [`${ctx.business}:${key}`]);
+    const old = await repository.findIdempotency(db, [ctx.business, key]);
+    if (old.rowCount) {
+      if (old.rows[0].fingerprint !== fingerprint)
+        fail(409, "IDEMPOTENCY_CONFLICT");
+      return {
+        kind: "replay" as const,
+        response: old.rows[0].response as unknown,
+      };
+    }
+    const invoice = await get(db, ctx, invoiceId, true);
+    if (invoice.status !== "Pending payment") fail(409, "INVALID_TRANSITION");
+    // A duplicate of THIS logical request (same key) finds its own intent —
+    // in-flight or already completed — and recovers/adopts it instead of
+    // 409-ing or minting a second charge.
+    const sameKey = await repository.findIntentByIdempotencyKey(db, [
+      ctx.business,
+      key,
+    ]);
+    if (sameKey.rowCount) {
+      const intent = sameKey.rows[0];
+      if (intent.invoice_id !== invoiceId)
+        fail(409, "IDEMPOTENCY_CONFLICT");
+      return { kind: "recover" as const, intent, invoice };
+    }
+    const live = await repository.findLivePaymentIntent(db, [
+      ctx.business,
+      invoiceId,
+    ]);
+    // One live charge per invoice; the partial unique index (23505) — which
+    // includes both creation states since migration 011 — is the race
+    // backstop, this pre-check gives the documented 409 code.
+    if (live.rowCount) fail(409, "LIVE_INTENT_EXISTS");
+    const intentId = randomUUID();
+    try {
+      await repository.insertCreatingPaymentIntent(db, [
+        intentId,
+        ctx.business,
+        invoiceId,
+        adapter.id,
+        externalReference,
+        invoice.fundingMinor,
+        key,
+      ]);
+    } catch (error) {
+      if ((error as { code?: string }).code === "23505")
+        fail(409, "LIVE_INTENT_EXISTS");
+      throw error;
+    }
+    return { kind: "created" as const, intentId, invoice };
+  });
+
+  if (phaseA.kind === "replay") return phaseA.response;
+  if (phaseA.kind === "recover" && phaseA.intent.provider_payment_id) {
+    // Phase C committed earlier but its idempotency row was lost with a
+    // failed tail: adopt the durable provider facts and store the replay.
+    const response = chargeResponseFromRow(phaseA.intent);
+    await transaction((db) =>
+      repository.saveIdempotencyOnce(db, [
+        ctx.business,
+        key,
+        fingerprint,
+        JSON.stringify(response),
+      ]),
+    );
+    return response;
+  }
+  if (phaseA.kind === "recover" && phaseA.intent.status === "failed")
+    // Definite prior rejection replayed for the same logical request; a
+    // fresh attempt requires a new idempotency key.
+    fail(502, "PROVIDER_REJECTED");
+
+  const intentId = phaseA.kind === "recover" ? phaseA.intent.id : phaseA.intentId;
+  const invoice = phaseA.invoice;
+  const plannedExpiry = new Date(Date.now() + 30 * 60000).toISOString();
+
+  // ---- Phase B: the provider call — outside every transaction/lock ----
+  let providerResult: CreateChargeResult | null = null;
+  let reconciled: AuthoritativeCharge | null = null;
+  if (phaseA.kind === "recover") {
+    // Never blindly retry an uncertain attempt: consult the provider with
+    // the stable idempotency key first (§5.9 phase B failure handling).
+    try {
+      reconciled = await adapter.findChargeByIdempotencyKey(intentId);
+    } catch (error) {
+      if (error instanceof ChargeNotFoundError) {
+        // Provider confirms the key is unknown — safe to (re-)create below
+        // with the SAME idempotency key.
+      } else if (error instanceof ProviderUnavailableError) {
+        // Cannot consult: keep the uncertain state untouched and retryable.
+        fail(503, "PROVIDER_UNAVAILABLE");
+      } else throw error;
+    }
+  }
+  if (!reconciled) {
+    try {
+      providerResult = await adapter.createCharge({
+        intentId,
+        businessId: ctx.business,
+        invoiceId,
+        amountMinor: invoice.fundingMinor!,
+        externalReference,
+        expiresAt: plannedExpiry,
+      });
+    } catch (error) {
+      if (error instanceof ProviderUnavailableError) {
+        // Ambiguous outcome (timeout/lost response): persist the explicit
+        // uncertain state; the next request reconciles by key first.
+        await transaction((db) =>
+          repository.markIntentCreationUnknown(db, [intentId]),
+        );
+        fail(503, "PROVIDER_UNAVAILABLE");
+      }
+      if (error instanceof ProviderRejectedError) {
+        // Definite refusal — the outcome is known; no ambiguity remains.
+        await transaction((db) =>
+          repository.markIntentCreationFailed(db, [intentId]),
+        );
+        fail(502, "PROVIDER_REJECTED");
+      }
+      throw error;
+    }
+  }
+
+  // ---- Phase C: short persistence transaction ----
+  const providerPaymentId = providerResult
+    ? providerResult.providerPaymentId
+    : reconciled!.providerPaymentId;
+  const qrPayload = providerResult
+    ? providerResult.qrPayload
+    : reconciled!.qrPayload;
+  const providerExpiresAt = providerResult
+    ? (providerResult.providerExpiresAt ?? plannedExpiry)
+    : reconciled!.providerExpiresAt;
+  const providerStatus = providerResult ? null : reconciled!.providerStatus;
+
+  return transaction(async (db) => {
+    if (hooks?.beforePhaseC) await hooks.beforePhaseC();
+    const completed = await repository.completePaymentIntentCreation(db, [
+      intentId,
+      providerPaymentId,
+      qrPayload,
+      providerExpiresAt,
+      providerStatus,
+    ]);
+    const rows = await repository.findPaymentIntentById(db, [intentId]);
+    const row: IntentRow | null = rows.rowCount
+      ? (rows.rows[0] as IntentRow)
+      : null;
+    if (row === null || row.provider_payment_id === null)
+      fail(500, "CHARGE_CREATION_STATE_INVALID");
+    const response = chargeResponseFromRow(row as IntentRow);
+    if (completed.rowCount) {
+      // Audit event for the charge request (D3): a human operator asked for
+      // it, so the actor is the session user — never a fabricated provider
+      // identity. The invoice is re-read under lock so previous/new state
+      // mirror the CURRENT unchanged invoice status (snapshot-consistency
+      // CHECK); the charge never moves invoice state itself.
+      const current = await get(db, ctx, invoiceId, true);
+      await repository.appendEvent(db, [
+        randomUUID(),
+        ctx.business,
+        invoiceId,
+        ctx.user,
+        intentId,
+        "payment_intent.created",
+        JSON.stringify({
+          status: current.status,
+          provider: adapter.id,
+          providerPaymentId,
+          amountMinor: current.fundingMinor,
+          expiresAt: providerExpiresAt,
+        }),
+        current.status,
+        current.status,
+      ]);
+    }
+    // Race-tolerant: a concurrent recovery may have stored the equivalent
+    // response already — same key, same charge.
+    await repository.saveIdempotencyOnce(db, [
+      ctx.business,
+      key,
+      fingerprint,
+      JSON.stringify(response),
+    ]);
+    return response;
+  });
+}
+
+/** `SELECT *` shape of one payment_intents row (creation flow). */
+interface IntentRow {
+  id: string;
+  business_id: string;
+  invoice_id: string;
+  provider: string;
+  provider_payment_id: string | null;
+  qr_payload: string | null;
+  provider_expires_at: Date | string | null;
+  status: string;
+}
+
+/** The §5.2 charge response, built from persisted facts only. */
+function chargeResponseFromRow(row: IntentRow) {
+  return {
+    id: row.id,
+    provider: row.provider,
+    providerPaymentId: row.provider_payment_id,
+    status: row.status,
+    qrPayload: row.qr_payload,
+    expiresAt: row.provider_expires_at
+      ? new Date(row.provider_expires_at).toISOString()
+      : null,
+  };
 }

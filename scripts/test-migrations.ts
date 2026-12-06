@@ -399,6 +399,11 @@ async function main() {
     await db.query("BEGIN");
     await db.query(await migration("010_payment_provider_sandbox"));
     await db.query("COMMIT");
+    // 011 is plain DDL too (intent-first creation lifecycle): applied raw
+    // here so its states, guards and unique keys can be driven directly.
+    await db.query("BEGIN");
+    await db.query(await migration("011_intent_creation_lifecycle"));
+    await db.query("COMMIT");
 
     // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
     // these statements reach the constraints and triggers themselves rather
@@ -769,6 +774,118 @@ async function main() {
       foreignKey,
     );
     await db.query("ROLLBACK");
+
+    // ---- Migration 011: durable intent-first creation lifecycle ----
+    // Phase A shape: the intent exists BEFORE any provider fact does. It
+    // needs an invoice without a live intent yet (paymentContext.invoiceId
+    // already carries `liveIntent` from the 010 block).
+    const lifecycleInvoice = randomUUID();
+    await db.query(
+      "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Draft',$4)",
+      [
+        lifecycleInvoice,
+        paymentContext.businessId,
+        `LIFE-${lifecycleInvoice}`,
+        JSON.stringify(invoiceData(lifecycleInvoice, `LIFE-${lifecycleInvoice}`)),
+      ],
+    );
+    const creatingIntent = randomUUID();
+    const creatingKey = `key_${randomUUID()}`;
+    await db.query(
+      "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,'fake',$4,'2500001','creating',$5)",
+      [
+        creatingIntent,
+        paymentContext.businessId,
+        lifecycleInvoice,
+        `${paymentContext.businessId}:${lifecycleInvoice}`,
+        creatingKey,
+      ],
+    );
+    const creatingRow = (
+      await db.query(
+        "SELECT status,provider_payment_id,qr_payload,idempotency_key FROM payment_intents WHERE id=$1",
+        [creatingIntent],
+      )
+    ).rows[0];
+    assert.equal(creatingRow.status, "creating");
+    assert.equal(creatingRow.provider_payment_id, null);
+    assert.equal(creatingRow.qr_payload, null);
+    assert.equal(creatingRow.idempotency_key, creatingKey);
+    // The status CHECK admits both creation states and refuses anything else.
+    await db.query(
+      "UPDATE payment_intents SET status='creation_unknown' WHERE id=$1",
+      [creatingIntent],
+    );
+    await assert.rejects(
+      db.query(
+        "UPDATE payment_intents SET status='bogus' WHERE id=$1",
+        [creatingIntent],
+      ),
+      /payment_intents_status_check/,
+    );
+    // The live index now includes in-flight creation states: a second
+    // (different-key) intent for the same invoice cannot open while one is
+    // creating.
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','pending','pix-fake://x')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          lifecycleInvoice,
+          `fake_${randomUUID()}`,
+          `${paymentContext.businessId}:${lifecycleInvoice}`,
+        ],
+      ),
+      unique,
+    );
+    // The API idempotency key is unique per business: the same key can
+    // never back a second logical intent.
+    const otherInvoice = randomUUID();
+    await db.query(
+      "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Draft',$4)",
+      [
+        otherInvoice,
+        paymentContext.businessId,
+        `KEY-${otherInvoice}`,
+        JSON.stringify(invoiceData(otherInvoice, `KEY-${otherInvoice}`)),
+      ],
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,'fake',$4,'2500001','creating',$5)",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          otherInvoice,
+          `${paymentContext.businessId}:${otherInvoice}`,
+          creatingKey,
+        ],
+      ),
+      unique,
+    );
+    // Phase C completion is atomic: exactly one writer moves
+    // creating → pending with the provider facts; a second attempt is a
+    // no-op (rowCount 0), never a double-write.
+    const completed = await db.query(
+      "UPDATE payment_intents SET status='pending',provider_status=$2,provider_payment_id=$3,qr_payload=$4,provider_expires_at=now() WHERE id=$1 AND status IN ('creating','creation_unknown') AND provider_payment_id IS NULL",
+      [creatingIntent, "pending", `fake_${creatingIntent}`, "pix-fake://pay"],
+    );
+    assert.equal(completed.rowCount, 1);
+    const recompleted = await db.query(
+      "UPDATE payment_intents SET status='pending',provider_status='pending',provider_payment_id=$2,qr_payload='other',provider_expires_at=now() WHERE id=$1 AND status IN ('creating','creation_unknown') AND provider_payment_id IS NULL",
+      [creatingIntent, "fake_other"],
+    );
+    assert.equal(recompleted.rowCount, 0);
+    assert.equal(
+      (
+        await db.query(
+          "SELECT provider_payment_id FROM payment_intents WHERE id=$1",
+          [creatingIntent],
+        )
+      ).rows[0].provider_payment_id,
+      `fake_${creatingIntent}`,
+    );
 
     // Inbox: payload/event identity are immutable while the maintenance
     // columns (processed_at, outcome) stay updatable — step 8 of §5.3.
@@ -1151,6 +1268,7 @@ async function main() {
           "008_routing_lock_functions",
           "009_dek_wrapping_revisions",
           "010_payment_provider_sandbox",
+          "011_intent_creation_lifecycle",
         ],
       );
 

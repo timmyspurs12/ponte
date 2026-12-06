@@ -199,6 +199,7 @@ describe("routing lock migration and provisioning", {
           "008_routing_lock_functions",
           "009_dek_wrapping_revisions",
           "010_payment_provider_sandbox",
+          "011_intent_creation_lifecycle",
         ]);
 
         // Both lock functions exist with the approved security properties.

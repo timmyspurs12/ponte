@@ -18,15 +18,18 @@ import {
 
 /**
  * Verified provider webhook processing (D5/D6,
- * docs/PHASE3A_PIX_PROVIDER_READINESS.md §5.3).
+ * docs/PHASE3A_PIX_PROVIDER_READINESS.md §5.3 + §5.9 two-phase design).
  *
- * One delivery = one transaction, exactly HTTP 200 AFTER persistence:
- *
+ * Phase 1 — before any transaction opens:
  * 1. gates (mode → registry → configuration → signature → payload parse);
- * 2. inbox claim `ON CONFLICT DO NOTHING` (replay guard, rolled back with a
+ * 2. `fetchCharge` — the ONLY source of money facts (D5), run OUTSIDE every
+ *    transaction and row lock. Outage → clean 503 with ZERO writes (nothing
+ *    to roll back; the provider redelivers). Unknown charge → recorded as
+ *    reconciliation in a tiny follow-up transaction.
+ *
+ * Phase 2 — one short transaction:
+ * 3. inbox claim `ON CONFLICT DO NOTHING` (replay guard, rolled back with a
  *    failed attempt so the provider's retry stays possible);
- * 3. `fetchCharge` — the ONLY source of money facts (D5). Outage → rollback
- *    + 503; unknown charge → reconciliation, committed;
  * 4. intent lock (serialises concurrent deliveries for one charge);
  * 5. correlation: amount string-equality, BRL, external reference — a
  *    mismatch flags intent + inbox and changes no invoice/payment state;
@@ -35,7 +38,8 @@ import {
  *    write is needed — serialises with the routing guard read);
  * 8. classification switch: state comes only from the re-read; the single
  *    invoice-Funded write lives here and only on `paid` + fundable +
- *    fundsAvailable;
+ *    fundsAvailable; conflicting or uncertain observations become
+ *    `reconciliation_required`, never a silent wrong write;
  * 9. inbox outcome recorded, commit, 200.
  */
 export type WebhookOutcome =
@@ -112,12 +116,40 @@ export async function processProviderWebhook(
     throw new WebhookPayloadError();
   }
 
+  const identity = {
+    eventId: event.eventId,
+    providerPaymentId: event.providerPaymentId,
+  };
+
+  // Phase 1 (§5.9): the authoritative re-read runs BEFORE any transaction
+  // opens, so no row lock or inbox claim is ever held across a provider
+  // call. Outage → clean 503 with zero writes; an unknown charge is
+  // recorded as reconciliation in the tiny claim transaction below.
+  let charge: AuthoritativeCharge;
+  try {
+    charge = await adapter.fetchCharge(event.providerPaymentId);
+  } catch (error) {
+    if (!(error instanceof ChargeNotFoundError)) throw error;
+    return transaction(async (db) => {
+      const claimed = await repository.insertWebhookEvent(db, [
+        provider,
+        event.eventId,
+        event.eventType,
+        JSON.stringify(payload),
+      ]);
+      if (!claimed.rowCount) return { outcome: "duplicate", ...identity };
+      await repository.markWebhookProcessed(db, [
+        provider,
+        event.eventId,
+        "reconciliation_required",
+      ]);
+      return { outcome: "reconciliation_required", ...identity };
+    });
+  }
+
+  // Phase 2: one short transaction — claim → lock → correlate → apply.
   return transaction(async (db) => {
-    const identity = {
-      eventId: event.eventId,
-      providerPaymentId: event.providerPaymentId,
-    };
-    // 1. Durable replay guard, claimed inside this transaction.
+    // 3. Durable replay guard, claimed inside this transaction.
     const claimed = await repository.insertWebhookEvent(db, [
       provider,
       event.eventId,
@@ -126,22 +158,11 @@ export async function processProviderWebhook(
     ]);
     if (!claimed.rowCount) return { outcome: "duplicate", ...identity };
 
-    // 2. Authoritative re-read (D5). Outage rolls the claim back (retryable);
-    //    an unknown charge is committed as reconciliation, not an outage.
-    let charge: AuthoritativeCharge;
-    try {
-      charge = await adapter.fetchCharge(event.providerPaymentId);
-    } catch (error) {
-      if (!(error instanceof ChargeNotFoundError)) throw error;
-      await repository.markWebhookProcessed(db, [
-        provider,
-        event.eventId,
-        "reconciliation_required",
-      ]);
-      return { outcome: "reconciliation_required", ...identity };
-    }
+    // (facts were fetched in phase 1; at most one fetch old — drift
+    //    between fetch and commit is bounded by the intent lock below and
+    //    surfaces as reconciliation, never as a silent wrong write.
 
-    // 3. Lock the intent; serialises same-charge deliveries.
+    // 4. Lock the intent; serialises same-charge deliveries.
     const intentRows = await repository.lockPaymentIntent(db, [
       provider,
       event.providerPaymentId,
@@ -156,7 +177,7 @@ export async function processProviderWebhook(
     }
     const intent = intentRows.rows[0] as PaymentIntentRow;
 
-    // 4. Correlation (D5): the re-read must agree with our own intent row —
+    // 5. Correlation (D5): the re-read must agree with our own intent row —
     //    amount, currency, and the external reference minted at creation.
     //    Mismatch → intent + inbox reconciliation, no invoice/payment write.
     const expectedReference = `${intent.business_id}:${intent.invoice_id}`;
@@ -180,7 +201,7 @@ export async function processProviderWebhook(
       return { outcome: "reconciliation_required", ...identity };
     }
 
-    // 5. Event-type gate AFTER correlation: unknown types are recorded and
+    // 6. Event-type gate AFTER correlation: unknown types are recorded and
     //    ignored — never 500, never a retry storm, never a state change.
     const knownTypes = adapter.knownWebhookEventTypes;
     if (knownTypes && !knownTypes.includes(event.eventType)) {
@@ -192,7 +213,7 @@ export async function processProviderWebhook(
       return { outcome: "ignored", ...identity };
     }
 
-    // 6. D6 adjustment sync BEFORE classification so the routing guard sees
+    // 7. D6 adjustment sync BEFORE classification so the routing guard sees
     //    refund/dispute facts no matter how the status classifies.
     const sync = await syncAdjustments(db, {
       provider,
@@ -209,7 +230,7 @@ export async function processProviderWebhook(
       return { outcome: "reconciliation_required", ...identity };
     }
 
-    // 7. Classification switch — state driven ONLY by the re-read (D5/D6).
+    // 8. Classification switch — state driven ONLY by the re-read (D5/D6).
     const outcome = await classifyAndApply(db, {
       provider,
       providerPaymentId: event.providerPaymentId,
@@ -217,7 +238,7 @@ export async function processProviderWebhook(
       charge,
     });
 
-    // 8. Record the outcome on the claim, then commit (§5.3 steps 8–9).
+    // 9. Record the outcome on the claim, then commit (§5.3 steps 8–9).
     await repository.markWebhookProcessed(db, [
       provider,
       event.eventId,

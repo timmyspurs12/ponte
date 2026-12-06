@@ -624,6 +624,10 @@ describe(
           result.applied.includes("010_payment_provider_sandbox"),
           `migration 010 must run; got ${result.applied.join(", ")}`,
         );
+        assert.ok(
+          result.applied.includes("011_intent_creation_lifecycle"),
+          `migration 011 must run; got ${result.applied.join(", ")}`,
+        );
 
         // The temporary SET-enabled self-grant must NOT survive: the admin
         // holds only the ADMIN OPTION membership in ponte_owner (INHERIT FALSE,

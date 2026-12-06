@@ -2,6 +2,7 @@ import type { PoolClient, QueryResult } from "pg";
 import type { Invoice, PaymentQuote, Status } from "../lib/models";
 import { pool } from "./database";
 import { EvidenceReadError } from "./evidence/errors";
+import { runInDbTransaction } from "./tx-boundary";
 import type {
   KmsProviderIdentifier,
   WrappedDekAlgorithmIdentifier,
@@ -153,7 +154,7 @@ export async function transaction<T>(
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
-    const result = await work(db);
+    const result = await runInDbTransaction(() => work(db));
     await db.query("COMMIT");
     return result;
   } catch (error) {
@@ -204,7 +205,7 @@ export async function transactionWithCommitOutcome<T>(
   try {
     await db.query("BEGIN");
     transactionOpen = true;
-    const result = await work(db);
+    const result = await runInDbTransaction(() => work(db));
     commitAttempted = true;
     try {
       await db.query("COMMIT");
@@ -303,7 +304,7 @@ export async function __testOnlyRunReadOnlyTransaction<T>(
     beginAttempted = true;
     await db.query("BEGIN READ ONLY");
     transactionOpen = true;
-    const result = await work(db);
+    const result = await runInDbTransaction(() => work(db));
     commitAttempted = true;
     await db.query("COMMIT");
     transactionOpen = false;
@@ -428,6 +429,69 @@ export const lockPaymentIntent = (db: PoolClient, values: unknown[]) =>
     "SELECT * FROM payment_intents WHERE provider=$1 AND provider_payment_id=$2 FOR UPDATE",
     values,
   );
+
+// ---------------------------------------------------------------------------
+// Phase 3A.2 durable intent-first creation (readiness §5.9, three phases).
+// Phase A inserts with status 'creating' and NULL provider facts; Phase B is
+// the adapter call and issues no SQL at all; Phase C persists the provider
+// result behind an atomic status guard so exactly one writer completes the
+// intent. The provider-side idempotency key is the intent id itself.
+// ---------------------------------------------------------------------------
+
+/** Phase A: durable intent marker before any provider contact. */
+export const insertCreatingPaymentIntent = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,$4,$5,$6,'creating',$7)",
+    values,
+  );
+
+/**
+ * The intent created by a previous attempt with THIS API idempotency key —
+ * any status. A duplicate request finds its own logical charge here and
+ * recovers it instead of minting a second one.
+ */
+export const findIntentByIdempotencyKey = (
+  db: PoolClient,
+  values: unknown[],
+) =>
+  db.query(
+    "SELECT * FROM payment_intents WHERE business_id=$1 AND idempotency_key=$2",
+    values,
+  );
+
+/** Phase B outcome: ambiguous (timeout/lost response) — never blind-retried. */
+export const markIntentCreationUnknown = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "UPDATE payment_intents SET status='creation_unknown' WHERE id=$1 AND status='creating'",
+    values,
+  );
+
+/** Phase B outcome: definite provider rejection — terminal, D4 replacement OK. */
+export const markIntentCreationFailed = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "UPDATE payment_intents SET status='failed' WHERE id=$1 AND status='creating'",
+    values,
+  );
+
+/**
+ * Phase C: persist the authoritative provider result. The WHERE guard makes
+ * completion atomic — rowCount 0 means a concurrent recovery already
+ * completed this intent (the caller re-reads instead of double-writing).
+ * `values` = [id, providerPaymentId, qrPayload, providerExpiresAt,
+ * providerStatus|null].
+ */
+export const completePaymentIntentCreation = (
+  db: PoolClient,
+  values: unknown[],
+) =>
+  db.query(
+    "UPDATE payment_intents SET status='pending',provider_status=$5,provider_payment_id=$2,qr_payload=$3,provider_expires_at=$4 WHERE id=$1 AND status IN ('creating','creation_unknown') AND provider_payment_id IS NULL",
+    values,
+  );
+
+/** Re-read one intent by our own id (recovery / Phase C loser path). */
+export const findPaymentIntentById = (db: PoolClient, values: unknown[]) =>
+  db.query("SELECT * FROM payment_intents WHERE id=$1", values);
 
 /**
  * Advance intent status/provider_status/paid_at; forward-only via caller
@@ -721,6 +785,18 @@ export const updateDraft = (db: PoolClient, values: unknown[]) =>
 export const saveIdempotency = (db: PoolClient, values: unknown[]) =>
   db.query(
     "INSERT INTO idempotency(business_id,key,fingerprint,response) VALUES($1,$2,$3,$4)",
+    values,
+  );
+
+/**
+ * Same as `saveIdempotency` but race-tolerant: two concurrent recoveries of
+ * one logical charge may both reach Phase C's tail; the winner's row wins and
+ * the loser keeps the winner's stored response semantics (same key, same
+ * fingerprint family — the response bodies are equivalent by construction).
+ */
+export const saveIdempotencyOnce = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "INSERT INTO idempotency(business_id,key,fingerprint,response) VALUES($1,$2,$3,$4) ON CONFLICT (business_id,key) DO NOTHING",
     values,
   );
 

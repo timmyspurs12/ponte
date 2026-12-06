@@ -1,5 +1,6 @@
 import "server-only";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { assertOutsideDbTransaction } from "../tx-boundary";
 import type {
   AuthoritativeCharge,
   CreateChargeInput,
@@ -12,6 +13,7 @@ import type {
 } from "./provider";
 import {
   ChargeNotFoundError,
+  ProviderRejectedError,
   ProviderUnavailableError,
   WebhookAuthError,
   WebhookPayloadError,
@@ -81,6 +83,39 @@ interface FakeChargeState {
 const charges = new Map<string, FakeChargeState>();
 /** Test hook: next `fetchCharge` throws ProviderUnavailableError. */
 let providerDown = false;
+
+/**
+ * Deterministic `createCharge` fault injection (Phase 3A.2 §5.9 tests):
+ *   - `none`                   — normal creation.
+ *   - `timeout_before_create`  — ambiguous timeout BEFORE the provider kept
+ *                                anything: throws, no charge exists.
+ *   - `timeout_after_create`   — lost response AFTER the provider kept the
+ *                                charge: charge exists, the caller never sees
+ *                                the result (uncertain, provider HAS it).
+ *   - `rejected`               — definite refusal: throws, no charge, the
+ *                                outcome is KNOWN (intent → failed).
+ * The mode applies to every `createCharge` until cleared; reads
+ * (`fetchCharge` / `findChargeByIdempotencyKey`) are unaffected so recovery
+ * can consult a provider that answered ambiguously.
+ */
+export type FakeCreateChargeFault =
+  | "none"
+  | "timeout_before_create"
+  | "timeout_after_create"
+  | "rejected";
+let createChargeFault: FakeCreateChargeFault = "none";
+
+/** External-call entry points the boundary audit observes. */
+export type FakeCallKind =
+  | "createCharge"
+  | "fetchCharge"
+  | "findChargeByIdempotencyKey";
+/**
+ * Test hook: invoked at every external-call entry (right after the
+ * transaction-boundary assert) so a test can record the transaction depth
+ * of each call's async scope — the §5.9 audit evidence.
+ */
+let callObserver: ((kind: FakeCallKind) => void) | null = null;
 
 const CLASSIFICATIONS: Record<string, StatusClassification> = {
   pending: {
@@ -156,6 +191,38 @@ function readCharge(providerPaymentId: string): FakeChargeState {
   return charge;
 }
 
+/** The provider payment id the fake derives from OUR idempotency key. */
+function fakeProviderPaymentId(intentId: string): string {
+  return `fake_${intentId}`;
+}
+
+/** The deterministic payment payload for one fake charge. */
+function fakeQrPayload(state: FakeChargeState): string {
+  return `pix-fake://pay/${state.providerPaymentId}?amount=${state.amountMinor}&ref=${encodeURIComponent(state.externalReference)}`;
+}
+
+/** Authoritative projection shared by every re-read entry point (D5). */
+function toAuthoritativeCharge(state: FakeChargeState): AuthoritativeCharge {
+  const refundedMinor = state.refunds
+    .reduce((sum, refund) => sum + BigInt(refund.amountMinor), 0n)
+    .toString();
+  return {
+    providerPaymentId: state.providerPaymentId,
+    providerStatus: state.status,
+    classification: classify(state.status),
+    amountMinor: state.amountMinor,
+    currency: "BRL",
+    externalReference: state.externalReference,
+    paidAt: state.paidAt,
+    refundedMinor,
+    disputed: state.disputes.some((dispute) => dispute.status === "open"),
+    refunds: state.refunds.map((refund) => ({ ...refund })),
+    disputes: state.disputes.map((dispute) => ({ ...dispute })),
+    qrPayload: fakeQrPayload(state),
+    providerExpiresAt: state.expiresAt,
+  };
+}
+
 /**
  * Event types the fake provider emits. Anything else is recorded and ignored
  * (never 500, never a retry storm). `ping` is a connectivity check with no
@@ -176,47 +243,58 @@ export const fakeAdapter: PixProviderAdapter = {
   id: "fake",
 
   async createCharge(input: CreateChargeInput): Promise<CreateChargeResult> {
-    // Deterministic identity: the service generates the payment-intent UUID
-    // before calling the adapter, so the provider id is a pure function of it.
-    const providerPaymentId = `fake_${input.intentId}`;
-    const state: FakeChargeState = {
-      providerPaymentId,
-      amountMinor: input.amountMinor,
-      externalReference: input.externalReference,
-      status: "pending",
-      paidAt: null,
-      refunds: [],
-      disputes: [],
-      expiresAt: input.expiresAt,
-    };
-    charges.set(providerPaymentId, state);
+    // §5.9: no external call may run inside a database transaction.
+    assertOutsideDbTransaction("fake.createCharge");
+    callObserver?.("createCharge");
+    if (createChargeFault === "timeout_before_create")
+      throw new ProviderUnavailableError();
+    if (createChargeFault === "rejected") throw new ProviderRejectedError();
+    // Deterministic identity + provider-side idempotency: the service
+    // generates the payment-intent UUID before calling the adapter, so the
+    // provider id is a pure function of it and a retry of the same logical
+    // charge (same intentId) returns the SAME charge — existing state
+    // (refunds, status) is never reset by a duplicate create.
+    const providerPaymentId = fakeProviderPaymentId(input.intentId);
+    if (!charges.has(providerPaymentId)) {
+      const state: FakeChargeState = {
+        providerPaymentId,
+        amountMinor: input.amountMinor,
+        externalReference: input.externalReference,
+        status: "pending",
+        paidAt: null,
+        refunds: [],
+        disputes: [],
+        expiresAt: input.expiresAt,
+      };
+      charges.set(providerPaymentId, state);
+    }
+    if (createChargeFault === "timeout_after_create")
+      throw new ProviderUnavailableError();
+    const state = readCharge(providerPaymentId);
     return {
       providerPaymentId,
-      qrPayload: `pix-fake://pay/${providerPaymentId}?amount=${input.amountMinor}&ref=${encodeURIComponent(input.externalReference)}`,
+      qrPayload: fakeQrPayload(state),
       qrImageBase64: "",
-      providerExpiresAt: input.expiresAt,
+      providerExpiresAt: state.expiresAt,
     };
   },
 
-  async fetchCharge(providerPaymentId: string): Promise<AuthoritativeCharge> {
+  async findChargeByIdempotencyKey(
+    intentId: string,
+  ): Promise<AuthoritativeCharge> {
+    // §5.9 reconciliation read: outside every transaction, like createCharge.
+    assertOutsideDbTransaction("fake.findChargeByIdempotencyKey");
+    callObserver?.("findChargeByIdempotencyKey");
     if (providerDown) throw new ProviderUnavailableError();
-    const charge = readCharge(providerPaymentId);
-    // Summaries are derived from the ledgers so the two can never disagree.
-    const refundedMinor = charge.refunds
-      .reduce((sum, refund) => sum + BigInt(refund.amountMinor), 0n)
-      .toString();
-    return {
-      providerStatus: charge.status,
-      classification: classify(charge.status),
-      amountMinor: charge.amountMinor,
-      currency: "BRL",
-      externalReference: charge.externalReference,
-      paidAt: charge.paidAt,
-      refundedMinor,
-      disputed: charge.disputes.some((dispute) => dispute.status === "open"),
-      refunds: charge.refunds.map((refund) => ({ ...refund })),
-      disputes: charge.disputes.map((dispute) => ({ ...dispute })),
-    };
+    return toAuthoritativeCharge(readCharge(fakeProviderPaymentId(intentId)));
+  },
+
+  async fetchCharge(providerPaymentId: string): Promise<AuthoritativeCharge> {
+    // §5.9: the authoritative webhook re-fetch runs BEFORE any transaction.
+    assertOutsideDbTransaction("fake.fetchCharge");
+    callObserver?.("fetchCharge");
+    if (providerDown) throw new ProviderUnavailableError();
+    return toAuthoritativeCharge(readCharge(providerPaymentId));
   },
 
   verifyWebhook(rawBody: Uint8Array, headers: Headers): VerifiedWebhookEvent {
@@ -299,10 +377,26 @@ export function __testOnlySetFakeProviderDown(down: boolean): void {
   providerDown = down;
 }
 
+/** Test-only: set the deterministic `createCharge` fault mode. */
+export function __testOnlySetFakeCreateChargeFault(
+  fault: FakeCreateChargeFault,
+): void {
+  createChargeFault = fault;
+}
+
+/** Test-only: observe every external-call entry (transaction-depth audit). */
+export function __testOnlySetFakeCallObserver(
+  observer: ((kind: FakeCallKind) => void) | null,
+): void {
+  callObserver = observer;
+}
+
 /** Test-only: drop all charge state. */
 export function __testOnlyResetFakeProvider(): void {
   charges.clear();
   providerDown = false;
+  createChargeFault = "none";
+  callObserver = null;
 }
 
 /** Test-only: read-only view of one charge (assertions). */

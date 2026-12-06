@@ -265,6 +265,10 @@ describe("migration-identity preflight", () => {
         result.applied.includes("010_payment_provider_sandbox"),
         "migration 010 must be applied",
       );
+      assert.ok(
+        result.applied.includes("011_intent_creation_lifecycle"),
+        "migration 011 must be applied",
+      );
     } finally {
       await pool.end().catch(() => {});
       await admin.end().catch(() => {});
@@ -508,6 +512,10 @@ describe("migration-identity preflight", () => {
       assert.ok(
         result.applied.includes("010_payment_provider_sandbox"),
         "migration 010 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("011_intent_creation_lifecycle"),
+        "migration 011 must be applied by superuser",
       );
       await superPool.end().catch(() => {});
     } finally {

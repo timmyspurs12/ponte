@@ -29,6 +29,13 @@ import { fakeAdapter } from "./fake";
  *    outbound URL ever derives from payload data (SSRF guard).
  * 7. Credentials are server-only environment variables, fail closed when
  *    missing in sandbox mode, never `NEXT_PUBLIC_*`, never logged.
+ * 8. (Phase 3A.2) Every method that performs an external call asserts
+ *    `assertOutsideDbTransaction` on entry: no adapter call may run inside a
+ *    database transaction (readiness §5.9). `createCharge` MUST be
+ *    idempotent per `intentId` (our intent UUID is the provider-side
+ *    idempotency key), and `findChargeByIdempotencyKey` MUST answer "not
+ *    found" with `ChargeNotFoundError` so recovery can reconcile an
+ *    uncertain creation before any retry.
  */
 
 /** All amounts are integer BRL minor units (centavos), matching funding_minor. */
@@ -84,6 +91,8 @@ export interface AuthoritativeDispute {
 
 /** Authoritative re-read of one provider charge. */
 export interface AuthoritativeCharge {
+  /** The provider's identity for this charge (echoed by every re-read). */
+  providerPaymentId: string;
   /** Raw provider vocabulary, for audit. */
   providerStatus: string;
   classification: StatusClassification;
@@ -102,6 +111,16 @@ export interface AuthoritativeCharge {
   refunds: readonly AuthoritativeRefund[];
   /** Individual dispute observations (D6); the source of truth for rows. */
   disputes: readonly AuthoritativeDispute[];
+  /**
+   * Payment payload for rendering the charge, re-readable from the provider.
+   * Phase C persists it (and `providerExpiresAt`) from this structure — also
+   * when recovery completes an intent whose Phase C originally failed, so a
+   * lost local write never loses the provider-side charge. Null only when
+   * the provider genuinely returns no payload on re-read.
+   */
+  qrPayload: string | null;
+  /** Provider-side expiry, re-readable alongside the payload. */
+  providerExpiresAt: string | null;
 }
 
 /** A webhook payload after signature verification (never trusted for money facts). */
@@ -113,7 +132,11 @@ export interface VerifiedWebhookEvent {
 }
 
 export interface CreateChargeInput {
-  /** Our payment-intent UUID; the adapter derives its provider id from it. */
+  /**
+   * Our payment-intent UUID — the provider-side IDEMPOTENCY key (§5.9).
+   * Every retry of the same logical charge passes the same value; the
+   * adapter must return the same charge rather than create a second one.
+   */
   intentId: string;
   businessId: string;
   invoiceId: string;
@@ -137,6 +160,16 @@ export interface PixProviderAdapter {
   readonly id: "fake" | "asaas" | "woovi" | "mercadopago";
 
   createCharge(input: CreateChargeInput): Promise<CreateChargeResult>;
+
+  /**
+   * Reconcile an uncertain creation by OUR idempotency key (§5.9 phase B):
+   * after a timeout or lost response, recovery consults this before any
+   * further `createCharge`. Throws `ChargeNotFoundError` when the provider
+   * has no charge for the key (the caller may then safely re-issue
+   * `createCharge` with the SAME key) and `ProviderUnavailableError` when
+   * the provider cannot answer (the uncertain state is kept, retryable).
+   */
+  findChargeByIdempotencyKey(intentId: string): Promise<AuthoritativeCharge>;
 
   /** Authoritative re-read. NEVER trust a webhook body for money facts (D5). */
   fetchCharge(providerPaymentId: string): Promise<AuthoritativeCharge>;
@@ -194,6 +227,18 @@ export class ProviderUnavailableError extends Error {
 export class ChargeNotFoundError extends Error {
   constructor() {
     super("CHARGE_NOT_FOUND");
+  }
+}
+
+/**
+ * The provider definitively refused creation (validation-style failure) —
+ * the outcome is KNOWN, so the intent goes terminal (`failed`) and a retry
+ * needs a new idempotency key. Distinct from an ambiguous timeout, which
+ * persists `creation_unknown` instead.
+ */
+export class ProviderRejectedError extends Error {
+  constructor() {
+    super("PROVIDER_REJECTED");
   }
 }
 

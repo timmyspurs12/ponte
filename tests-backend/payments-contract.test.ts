@@ -3,15 +3,21 @@ import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import type { PoolClient } from "pg";
 import type { Invoice } from "../src/lib/models";
-import { findBlockingAdjustment, pool } from "../src/server/repository";
-import { execute, ApiError } from "../src/server/service";
+import { findBlockingAdjustment, pool, transaction } from "../src/server/repository";
+import { execute, ApiError, __testOnlyExecute } from "../src/server/service";
 import { fixtures } from "./helpers/fixtures";
 import { adminPool } from "./helpers/database-identities";
+import { openDbTransactionDepth } from "../src/server/tx-boundary";
 import {
+  __testOnlyGetFakeCharge,
   __testOnlyResetFakeProvider,
+  __testOnlySetFakeCallObserver,
   __testOnlySetFakeChargeState,
+  __testOnlySetFakeCreateChargeFault,
   __testOnlySetFakeProviderDown,
+  fakeAdapter,
   fakeWebhookSignature,
+  type FakeCallKind,
 } from "../src/server/payments/fake";
 import { POST as webhookPOST } from "../src/app/api/webhooks/pix/[provider]/route";
 
@@ -420,6 +426,289 @@ test("charge lifecycle: create, idempotent replay, duplicate blocked, GET 404 (�
   assert.equal(response.status, 201);
 });
 
+
+test("duplicate charge-creation requests collapse onto one charge (§5.9)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const invoice = await createPending();
+  const key = randomUUID();
+  const first = (await request(`/${invoice.id}/charges`, {}, key)) as ChargeResult;
+  const second = (await request(`/${invoice.id}/charges`, {}, key)) as ChargeResult;
+  assert.deepEqual(second, first);
+  const intents = await fixtures(
+    "SELECT id,status,provider_payment_id,idempotency_key FROM payment_intents WHERE invoice_id=$1",
+    [invoice.id],
+  );
+  assert.equal(intents.rowCount, 1);
+  assert.equal(intents.rows[0].status, "pending");
+  assert.equal(intents.rows[0].idempotency_key, key);
+  assert.equal(intents.rows[0].provider_payment_id, first.providerPaymentId);
+  // Exactly one provider-side charge and one audit event.
+  assert.equal(
+    (await fixtures(
+      "SELECT id FROM payment_intents WHERE provider_payment_id=$1",
+      [first.providerPaymentId],
+    )).rowCount,
+    1,
+  );
+  assert.equal(
+    (await invoiceEventRows(invoice.id, "payment_intent.created")).length,
+    1,
+  );
+  // A DIFFERENT key is still refused while the charge is live.
+  await assert.rejects(
+    request(`/${invoice.id}/charges`, {}),
+    fails("LIVE_INTENT_EXISTS"),
+  );
+});
+
+test("concurrent charge requests: one live charge per invoice; same key converges (§5.9)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const invoice = await createPending();
+  // Different keys race: the invoice lock + live index admit exactly one.
+  const results = await Promise.allSettled([
+    request(`/${invoice.id}/charges`, {}, randomUUID()),
+    request(`/${invoice.id}/charges`, {}, randomUUID()),
+  ]);
+  const fulfilled = results.filter((r) => r.status === "fulfilled");
+  const rejected = results.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1, "exactly one concurrent request wins");
+  assert.equal(rejected.length, 1);
+  const reason = (rejected[0] as PromiseRejectedResult).reason;
+  assert.ok(reason instanceof ApiError);
+  assert.equal(reason.code, "LIVE_INTENT_EXISTS");
+  assert.equal(
+    (await fixtures(
+      "SELECT id FROM payment_intents WHERE invoice_id=$1",
+      [invoice.id],
+    )).rowCount,
+    1,
+  );
+
+  // Same key races: both converge on ONE provider charge and one response.
+  const invoice2 = await createPending();
+  const key = randomUUID();
+  const pair = await Promise.all([
+    request(`/${invoice2.id}/charges`, {}, key),
+    request(`/${invoice2.id}/charges`, {}, key),
+  ]);
+  assert.deepEqual(pair[0], pair[1]);
+  assert.equal(
+    (await fixtures(
+      "SELECT id FROM payment_intents WHERE invoice_id=$1",
+      [invoice2.id],
+    )).rowCount,
+    1,
+  );
+  assert.equal(
+    (await invoiceEventRows(invoice2.id, "payment_intent.created")).length,
+    1,
+  );
+});
+
+test("provider success with a lost response recovers by idempotency key — no second charge (§5.9)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const invoice = await createPending();
+  const key = randomUUID();
+  __testOnlySetFakeCreateChargeFault("timeout_after_create");
+  try {
+    await assert.rejects(
+      request(`/${invoice.id}/charges`, {}, key),
+      fails("PROVIDER_UNAVAILABLE"),
+    );
+  } finally {
+    __testOnlySetFakeCreateChargeFault("none");
+  }
+  // The uncertain outcome is explicit; the provider already has the charge.
+  const inFlight = await fixtures(
+    "SELECT id,status,provider_payment_id FROM payment_intents WHERE invoice_id=$1",
+    [invoice.id],
+  );
+  assert.equal(inFlight.rowCount, 1);
+  assert.equal(inFlight.rows[0].status, "creation_unknown");
+  assert.equal(inFlight.rows[0].provider_payment_id, null);
+  const orphanId = `fake_${inFlight.rows[0].id}`;
+  assert.ok(__testOnlyGetFakeCharge(orphanId), "provider kept the charge");
+
+  // Retry with the ORIGINAL idempotency key: consult by key first, adopt the
+  // existing charge, complete Phase C — same provider id, still one charge.
+  const recovered = (await request(`/${invoice.id}/charges`, {}, key)) as ChargeResult;
+  assert.equal(recovered.providerPaymentId, orphanId);
+  assert.equal(recovered.status, "pending");
+  const after = await fixtures(
+    "SELECT status,provider_payment_id,qr_payload FROM payment_intents WHERE id=$1",
+    [inFlight.rows[0].id],
+  );
+  assert.equal(after.rows[0].status, "pending");
+  assert.equal(after.rows[0].provider_payment_id, orphanId);
+  assert.equal(after.rows[0].qr_payload, recovered.qrPayload);
+  assert.equal(
+    (await invoiceEventRows(invoice.id, "payment_intent.created")).length,
+    1,
+  );
+});
+
+test("provider timeout with unknown outcome creates nothing and retries with the same key (§5.9)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const invoice = await createPending();
+  const key = randomUUID();
+  __testOnlySetFakeCreateChargeFault("timeout_before_create");
+  try {
+    await assert.rejects(
+      request(`/${invoice.id}/charges`, {}, key),
+      fails("PROVIDER_UNAVAILABLE"),
+    );
+  } finally {
+    __testOnlySetFakeCreateChargeFault("none");
+  }
+  const inFlight = await fixtures(
+    "SELECT id,status FROM payment_intents WHERE invoice_id=$1",
+    [invoice.id],
+  );
+  assert.equal(inFlight.rows[0].status, "creation_unknown");
+  // Nothing reached the provider: a blind retry would be harmless, but the
+  // flow still consults by key first (findChargeByIdempotencyKey → not
+  // found) and only then re-creates with the SAME idempotency key.
+  const recovered = (await request(`/${invoice.id}/charges`, {}, key)) as ChargeResult;
+  assert.equal(recovered.providerPaymentId, `fake_${inFlight.rows[0].id}`);
+  assert.equal(
+    (await fixtures(
+      "SELECT status FROM payment_intents WHERE id=$1",
+      [inFlight.rows[0].id],
+    )).rows[0].status,
+    "pending",
+  );
+  assert.equal(
+    (await invoiceEventRows(invoice.id, "payment_intent.created")).length,
+    1,
+  );
+});
+
+test("database failure after provider success leaves a recoverable creating intent (§5.9)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const invoice = await createPending();
+  const key = randomUUID();
+  const chargeRequest = (hookKey: string) =>
+    __testOnlyExecute(
+      new Request(`http://localhost/api/v1/invoices/${invoice.id}/charges`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "idempotency-key": hookKey,
+        },
+        body: "{}",
+      }),
+      ["invoices", invoice.id, "charges"],
+      {
+        chargeCreationTestHooks: {
+          beforePhaseC: () => {
+            throw new Error("injected phase C persistence failure");
+          },
+        },
+      },
+    );
+  // Phase B succeeded at the provider; Phase C's transaction dies.
+  await assert.rejects(chargeRequest(key), /injected phase C persistence failure/);
+  const stuck = await fixtures(
+    "SELECT id,status,provider_payment_id FROM payment_intents WHERE invoice_id=$1",
+    [invoice.id],
+  );
+  assert.equal(stuck.rowCount, 1);
+  assert.equal(stuck.rows[0].status, "creating");
+  assert.equal(stuck.rows[0].provider_payment_id, null);
+  // No audit event and no idempotency row were committed by the failed tail.
+  assert.equal(
+    (await invoiceEventRows(invoice.id, "payment_intent.created")).length,
+    0,
+  );
+  const providerId = `fake_${stuck.rows[0].id}`;
+  assert.ok(__testOnlyGetFakeCharge(providerId), "provider charge survived");
+
+  // Retry with the original key: consult finds the charge, Phase C commits —
+  // one charge, one intent, exactly one audit event.
+  const recovered = (await request(`/${invoice.id}/charges`, {}, key)) as ChargeResult;
+  assert.equal(recovered.providerPaymentId, providerId);
+  assert.equal(
+    (await fixtures(
+      "SELECT status FROM payment_intents WHERE id=$1",
+      [stuck.rows[0].id],
+    )).rows[0].status,
+    "pending",
+  );
+  assert.equal(
+    (await invoiceEventRows(invoice.id, "payment_intent.created")).length,
+    1,
+  );
+});
+
+test("transaction-boundary audit: no provider call runs inside a database transaction (§5.9)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const observed: Array<{ kind: FakeCallKind; depth: number }> = [];
+  __testOnlySetFakeCallObserver((kind) =>
+    observed.push({ kind, depth: openDbTransactionDepth() }),
+  );
+  try {
+    // createCharge: Phase B of a fresh creation.
+    const invoice = await createPending();
+    const first = await request(`/${invoice.id}/charges`, {}, randomUUID());
+    // fetchCharge: the pre-transaction webhook re-read.
+    __testOnlySetFakeChargeState((first as ChargeResult).providerPaymentId, {
+      status: "paid",
+      paidAt: new Date().toISOString(),
+    });
+    const delivered = await deliver({
+      eventId: randomUUID(),
+      providerPaymentId: (first as ChargeResult).providerPaymentId,
+      eventType: "charge.paid",
+    });
+    assert.equal(delivered.status, 200);
+    // findChargeByIdempotencyKey: the recovery consult after an uncertain
+    // attempt (consult-before-retry runs outside every transaction too).
+    const invoice2 = await createPending();
+    const key = randomUUID();
+    __testOnlySetFakeCreateChargeFault("timeout_before_create");
+    try {
+      await assert.rejects(
+        request(`/${invoice2.id}/charges`, {}, key),
+        fails("PROVIDER_UNAVAILABLE"),
+      );
+    } finally {
+      __testOnlySetFakeCreateChargeFault("none");
+    }
+    await request(`/${invoice2.id}/charges`, {}, key);
+  } finally {
+    __testOnlySetFakeCallObserver(null);
+  }
+  const kinds = new Set(observed.map((entry) => entry.kind));
+  assert.ok(kinds.has("createCharge"), "createCharge was observed");
+  assert.ok(kinds.has("fetchCharge"), "fetchCharge was observed");
+  assert.ok(
+    kinds.has("findChargeByIdempotencyKey"),
+    "recovery consult was observed",
+  );
+  for (const entry of observed)
+    assert.equal(
+      entry.depth,
+      0,
+      `${entry.kind} ran at transaction depth ${entry.depth}`,
+    );
+
+  // The audit fails closed: a provider call issued from INSIDE a
+  // transaction throws instead of silently holding row locks across it.
+  await assert.rejects(
+    transaction(async () => {
+      await fakeAdapter.fetchCharge("fake_boundary_audit_never");
+    }),
+    /TX_BOUNDARY_VIOLATION/,
+  );
+});
+
 test("forged webhook deliveries write nothing (401)", async () => {
   useSandbox();
   const invoice = await createPending();
@@ -627,7 +916,7 @@ test("expired intent leaves the invoice Pending payment and allows a replacement
   assert.equal(Number(count.rows[0].count), 2);
 });
 
-test("provider outage rolls the inbox claim back and the retry succeeds (503)", async () => {
+test("provider outage during the authoritative fetch fails with zero writes; the retry succeeds (503)", async () => {
   useSandbox();
   const invoice = await createPending();
   const charge = await createCharge(invoice.id);
@@ -645,7 +934,7 @@ test("provider outage rolls the inbox claim back and the retry succeeds (503)", 
     const result = await deliver(body);
     assert.equal(result.status, 503);
     assert.equal(result.body.error.code, "PROVIDER_UNAVAILABLE");
-    // The claim rolled back with the transaction: no inbox row, no state.
+    // The fetch runs before any claim exists: outage → zero writes at all.
     assert.equal(await inboxRow(body.eventId), undefined);
     assert.equal(await invoiceStatus(invoice.id), "Pending payment");
   } finally {
@@ -655,6 +944,94 @@ test("provider outage rolls the inbox claim back and the retry succeeds (503)", 
   assert.equal(retry.status, 200);
   assert.equal(retry.body.data.outcome, "processed");
   assert.equal(await invoiceStatus(invoice.id), "Funded");
+  assert.equal((await paymentRows(invoice.id)).length, 1);
+});
+
+
+test("webhook arriving before Phase C persists is reconciliation, then funds on redelivery (§5.9)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const invoice = await createPending();
+  const key = randomUUID();
+  // Provider success, response lost: the provider HAS the charge but our
+  // row has no provider_payment_id yet (creation_unknown).
+  __testOnlySetFakeCreateChargeFault("timeout_after_create");
+  try {
+    await assert.rejects(
+      request(`/${invoice.id}/charges`, {}, key),
+      fails("PROVIDER_UNAVAILABLE"),
+    );
+  } finally {
+    __testOnlySetFakeCreateChargeFault("none");
+  }
+  const stuck = await fixtures(
+    "SELECT id,status,provider_payment_id FROM payment_intents WHERE invoice_id=$1",
+    [invoice.id],
+  );
+  assert.equal(stuck.rows[0].status, "creation_unknown");
+  const providerId = `fake_${stuck.rows[0].id}`;
+
+  // A delayed paid webhook lands BEFORE Phase C persisted the provider id:
+  // the intent cannot be correlated by (provider, provider_payment_id) yet,
+  // so the delivery is recorded as reconciliation — never a silent fund.
+  __testOnlySetFakeChargeState(providerId, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+  const early: WebhookBody = {
+    eventId: randomUUID(),
+    providerPaymentId: providerId,
+    eventType: "charge.paid",
+  };
+  const earlyResult = await deliver(early);
+  assert.equal(earlyResult.status, 200);
+  assert.equal(earlyResult.body.data.outcome, "reconciliation_required");
+  assert.equal((await inboxRow(early.eventId))?.outcome, "reconciliation_required");
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal(
+    (await fixtures(
+      "SELECT status FROM payment_intents WHERE id=$1",
+      [stuck.rows[0].id],
+    )).rows[0].status,
+    "creation_unknown",
+  );
+
+  // Recovery completes Phase C with the original idempotency key.
+  const recovered = (await request(`/${invoice.id}/charges`, {}, key)) as ChargeResult;
+  assert.equal(recovered.providerPaymentId, providerId);
+
+  // Redelivery (new event id — the old claim is consumed) now funds once.
+  const late = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: providerId,
+    eventType: "charge.paid",
+  });
+  assert.equal(late.body.data.outcome, "processed");
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  assert.equal((await paymentRows(invoice.id)).length, 1);
+});
+
+test("delayed out-of-order observations never regress a funded invoice (§5.9)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+  // A stale, earlier observation arrives AFTER funding: the provider now
+  // reports the pre-payment vocabulary. Classification must not walk the
+  // paid intent backwards and the invoice must never leave Funded.
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "confirmed_no_funds",
+    paidAt: null,
+  });
+  const stale = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.confirmed",
+  });
+  assert.equal(stale.status, 200);
+  assert.equal(stale.body.data.outcome, "processed");
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+  const intent = await intentRow(charge.id);
+  assert.equal(intent.status, "paid");
   assert.equal((await paymentRows(invoice.id)).length, 1);
 });
 
