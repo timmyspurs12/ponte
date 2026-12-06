@@ -46,7 +46,9 @@ export type WebhookOutcome =
   | "duplicate"
   | "processed"
   | "ignored"
-  | "reconciliation_required";
+  | "reconciliation_required"
+  /** Temporarily uncorrelatable — re-claimable by the same event id (012). */
+  | "deferred";
 
 export interface WebhookResult {
   outcome: WebhookOutcome;
@@ -55,18 +57,19 @@ export interface WebhookResult {
 }
 
 /** `SELECT *` shape of one locked payment_intents row. */
-interface PaymentIntentRow {
+export interface PaymentIntentRow {
   id: string;
   business_id: string;
   invoice_id: string;
   provider: string;
-  provider_payment_id: string;
+  /** Nullable column; the webhook lock path only ever returns a claimed row. */
+  provider_payment_id: string | null;
   external_reference: string;
   /** bigint → string through node-pg. */
   amount_minor: string;
   status: string;
   provider_status: string | null;
-  paid_at: Date | null;
+  paid_at: Date | string | null;
 }
 
 const TERMINAL = new Set(["expired", "failed", "cancelled"]);
@@ -168,25 +171,23 @@ export async function processProviderWebhook(
       event.providerPaymentId,
     ]);
     if (!intentRows.rowCount) {
+      // The charge exists (phase 1 fetched it) but Phase C has not
+      // persisted provider_payment_id yet — TEMPORARILY uncorrelatable.
+      // Record `deferred`: the same event id may re-claim this row once
+      // recovery completes the intent; terminal outcomes never do.
       await repository.markWebhookProcessed(db, [
         provider,
         event.eventId,
-        "reconciliation_required",
+        "deferred",
       ]);
-      return { outcome: "reconciliation_required", ...identity };
+      return { outcome: "deferred", ...identity };
     }
     const intent = intentRows.rows[0] as PaymentIntentRow;
 
     // 5. Correlation (D5): the re-read must agree with our own intent row —
     //    amount, currency, and the external reference minted at creation.
     //    Mismatch → intent + inbox reconciliation, no invoice/payment write.
-    const expectedReference = `${intent.business_id}:${intent.invoice_id}`;
-    if (
-      charge.amountMinor !== String(intent.amount_minor) ||
-      charge.currency !== "BRL" ||
-      charge.externalReference !== intent.external_reference ||
-      intent.external_reference !== expectedReference
-    ) {
+    if (!chargeMatchesIntent(intent, charge)) {
       await repository.updatePaymentIntentStatus(db, [
         intent.id,
         "reconciliation_required",
@@ -349,7 +350,31 @@ async function syncAdjustments(
  * intent carries it, only an operator (D8) clears it — automation records
  * outcomes and changes nothing.
  */
-async function classifyAndApply(
+/**
+ * Correlation predicate (D5): an authoritative charge observation may only
+ * drive local state when it agrees with our own intent row — amount string
+ * equality, BRL, and the external reference minted at creation (which must
+ * itself be the tenant-scoped `<business>:<invoice>` form). Shared by the
+ * webhook path and by Phase C recovery of an authoritative re-read, so both
+ * apply the identical fail-closed check.
+ */
+export function chargeMatchesIntent(
+  intent: Pick<
+    PaymentIntentRow,
+    "business_id" | "invoice_id" | "external_reference" | "amount_minor"
+  >,
+  charge: AuthoritativeCharge,
+): boolean {
+  const expectedReference = `${intent.business_id}:${intent.invoice_id}`;
+  return (
+    charge.amountMinor === String(intent.amount_minor) &&
+    charge.currency === "BRL" &&
+    charge.externalReference === intent.external_reference &&
+    intent.external_reference === expectedReference
+  );
+}
+
+export async function classifyAndApply(
   db: PoolClient,
   args: Omit<WebhookWorkArgs, "eventId">,
 ): Promise<"processed" | "reconciliation_required"> {

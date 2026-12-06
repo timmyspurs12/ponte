@@ -116,6 +116,14 @@ export type FakeCallKind =
  * of each call's async scope — the §5.9 audit evidence.
  */
 let callObserver: ((kind: FakeCallKind) => void) | null = null;
+/**
+ * Every `createCharge` attempt's INPUT, per intent idempotency key, in call
+ * order (recorded before fault injection so rejected attempts appear too).
+ * Test hook evidence: retries of one logical charge must send IDENTICAL
+ * creation parameters (same expiresAt derived from the durable intent
+ * creation timestamp — review correction, stable provider requests).
+ */
+const createChargeInputs = new Map<string, CreateChargeInput[]>();
 
 const CLASSIFICATIONS: Record<string, StatusClassification> = {
   pending: {
@@ -246,6 +254,9 @@ export const fakeAdapter: PixProviderAdapter = {
     // §5.9: no external call may run inside a database transaction.
     assertOutsideDbTransaction("fake.createCharge");
     callObserver?.("createCharge");
+    const recorded = createChargeInputs.get(input.intentId) ?? [];
+    recorded.push({ ...input });
+    createChargeInputs.set(input.intentId, recorded);
     if (createChargeFault === "timeout_before_create")
       throw new ProviderUnavailableError();
     if (createChargeFault === "rejected") throw new ProviderRejectedError();
@@ -397,6 +408,14 @@ export function __testOnlyResetFakeProvider(): void {
   providerDown = false;
   createChargeFault = "none";
   callObserver = null;
+  createChargeInputs.clear();
+}
+
+/** Test-only: every createCharge attempt for one intent idempotency key. */
+export function __testOnlyGetFakeCreateChargeInputs(
+  intentId: string,
+): ReadonlyArray<CreateChargeInput> {
+  return createChargeInputs.get(intentId) ?? [];
 }
 
 /** Test-only: read-only view of one charge (assertions). */

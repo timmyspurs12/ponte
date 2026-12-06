@@ -16,7 +16,7 @@ unchanged. Unrelated PRs #45, #13 and #15 were not touched.
 
 ## 1. What changed
 
-### 1.1 Forward-only migration `011_intent_creation_lifecycle.sql`
+### 1.1 Forward-only migrations `011_intent_creation_lifecycle.sql` and `012_deferred_webhook_outcome.sql`
 
 The Phase 3A.1 schema assumed a provider round-trip had already happened
 (`provider_payment_id` and `qr_payload` were `NOT NULL`, and the status
@@ -29,6 +29,13 @@ CHECK had no creation state). Intent-first creation needs the row to exist
 | Status CHECK gains `'creating'` and `'creation_unknown'` | explicit durable marker for "Phase A committed, provider outcome not persisted" and for "attempt outcome ambiguous — never blind-retried" |
 | `payment_intent_live` unique index now also covers both creation states | a concurrent duplicate request cannot open a second charge for one invoice; terminal states still drop out so D4 replacement intents keep working |
 | `idempotency_key text` + `UNIQUE (business_id, idempotency_key) WHERE NOT NULL` | a duplicate API request finds its OWN logical intent (recovery) instead of 409-ing or mints a second charge |
+
+Migration `012_deferred_webhook_outcome.sql` (independent-review correction)
+widens exactly one CHECK constraint — `provider_webhook_events_outcome_check`
+— from (`processed`,`ignored`,`reconciliation_required`) to also allow
+`'deferred'`, the recoverable webhook state described in §1.5. Forward-only:
+no row is rewritten, no grant, index, trigger or tenant-integrity object is
+touched.
 
 No tenant-integrity, uniqueness, audit or authorization constraint was
 weakened — uniqueness only grows. The privilege matrix gains UPDATE on the
@@ -45,7 +52,11 @@ transaction (`src/server/service.ts` → `createChargeIntent`):
 1. **Phase A (one short transaction):** advisory idempotency lock →
    replay check → invoice lock + validation → same-key recovery lookup →
    `INSERT payment_intents` with status `'creating'`, NULL provider facts,
-   persisted `idempotency_key` → commit. The intent UUID is the
+   persisted `idempotency_key` → commit. The intended expiry is derived
+   from the returned `created_at` (intent creation timestamp + 30 min), so
+   every retry of the same logical charge sends byte-identical creation
+   parameters — same intent UUID idempotency key, same `expiresAt`, same
+   amount and external reference. The intent UUID is the
    provider-side idempotency key. No provider call.
 2. **Phase B (outside every transaction and row lock):**
    `adapter.createCharge({ intentId, … })`. Ambiguous outcomes
@@ -74,7 +85,7 @@ Failure matrix:
 | Provider timeout, nothing created | `creation_unknown` | retry consults by key → not found → re-creates with the SAME key |
 | Provider success, response lost | `creation_unknown`, charge exists | retry consults by key → finds charge → Phase C |
 | Provider success, Phase C DB failure | `creating`, charge exists, no audit event | retry consults by key → Phase C commits → exactly one audit event |
-| Definite provider rejection | `failed` (terminal) | same key replays `PROVIDER_REJECTED`; a new attempt needs a new idempotency key (D4 replacement still possible) |
+| Definite provider rejection | `failed` (terminal) — from `creating` OR `creation_unknown` (never from a completed intent: the update also requires `provider_payment_id IS NULL`) | same key replays `PROVIDER_REJECTED` without reaching the provider again; a new attempt needs a new idempotency key (D4 replacement still possible) |
 
 ### 1.3 Two-phase webhook processing
 
@@ -90,8 +101,13 @@ Failure matrix:
    outcome → commit. Conflicting or uncertain observations become
    `reconciliation_required`, never a silent wrong write. A webhook
    arriving before Phase C persisted `provider_payment_id` cannot
-   correlate an intent and is recorded as reconciliation (the
-   idempotency-key retry completes Phase C; a redelivery then funds).
+   correlate an intent and is recorded as **`deferred`** — a
+   *recoverable* claim (§1.5): the provider's genuine retry with the SAME
+   event id may re-claim it once the idempotency-key retry completes
+   Phase C, after which it correlates and funds exactly once. Terminal
+   outcomes (`processed`, `ignored`, `reconciliation_required`) stay
+   terminal no-ops, so integrity conflicts can never be retried into a
+   funding operation.
 
 ### 1.4 Fault injection in the `fake` adapter
 
@@ -111,6 +127,63 @@ Deterministic, test-only, reset between suites:
   contract).
 - `__testOnlySetFakeCallObserver(...)` — records every external-call entry
   with the transaction depth of its async scope (the audit evidence).
+- `__testOnlyGetFakeCreateChargeInputs(intentId)` — every `createCharge`
+  attempt's INPUT for one idempotency key, in call order (recorded before
+  fault injection), so tests can prove retries send identical creation
+  parameters (§1.5 correction 4).
+
+### 1.5 Independent-review corrections (same PR)
+
+Four defects raised in review of this PR, each fixed with a regression test:
+
+1. **Same-event-ID webhook recovery (critical).** The inbox claim was
+   `ON CONFLICT DO NOTHING`, so a delivery that arrived before Phase C was
+   claimed as `reconciliation_required` and the provider's genuine retry
+   with the ORIGINAL event id was forever a duplicate — it could never
+   correlate, and the payment could never fund. Fixed with a durable
+   **`deferred`** state (migration 012): a temporarily-uncorrelatable
+   delivery is claimed `deferred` and re-claimable by the SAME event id
+   (`INSERT … ON CONFLICT DO UPDATE SET outcome=NULL, processed_at=NULL
+   WHERE outcome='deferred'`, one atomic statement so concurrent
+   deliveries serialise on the row). `processed` / `ignored` /
+   `reconciliation_required` rows remain terminal no-ops — amount and
+   reference mismatches stay fail-closed and are never auto-retried into
+   funding. Replay protection is preserved: exactly one processing window
+   per event id at a time, exactly one funding per event.
+2. **Definite rejection during uncertain-state recovery.**
+   `markIntentCreationFailed` only matched `status='creating'`, so a
+   definite `ProviderRejectedError` on a recovery re-create (intent in
+   `creation_unknown`) updated zero rows and left the uncertain state
+   stuck — a later same-key request could re-reach the provider. The
+   transition now matches `status IN ('creating','creation_unknown')` and
+   additionally requires `provider_payment_id IS NULL`, so a completed
+   intent can never become `failed`.
+3. **Recovered charge with authoritative paid status.** Phase C used to
+   persist `pending` even when the recovery consult had already read an
+   authoritative `paid` charge — silently losing the paid state until some
+   later webhook. Phase C now persists first (audit event included, invoice
+   still untouched), then applies the recovered authoritative status
+   through the SAME validated logic the webhook uses — shared
+   `chargeMatchesIntent` correlation (D5) then `classifyAndApply` (invoice
+   lock, D5 funds-available, D4/D6 guards, provider audit attribution) —
+   and re-reads the row so the stored response reflects the applied
+   status. A correlation conflict goes sticky `reconciliation_required`,
+   never a silent fund on mismatching facts.
+4. **Stable provider creation request across retries.** `plannedExpiry`
+   was recalculated with `Date.now()` per retry while the same intent UUID
+   served as the provider idempotency key — retries sent different
+   `expiresAt` values for one logical charge. The intended expiry is now
+   derived from the durable `created_at` returned by the Phase A insert
+   (creation timestamp + 30 min) for both fresh and recovery paths, so
+   every attempt sends identical parameters (verified by comparing the
+   fake's recorded `createCharge` inputs attempt-over-attempt).
+
+Restrictions for this round were honored: PR #51 was updated in place (no
+new implementation PR), no merge/deploy/Aiven/Render/production-migration
+action, no real provider API call or credential, and Phase 3A.1 /
+simulation-mode behavior, the provider-neutral adapter seam, composite
+tenant-integrity constraints, least-privilege grants and the
+transaction-boundary audit are unchanged (regression-tested below).
 
 ---
 
@@ -152,13 +225,13 @@ Local disposable PostgreSQL, full chain:
 | --- | --- |
 | `npm run lint` | pass |
 | `npx tsc --noEmit` | pass |
-| `npm run test:migrations` | pass — includes the 011 lifecycle block (Phase A shape, both creation states in the status CHECK, live-index blocking, per-business idempotency uniqueness, atomic Phase C completion with a single-writer guard) and the full 010 tenant-integrity matrix |
-| `npm run test:backend` | **440 tests / 417 pass / 0 fail / 23 skip** (Phase 3A.1 baseline was 432/409/0/23; +8 new Phase 3A.2 tests) |
+| `npm run test:migrations` | pass — includes the 011 lifecycle block (Phase A shape, both creation states in the status CHECK, live-index blocking, per-business idempotency uniqueness, atomic Phase C completion with a single-writer guard), the 012 outcome-vocabulary block (`deferred` accepted, unknown outcome words still rejected by `provider_webhook_events_outcome_check`), and the full 010 tenant-integrity matrix |
+| `npm run test:backend` | **447 tests / 424 pass / 0 fail / 23 skip** (Phase 3A.1 baseline was 432/409/0/23; contract suite grew 36 → 43) |
 | `npm run build` | pass |
 | Playwright (`PONTE_BROWSER_FALLBACK=1 npm test`) | **25 passed** |
 
 New/changed contract tests (`tests-backend/payments-contract.test.ts`, suite
-now 36/36):
+now 43/43):
 
 1. duplicate charge-creation requests collapse onto one charge (same key →
    identical response, one intent, one provider charge, one audit event;
@@ -176,11 +249,34 @@ now 36/36):
    intact; retry with the original key completes with exactly one audit
    event.
 6. transaction-boundary audit (section 2).
-7. webhook arriving before Phase C persists the provider id → recorded as
-   `reconciliation_required` with zero invoice/intent state change; after
-   key recovery, redelivery funds exactly once.
-8. delayed out-of-order observation after funding → `processed` with no
-   regression (paid intent stays paid, invoice stays Funded, one payment).
+7. **same event id delivered before Phase C** → claimed `deferred` with
+   zero invoice/intent state change; Phase C completes through the
+   ORIGINAL idempotency key; THE EXACT SAME event (same id, same provider
+   identity) is redelivered → re-claims, correlates and funds exactly once
+   (one payment, one `invoice.Funded`, one `payment_intent.created`); a
+   further redelivery of the same id is a terminal `duplicate` no-op.
+8. **concurrent delivery of one event** → exactly one `processed` and one
+   `duplicate`, one payment, one funding event.
+9. **already-processed event redelivered** → `duplicate`, state unchanged.
+10. **permanent amount mismatch** → `reconciliation_required` + sticky
+    intent reconciliation; redelivery of the SAME event id stays a
+    terminal no-op — never auto-retried into funding.
+11. **definite rejection on the initial attempt** → intent `failed`,
+    same key replays `PROVIDER_REJECTED` without another logical intent,
+    a new key still creates (D4).
+12. **recovery re-create rejection** (timeout → consult confirms not
+    found → re-create rejected) → `creation_unknown` moves to `failed`
+    (the zero-row-update regression), same key never reaches the provider
+    again, a new key still works.
+13. **recovery of an already-`paid` charge** → Phase C persists first,
+    then the authoritative paid status is applied through the validated
+    funding path (intent `paid`, invoice `Funded`, provider audit
+    attribution, one payment; same-key replay stays one payment).
+14. **identical creation parameters across retries** → the initial and
+    recovery `createCharge` inputs are deep-equal and `expiresAt` equals
+    the durable `created_at` + 30 min.
+15. delayed out-of-order observation after funding → `processed` with no
+    regression (paid intent stays paid, invoice stays Funded, one payment).
 
 Existing coverage retained: forged webhook (401, zero writes), duplicate
 webhook delivery, provider-outage fetch (503, zero writes — now with no
@@ -202,7 +298,7 @@ gates (D7), simulation-mode regression tests — all unchanged and green.
    needs the selected provider's account, request-id/event-id evidence and
    the §8 blockers cleared. Real-sandbox suites stay manual/opt-in.
 3. **USDG / FX partner integration (D9)** — outstanding.
-4. **Deployment blockers (§8)** — production migration (migrations 010 and
-   011 have only ever touched disposable local/CI databases; the shared
+4. **Deployment blockers (§8)** — production migration (migrations 010,
+   011 and 012 have only ever touched disposable local/CI databases; the shared
    Aiven and production databases are NOT migrated), Render/Aiven changes
    and production payment activation all remain blocked.

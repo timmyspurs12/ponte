@@ -404,6 +404,22 @@ async function main() {
     await db.query("BEGIN");
     await db.query(await migration("011_intent_creation_lifecycle"));
     await db.query("COMMIT");
+    // 012 widens one CHECK (webhook outcome vocabulary): applied raw here so
+    // the recoverable 'deferred' state can be driven directly.
+    await db.query("BEGIN");
+    await db.query(await migration("012_deferred_webhook_outcome"));
+    await db.query("COMMIT");
+    await db.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,outcome) VALUES('fake',$1,'charge.paid','{}'::jsonb,'deferred')",
+      [randomUUID()],
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,outcome) VALUES('fake',$1,'charge.paid','{}'::jsonb,'bogus_outcome')",
+        [randomUUID()],
+      ),
+      /provider_webhook_events_outcome_check/,
+    );
 
     // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
     // these statements reach the constraints and triggers themselves rather
@@ -1269,6 +1285,7 @@ async function main() {
           "009_dek_wrapping_revisions",
           "010_payment_provider_sandbox",
           "011_intent_creation_lifecycle",
+          "012_deferred_webhook_outcome",
         ],
       );
 

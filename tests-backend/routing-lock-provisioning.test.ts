@@ -200,6 +200,7 @@ describe("routing lock migration and provisioning", {
           "009_dek_wrapping_revisions",
           "010_payment_provider_sandbox",
           "011_intent_creation_lifecycle",
+          "012_deferred_webhook_outcome",
         ]);
 
         // Both lock functions exist with the approved security properties.

@@ -438,10 +438,15 @@ export const lockPaymentIntent = (db: PoolClient, values: unknown[]) =>
 // intent. The provider-side idempotency key is the intent id itself.
 // ---------------------------------------------------------------------------
 
-/** Phase A: durable intent marker before any provider contact. */
+/**
+ * Phase A: durable intent marker before any provider contact. Returns
+ * `created_at` — the deterministic basis of the intended expiry, so every
+ * retry of the same logical charge sends IDENTICAL creation parameters
+ * (same intent UUID idempotency key, same expiresAt) to the provider.
+ */
 export const insertCreatingPaymentIntent = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,$4,$5,$6,'creating',$7)",
+    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,$4,$5,$6,'creating',$7) RETURNING created_at",
     values,
   );
 
@@ -466,10 +471,16 @@ export const markIntentCreationUnknown = (db: PoolClient, values: unknown[]) =>
     values,
   );
 
-/** Phase B outcome: definite provider rejection — terminal, D4 replacement OK. */
+/**
+ * Phase B outcome: definite provider rejection — terminal, D4 replacement
+ * OK. Eligible from EITHER pre-completion state: the fresh `creating`
+ * attempt, and a recovery re-create after `creation_unknown` where the
+ * provider consult confirmed no charge exists. Completed intents
+ * (`provider_payment_id IS NOT NULL`) can never become failed.
+ */
 export const markIntentCreationFailed = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "UPDATE payment_intents SET status='failed' WHERE id=$1 AND status='creating'",
+    "UPDATE payment_intents SET status='failed' WHERE id=$1 AND status IN ('creating','creation_unknown') AND provider_payment_id IS NULL",
     values,
   );
 
@@ -506,12 +517,25 @@ export const updatePaymentIntentStatus = (db: PoolClient, values: unknown[]) =>
   );
 
 /**
- * Claim one webhook delivery. `ON CONFLICT DO NOTHING` is the replay guard:
- * rowCount 0 means the event id was already claimed (duplicate delivery).
+ * Claim one webhook delivery — the replay guard, now with a recoverable
+ * state (review correction, migration 012):
+ *
+ *  - fresh event id → INSERT (rowCount 1) claims it;
+ *  - conflicting row with outcome `deferred` → atomic re-claim
+ *    (`DO UPDATE` resetting outcome/processed_at) so the provider's genuine
+ *    retry with the SAME event id may reprocess a temporarily
+ *    uncorrelatable delivery once its intent completes (rowCount 1);
+ *  - conflicting row `processed` / `ignored` / `reconciliation_required`
+ *    (or any non-deferred state) → DO NOTHING (rowCount 0): terminal
+ *    outcomes stay terminal no-ops, so integrity conflicts can never be
+ *    retried into a funding operation.
+ *
+ * The claim/reset is one statement, so concurrent same-event deliveries
+ * serialise on the row lock: exactly one reprocessing window at a time.
  */
 export const insertWebhookEvent = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES($1,$2,$3,$4) ON CONFLICT (provider,event_id) DO NOTHING",
+    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES($1,$2,$3,$4) ON CONFLICT (provider,event_id) DO UPDATE SET outcome=NULL,processed_at=NULL WHERE provider_webhook_events.outcome='deferred'",
     values,
   );
 

@@ -23,6 +23,7 @@ import { mapEvidenceError } from "./evidence/error-boundary";
 import { resolveEvidencePreparationDependencies } from "./evidence/production-routing-config";
 import { invoiceEvidenceStatus } from "./evidence/status";
 import { paymentsMode } from "./payments/mode";
+import { chargeMatchesIntent, classifyAndApply } from "./payments/webhook";
 import {
   ChargeNotFoundError,
   ProviderConfigError,
@@ -610,8 +611,9 @@ async function createChargeIntent(
     // backstop, this pre-check gives the documented 409 code.
     if (live.rowCount) fail(409, "LIVE_INTENT_EXISTS");
     const intentId = randomUUID();
+    let createdAt: Date;
     try {
-      await repository.insertCreatingPaymentIntent(db, [
+      const inserted = await repository.insertCreatingPaymentIntent(db, [
         intentId,
         ctx.business,
         invoiceId,
@@ -620,12 +622,13 @@ async function createChargeIntent(
         invoice.fundingMinor,
         key,
       ]);
+      createdAt = inserted.rows[0].created_at as Date;
     } catch (error) {
       if ((error as { code?: string }).code === "23505")
         fail(409, "LIVE_INTENT_EXISTS");
       throw error;
     }
-    return { kind: "created" as const, intentId, invoice };
+    return { kind: "created" as const, intentId, invoice, createdAt };
   });
 
   if (phaseA.kind === "replay") return phaseA.response;
@@ -650,7 +653,16 @@ async function createChargeIntent(
 
   const intentId = phaseA.kind === "recover" ? phaseA.intent.id : phaseA.intentId;
   const invoice = phaseA.invoice;
-  const plannedExpiry = new Date(Date.now() + 30 * 60000).toISOString();
+  // The intended expiry is a deterministic function of the DURABLE intent
+  // creation timestamp (Phase A), never of the current clock: every retry
+  // of the same logical charge sends identical creation parameters
+  // (same intent UUID idempotency key, same expiresAt, same amount and
+  // external reference) to the provider.
+  const intentCreatedAt =
+    phaseA.kind === "recover" ? phaseA.intent.created_at : phaseA.createdAt;
+  const plannedExpiry = new Date(
+    new Date(intentCreatedAt).getTime() + 30 * 60000,
+  ).toISOString();
 
   // ---- Phase B: the provider call — outside every transaction/lock ----
   let providerResult: CreateChargeResult | null = null;
@@ -721,13 +733,12 @@ async function createChargeIntent(
       providerExpiresAt,
       providerStatus,
     ]);
-    const rows = await repository.findPaymentIntentById(db, [intentId]);
-    const row: IntentRow | null = rows.rowCount
+    let rows = await repository.findPaymentIntentById(db, [intentId]);
+    let row: IntentRow | null = rows.rowCount
       ? (rows.rows[0] as IntentRow)
       : null;
     if (row === null || row.provider_payment_id === null)
       fail(500, "CHARGE_CREATION_STATE_INVALID");
-    const response = chargeResponseFromRow(row as IntentRow);
     if (completed.rowCount) {
       // Audit event for the charge request (D3): a human operator asked for
       // it, so the actor is the session user — never a fabricated provider
@@ -752,7 +763,36 @@ async function createChargeIntent(
         current.status,
         current.status,
       ]);
+      // Recovery may re-read an ALREADY-AUTHORITATIVE charge (e.g. paid
+      // before Phase C ran). Persist Phase C first (above), then apply the
+      // recovered status through the SAME validated logic the webhook uses:
+      // correlation (D5) → classifyAndApply (invoice lock, adjustment guard,
+      // funds-available rules, D4/D6 branches). A correlation conflict goes
+      // sticky reconciliation — never a silent fund on mismatching facts.
+      if (reconciled && reconciled.classification.normalized !== "pending") {
+        if (!chargeMatchesIntent(row as IntentRow, reconciled)) {
+          await repository.updatePaymentIntentStatus(db, [
+            intentId,
+            "reconciliation_required",
+            reconciled.providerStatus,
+            (row as IntentRow).paid_at,
+          ]);
+        } else {
+          await classifyAndApply(db, {
+            provider: adapter.id,
+            providerPaymentId: (row as IntentRow).provider_payment_id!,
+            intent: row as IntentRow,
+            charge: reconciled,
+          });
+        }
+        // Re-read so the stored response reflects the applied status.
+        rows = await repository.findPaymentIntentById(db, [intentId]);
+        row = rows.rowCount ? (rows.rows[0] as IntentRow) : null;
+        if (row === null || row.provider_payment_id === null)
+          fail(500, "CHARGE_CREATION_STATE_INVALID");
+      }
     }
+    const response = chargeResponseFromRow(row as IntentRow);
     // Race-tolerant: a concurrent recovery may have stored the equivalent
     // response already — same key, same charge.
     await repository.saveIdempotencyOnce(db, [
@@ -765,15 +805,23 @@ async function createChargeIntent(
   });
 }
 
-/** `SELECT *` shape of one payment_intents row (creation flow). */
+/**
+ * `SELECT *` shape of one payment_intents row (creation flow). Structurally
+ * satisfies the webhook's `PaymentIntentRow`, so Phase C recovery can feed
+ * the shared correlation/classification logic the exact same row shape.
+ */
 interface IntentRow {
   id: string;
   business_id: string;
   invoice_id: string;
   provider: string;
   provider_payment_id: string | null;
+  external_reference: string;
+  amount_minor: string;
   qr_payload: string | null;
+  provider_status: string | null;
   provider_expires_at: Date | string | null;
+  paid_at: Date | string | null;
   status: string;
 }
 
