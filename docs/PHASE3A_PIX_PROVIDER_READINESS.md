@@ -1,22 +1,22 @@
 # PONTE Phase 3A — Real Payment Integration Readiness Assessment
 
-**Status:** assessment only — no implementation started, no PR opened, no deployment or database change made.
-**Revision 2 — 5 December 2026** (supersedes Revision 1 of the same date): provider eligibility reassessment under an eligibility-first selection rule; architecture decisions D1–D10 recorded; adapter, migration, sandbox and blocker sections updated accordingly.
-**Branch:** `arena/4aa6a003-ponte` (from `main` @ `73a93d6`).
-**Scope guardrails observed:** no real customer money, no production payment credentials, no secret requested or stored, no Render/Aiven change, no production database mutation, no PR merged or closed, no new implementation PR, all existing security controls retained, the simulation stays available for isolated development.
+**Status:** Phase 3A provider-neutral implementation is **MERGED** — Phase 3A.1 (PR #50, merge commit `e93f98a`) and the Phase 3A.2 transaction-reliability implementation (PR #51, squash commit `6218d38`) are both on `main`, with migrations `010`–`016` implemented and merged. Those migrations have been applied only to disposable local/CI databases — **the shared Aiven and production databases have NOT been migrated with migrations 010–016**. **No deployment or Render configuration change has been made for the Phase 3A.1/3A.2 payment implementation**; the current operational state of any pre-existing PONTE application/hosting deployment is not assumed or verified here. What remains OPEN is provider-side, not code: provider eligibility and selection (**D1**), provider outreach (**P4**) and selection approval (**P6**), the real-provider sandbox acceptance run (§7 Phase 3A.2 criteria), and USDG/FX (**D9**). This document is a readiness assessment — it is not a provider approval and not a deployment authorization.
+**Revision 3 — 6 December 2026** (supersedes Revision 2 of 5 December 2026): post-merge reconciliation against `main` after PR #51 — opening status, branch/stage information and outdated implementation claims in §1, §5, §6, §7, §9 and §10 corrected against the merged source code. The provider research (§2, §3), the recorded decisions D1–D10 (§4) and the verified/assumed/blocked distinctions are unchanged; no eligibility finding has been converted into an approval.
+**Branch/merge state:** PR #51 was merged to `main` as squash commit `6218d3840da68d8b4a451322c519455ae7370f19` (6 December 2026); this revision reconciles the document against `main` @ `6218d38`. The working branch `arena/4aa6a003-ponte` carries only this documentation update.
+**Scope guardrails observed:** no real customer money, no production payment credentials, no secret requested or stored, no Render/Aiven change, no production database mutation (migrations touch only disposable local/CI databases), no security control removed, the simulation stays available for isolated development; PRs #45, #13 and #15 untouched; PRs #50 and #51 were merged to `main` by maintainer approval — no other PR merged or closed, and this update is documentation-only.
 
 Every claim below is tagged **[V]** verified in this repository or in provider documentation/terms fetched during this assessment, **[A]** assumed, or **[B]** blocked (cannot be resolved from here; needs your decision, provider support, or a later phase).
 
 ---
 
-## 1. Source-grounded architecture assessment (unchanged from Revision 1)
+## 1. Source-grounded architecture assessment (Revision 1 baseline; implementation claims reconciled with `main` in Revision 3)
 
 ### 1.1 Request path and API surface
 
 - One catch-all route handler, `src/app/api/v1/[...path]/route.ts`, forwards to `execute(request, parts)` in `src/server/service.ts`. Success/error envelopes, `Cache-Control: no-store`, request IDs, and status mapping live there. **[V]**
 - Every request — read or write — passes through `authenticate()` (`src/server/auth.ts`) which resolves a `Context { business, user, role, authMode, isPublicDemo }` from a verified session and a fresh active-membership read. The browser never supplies tenant, role, or user IDs. **[V]**
 - Mutations additionally require: `admin|operator` role (viewers 403), `sameOrigin()` check (`src/server/security.ts`), `Content-Type: application/json`, a body ≤ 16 KiB, and a valid `Idempotency-Key` (8–128, `[\w-]+`). **[V]**
-- There is **no webhook route of any kind** today. `docs/API.md` states it explicitly: *"There is no public PSP webhook, actual payment initiation or chain execution."* **[V]**
+- **Webhook route (a gap in Revision 1, now closed):** `POST /api/webhooks/pix/[provider]` exists **outside** `/api/v1` — no session auth, adapter signature verification over the raw bytes, fail-closed mode/registry/config gates before the body is read, a 64 KiB streaming cap, and exactly-200-after-persistence with a retryable 503 for committed `deferred` claims. Only the registered `fake` adapter can resolve (`resolvePixAdapter()` throws `ProviderConfigError` for anything else, and refuses `fake` itself under `NODE_ENV=production`). Note: `docs/API.md` still carries its legacy sentence *"There is no public PSP webhook…"* (written for the Phase 1 `/api/v1` surface) — that sentence is now stale and is outside this document's edit scope. **[V]**
 
 ### 1.2 Invoice lifecycle and the current simulated Pix confirmation
 
@@ -33,7 +33,7 @@ Simulated Pix confirmation flow, end to end: **[V]**
 2. `POST /invoices/:id/payments` with body `{}` — the **browser-facing "Simulate Pix payment received" button** (`src/components/invoice-detail.tsx`). It inserts one `payments` row with `provider='simulation'`, `provider_reference = SIM-<uuid>` (globally unique), the exact invoice `funding_minor`, and `received_at=now()`, then transitions the invoice to `Funded` and appends `invoice.Funded` correlated to the payment UUID.
 3. From `Funded`, quotes/routing/settlement proceed exactly as documented in `docs/API.md`.
 
-**Critical property for this phase:** today any authenticated operator/browser call to `POST /invoices/:id/payments` marks the invoice paid. That is correct for a simulation and unacceptable for a provider-backed invoice — under **D7** this endpoint is rejected server-side for *all* invoices whenever sandbox mode is active, and its UI control is disabled (§5.4). **[V]**
+**Critical property for this phase:** in simulation mode any authenticated operator/browser call to `POST /invoices/:id/payments` marks the invoice paid — correct for a simulation, unacceptable for a provider-backed invoice. **D7 is now implemented:** whenever the mode is not `simulation`, the endpoint fails closed server-side with 409 `SIMULATION_DISABLED` (409 `PAYMENTS_OFF` when `off`) for *all* invoices, and the UI control is disabled unless the mode is `simulation` (Playwright `tests/payments-mode.spec.ts`). **[V]**
 
 ### 1.3 Persistence model relevant to payments
 
@@ -41,42 +41,44 @@ From `migrations/001_foundation.sql` + `002_audit_metadata.sql`: **[V]**
 
 | Table | Constraint that matters for a real provider |
 | --- | --- |
-| `payments` | `invoice_id UNIQUE` (**exactly one payment ever per invoice**), `provider CHECK (provider='simulation')`, `provider_reference UNIQUE`, `status CHECK (status='Confirmed')`, `funding_currency CHECK (='BRL')`, composite FK `(business_id, invoice_id) → invoices` |
-| `payment_events` | append-only (`BEFORE UPDATE OR DELETE` trigger raises), `actor_id uuid NOT NULL REFERENCES users` (**no system/provider actor possible today — D3 changes this**), correlation to invoice |
+| `payments` | `invoice_id UNIQUE` (**exactly one payment ever per invoice**), `provider CHECK IN ('simulation','fake')` (widened by migration 010; the whitelist grows only by reviewed migration), `provider_reference UNIQUE`, `status CHECK (status='Confirmed')` (deliberately unchanged — money state lives on `payment_intents` + the adjustment ledger), `funding_currency CHECK (='BRL')`, composite FK `(business_id, invoice_id) → invoices`, plus `UNIQUE (business_id, invoice_id, id)` (010, FK target for adjustments) |
+| `payment_events` | append-only (`BEFORE UPDATE OR DELETE` trigger raises), **D3 implemented (010):** `actor_kind CHECK IN ('user','system','provider')` with `actor_id` **nullable** under the `event_actor_combination_valid` conditional constraint (user → FK to `users`; system/provider → `actor_ref` only — **no fake user is ever inserted**), correlation to invoice |
 | `idempotency` | PK `(business_id, key)`, exact raw-body SHA-256 fingerprint, committed response replay |
 | `quotes` | `source CHECK (='simulation-fixed-525')`, `simulated CHECK (simulated = true)` — quotes are simulation-only by schema |
 | `settlements` | `transaction_hash CHECK IS NULL`, `simulated` implied by API response (`simulated: true` is server-added) |
 | `rate_limits` | per `business:user` fixed DB minute, 120 hits |
 
-There is **no** table for: a pending provider charge (QR code state), raw provider webhook events, provider-side IDs, expiry timestamps, refunds/disputes, or reconciliation state. **[V]**
+**Revision 1 gap, now closed (migrations 010–016, merged):** the model above is extended by `payment_intents` (pending charge/QR/expiry/idempotency/reconciliation state, incl. `creating`/`creation_unknown` and `planned_expires_at`), `provider_webhook_events` (the raw-event inbox with `(provider, event_id)` replay defense, the `deferred` state and the normalized `provider_payment_id`), and `payment_adjustments` (the refund/dispute ledger with composite tenant-integrity FKs and dual observation identity). **[V]**
 
 ### 1.4 Idempotency and replay protection today
 
 - Client mutations: transaction-scoped `pg_advisory_xact_lock(hashtextextended(business:key))` → fingerprint compare → replay committed response or 409 `IDEMPOTENCY_CONFLICT`. Concurrent duplicates serialize; the invoice row lock + unique constraints make double-funding impossible (tested in `tests-backend/foundation.test.ts`). **[V]**
-- This mechanism keys on a **client-supplied header**. A provider webhook has no such header; webhook replay protection needs its own durable key (§5.5). **[V]**
+- This mechanism keys on a **client-supplied header**. A provider webhook has no such header; it needed its own durable key — implemented as the `(provider, event_id)` primary key on `provider_webhook_events`, with the identity-consistent deferred re-claim and the append-only payload trigger (§5.3, §5.9). **[V]**
 
 ### 1.5 Authentication, tenant isolation, authorization
 
 - Production: Auth.js v5 GitHub OAuth, fail-closed `503 AUTH_NOT_CONFIGURED`, immutable `external_identities` mapping, per-request active-membership re-read, narrow bootstrap policy, public-demo tenant read-only. Local: `PONTE_DEV_*` bearer/cookie only, disabled in production. **[V]**
 - Tenant isolation is application-level predicates + composite FKs (RLS explicitly not claimed); cross-tenant reads are 404. Least-privilege role separation exists (`ponte_migrator` / `ponte_owner` / app identity; the app identity has column-level grants that make some writes unreachable). **[V]**
-- A webhook endpoint cannot use any of this: it has no session. It must be a **separate route with its own authenticity proof** (§5), and it must still land every write inside tenant-scoped transactions. **[V]**
+- A webhook endpoint cannot use any of this: it has no session. It is therefore a **separate route with its own authenticity proof** (`POST /api/webhooks/pix/[provider]`, adapter signature over raw bytes — §5.3), and every write it performs lands inside a tenant-scoped transaction, including the processing-transaction tenant invariant on authenticated operator recovery (§5.9). **[V]**
 
 ### 1.6 Migrations and deployment configuration
 
-- Forward-only versioned SQL under `migrations/` (001–009), applied by an advisory-locked runner; `npm run test:migrations` proves non-destructive upgrades and event-immutability after backfill. No automatic migration at request time. **[V]**
-- Deployment posture: Stage A Render runbook (Frankfurt, paid plans, manual steps) and a zero-cost Render Free + Neon path via `workflow_dispatch`; Aiven direct mode exists behind `PONTE_DATABASE_POOLING=aiven-direct` with CA pinning. Production auth fails closed. **Nothing is deployed by this assessment.** **[V]**
+- Forward-only versioned SQL under `migrations/` (001–016), applied by an advisory-locked runner; `npm run test:migrations` proves non-destructive upgrades and event-immutability after backfill. Migrations `010`–`016` (the Phase 3A payment schema) are implemented and merged to `main` via PRs #50 and #51; they have been applied only to disposable local/CI databases — **the shared Aiven and production databases have NOT been migrated**. No automatic migration at request time. **[V]**
+- Deployment posture: Stage A Render runbook (Frankfurt, paid plans, manual steps) and a zero-cost Render Free + Neon path via `workflow_dispatch`; Aiven direct mode exists behind `PONTE_DATABASE_POOLING=aiven-direct` with CA pinning. Production auth fails closed. **No deployment or Render configuration change has been made for the Phase 3A.1/3A.2 payment implementation, and migrations 010–016 have not been applied to shared Aiven or production databases** (repository/assessment-verifiable); the current operational state of any pre-existing PONTE hosting deployment is not assumed without verification. **[V for the repository-verifiable part; hosting state unverified]**
 - CI: PostgreSQL 18 service, backend tests on real PG, Playwright, lint/typecheck/build. **[V]**
 
-### 1.7 Gap list for a real integration
+### 1.7 Gap list for a real integration (Revision 1 baseline — all addressed by the merged implementation)
 
-1. `payments.provider`/`status` CHECKs hard-code the simulation. **[V]**
-2. One-payment-per-invoice + `status='Confirmed'` cannot represent *pending charge → paid / expired / failed / refunded / disputed*. **[V]**
-3. No durable record of a created provider charge (external ID, QR payload, expiry) before money arrives. **[V]**
-4. No raw-event inbox → no webhook replay defense. **[V]**
-5. `payment_events.actor_id NOT NULL → users` cannot attribute provider/system events without a fake user — **D3 forbids a fake user; schema must change**. **[V]**
-6. All `/api/v1` routes assume session auth + `Idempotency-Key` + same-origin; a webhook fits none of them. **[V]**
-7. `POST /invoices/:id/payments` lets the browser mark an invoice paid — rejected in sandbox mode under D7. **[V]**
-8. The TS `Payment` interface types `simulated: true` as a literal, and `service.ts` stamps `simulated: true` on every event payload; provider-backed records need provenance, not a forced literal. **[V]**
+The eight gaps below motivated Phase 3A.1/3A.2; each is now closed on `main` (status in parentheses): **[V]**
+
+1. `payments.provider`/`status` CHECKs hard-code the simulation. *(closed: migration 010 widens `payments.provider` to `IN ('simulation','fake')`; `payments.status` stays `='Confirmed'` by design — money state lives on `payment_intents` plus the adjustment ledger.)*
+2. One-payment-per-invoice + `status='Confirmed'` cannot represent *pending charge → paid / expired / failed / refunded / disputed*. *(closed: `payment_intents` carries the full lifecycle vocabulary including `creating`/`creation_unknown`; the invoice state machine is untouched per D7.)*
+3. No durable record of a created provider charge (external ID, QR payload, expiry) before money arrives. *(closed: `payment_intents` persists `provider_payment_id`, `qr_payload`, `provider_expires_at`, `planned_expires_at` and the API `idempotency_key`.)*
+4. No raw-event inbox → no webhook replay defense. *(closed: `provider_webhook_events` with `(provider, event_id)` PK, append-only trigger, the `deferred` state (012) and the normalized `provider_payment_id` (015); the deferred re-claim requires the full normalized identity to match.)*
+5. `payment_events.actor_id NOT NULL → users` cannot attribute provider/system events without a fake user — **D3 forbids a fake user; schema must change**. *(closed: D3 implemented in 010 — `actor_kind` CHECK, nullable `actor_id`, conditional constraint; no webhook path inserts into `users`.)*
+6. All `/api/v1` routes assume session auth + `Idempotency-Key` + same-origin; a webhook fits none of them. *(closed: the webhook lives at `POST /api/webhooks/pix/[provider]` outside `/api/v1`, with its own signature authenticity proof.)*
+7. `POST /invoices/:id/payments` lets the browser mark an invoice paid — rejected in sandbox mode under D7. *(closed: implemented — 409 `SIMULATION_DISABLED` server-side whenever mode ≠ `simulation`, UI control disabled unless `simulation`, Playwright-covered.)*
+8. The TS `Payment` interface types `simulated: true` as a literal, and `service.ts` stamps `simulated: true` on every event payload; provider-backed records need provenance, not a forced literal. *(closed: `Payment.simulated` is `boolean` with an optional `provider` field; the API stamps `simulated: true` only for `provider='simulation'` rows.)*
 
 ---
 
@@ -196,7 +198,7 @@ Recorded as decided. These are not pending; implementation must conform to them.
 
 ## 5. Updated adapter and webhook architecture
 
-All design below conforms to D1–D10. Server-only modules; no client import; `server-only` enforced. No code exists yet — this is the spec implementation must follow.
+All design below conforms to D1–D10. Server-only modules; no client import; `server-only` enforced. **This design is IMPLEMENTED on `main`** (merged via PRs #50 and #51) and is retained as the design of record; where the original single-transaction sketches were superseded during implementation, the text now describes the implemented flow and points to §5.9 for detail.
 
 ### 5.1 Provider-neutral adapter boundary
 
@@ -271,6 +273,8 @@ interface PixProviderAdapter {
 // VerifiedWebhookEvent = { eventId, providerPaymentId, eventType, receivedAt }
 ```
 
+*Implemented-interface note (Revision 3):* the shipped interface in `src/server/payments/provider.ts` matches this sketch and additionally carries `findChargeByIdempotencyKey(intentId)` (the §5.9 phase-B recovery consult), optional `knownWebhookEventTypes` (unknown types → outcome `ignored`, zero state change), and `AuthoritativeCharge.providerPaymentId` — the identity that authoritative correlation compares against the expected and persisted ids (§5.9).
+
 Boundary rules:
 
 1. **Only `fetchCharge`-verified `paid` funds an invoice (D5).** The webhook/poll payload says *which* charge changed; the re-fetch supplies *whether/how much/funds available*. Amount, currency (BRL only), `externalReference`→invoice/tenant binding, and classification all come from the re-fetch.
@@ -278,26 +282,35 @@ Boundary rules:
 3. Credentials are server-only env vars (`PONTE_PIX_PROVIDER`, `PONTE_PIX_API_KEY`, `PONTE_PIX_WEBHOOK_TOKEN`, …), fail closed when missing in sandbox mode (mirroring `AUTH_NOT_CONFIGURED`), never `NEXT_PUBLIC_*`, never logged. **No secret is requested here.**
 4. Adapters are additive (D10): selecting a provider later means adding one adapter module + its status-classification table + its contract-test fixtures — not reshaping tables or routes.
 
-### 5.2 Creating a charge for an invoice
+### 5.2 Creating a charge for an invoice (implemented — three-phase, §5.9)
 
 ```
 Operator ──POST /api/v1/invoices/:id/charges──▶ service
-   1. authenticate() + role/origin/idempotency (unchanged)
-   2. lock invoice FOR UPDATE; require status = "Pending payment"
-   3. require sandbox mode ON and no live intent (partial unique index, §6)
-   4. adapter.createCharge({ amountMinor = funding_minor,
-                             externalReference = "<business>:<invoice>" })
-   5. INSERT payment_intents(... provider_payment_id UNIQUE ...)
-   6. append payment_events kind = "payment_intent.created",
-      actor_kind = "user" — the authenticated operator asked for the
-      charge (ratified in review: never fabricate a system identity for a
-      valid human actor; provider attribution is reserved for
-      provider-originated events such as invoice.Funded)
-   7. return { chargeId, qrPayload, qrImageBase64, expiresAt } → UI renders QR
+   0. authenticate() + role/origin/idempotency (unchanged); mode must be
+      sandbox (else 409 CHARGES_DISABLED)
+   Phase A (tx): advisory idempotency lock → replay check → invoice lock
+      FOR UPDATE; require "Pending payment" + no live intent (partial
+      unique index incl. creating/creation_unknown, §6) → INSERT
+      payment_intents(status 'creating', NULL provider facts, persisted
+      idempotency_key, planned_expires_at from clock_timestamp()) →
+      commit. NO provider call inside the transaction.
+   Phase B (no tx): adapter.createCharge({ intentId, … }) — the intent
+      UUID IS the provider-side idempotency key. Timeout/lost response →
+      'creation_unknown' (tiny follow-up tx); definite rejection →
+      terminal 'failed'.
+   Phase C (tx): atomic completion behind the status guard persists
+      provider_payment_id / QR payload / expiry + the
+      payment_intent.created audit event (actor_kind = "user" — the
+      authenticated operator asked for the charge; provider attribution
+      is reserved for provider-originated events). If the recovery
+      consult already read an authoritative charge, it is applied
+      through the §5.9 observation pipeline (D6 sync → classify/fund).
+   return { providerPaymentId, qrPayload, expiresAt } → UI renders QR
 ```
 
-- Failure at step 4 leaves the invoice untouched (`Pending payment`, no intent). **[design]**
-- **D4:** an expired/failed intent never touches invoice state; the partial unique index excludes terminal-dead intents so a **replacement intent** can be created while the invoice stays `Pending payment`. **[design]**
+- Failure before Phase C leaves the invoice untouched (`Pending payment`). **[implemented]**
+- **D4:** an expired/failed intent never touches invoice state; the partial unique index excludes terminal-dead intents so a **replacement intent** can be created while the invoice stays `Pending payment`. **[implemented]**
+- Duplicate/concurrent requests: the same API idempotency key collapses onto the same logical intent (recovery instead of a second charge); a different key hits `LIVE_INTENT_EXISTS` (the loser never reaches the provider, so no orphan charge exists). **[implemented]**
 
 ### 5.3 Webhook flow (new route, outside `/api/v1`)
 
@@ -309,20 +322,31 @@ Operator ──POST /api/v1/invoices/:id/charges──▶ service
 provider ──▶ 0. mode/registry/config gates  ── fail ──▶ 409/404/503, zero writes, body never read
              1. read raw body incrementally (64 KiB cumulative, cancel on overflow → 413, zero writes)
              2. adapter.verifyWebhook(raw, headers)  ── fail ──▶ 401, zero writes
-             3. INSERT provider_webhook_events(provider, event_id, payload, …)
-                  ON CONFLICT DO NOTHING
-                  ── duplicate ──▶ 200 {duplicate:true}          (replay safe)
-             4. adapter.fetchCharge(providerPaymentId)  ── provider down ──▶ 500 → provider retries
-             5. resolve intent by provider_payment_id (tenant-scoped);
-                  missing → 200 + reconciliation_required flag (no storm)
+Phase 1 (no tx):
+             3. adapter.fetchCharge(providerPaymentId) BEFORE any transaction
+                  provider down ──▶ 503, zero writes (no claim attempted)
+                  unknown charge ──▶ tiny claim transaction: inbox row +
+                      reconciliation_required (200, no retry storm)
+Phase 2 (one tx):
+             4. inbox claim: fresh INSERT, or the ATOMIC re-claim of a
+                  `deferred` row ONLY when the full normalized identity
+                  matches (event_type + provider_payment_id, NULL-safe);
+                  terminal row or identity conflict ──▶ `duplicate` 200
+                  no-op (original row, identity and stored payload untouched)
+             5. lock the intent by provider_payment_id (serialises same-charge
+                  deliveries; operator recovery re-checks the locked row's
+                  business before any correlation — §5.9)
              6. validate re-fetched facts:
                   amountMinor === intent.amount === invoice.funding_minor
                   currency === BRL (schema-enforced)
                   externalReference === "<business>:<invoice>"
+                  AND charge.providerPaymentId === expected + persisted id
                   ── mismatch ──▶ 200 + reconciliation_required, NO state change, alert
              7. classification = adapter.classifyStatus(raw status)   (D5)
                   fundable && fundsAvailable && all matches →
                       one transaction, invoice locked FOR UPDATE:
+                        D6 adjustment sync FIRST (payment_adjustments rows +
+                          provider-attributed payment_events mirrors)
                         INSERT payments(provider, provider_reference, …)
                         invoice Pending payment → Funded
                         append payment_events "invoice.Funded"
@@ -337,7 +361,13 @@ provider ──▶ 0. mode/registry/config gates  ── fail ──▶ 409/404/
                   "unknown" → reconciliation_required, no state change    (D5)
                   already paid + this event → idempotent no-op
              8. UPDATE provider_webhook_events SET processed_at, outcome
-             9. COMMIT ──▶ exactly HTTP 200 AFTER persistence
+             9. COMMIT ──▶ exactly HTTP 200 AFTER persistence; a committed
+                  `deferred` claim is answered with retryable HTTP 503 +
+                  Retry-After (never a 200 — a 200 would tell the provider
+                  the delivery succeeded and it may never retry), and the
+                  authenticated D8 operator endpoint
+                  (GET/POST /api/v1/payments/webhooks/deferred) recovers
+                  it when the provider does not
 ```
 
 - **Out-of-order events** are harmless: every handler re-fetches and only applies forward transitions; a stale `PAYMENT_CREATED` after `RECEIVED` re-reads `paid` and no-ops. **[design]**
@@ -347,14 +377,14 @@ provider ──▶ 0. mode/registry/config gates  ── fail ──▶ 409/404/
 
 Single server-only switch `PONTE_PAYMENTS_MODE = off | simulation | sandbox` (default `simulation`):
 
-- **`simulation` — unchanged, byte-for-byte.** The simulated button, `POST /invoices/:id/payments`, `SIM-` records, all existing tests: identical behavior. **[design]**
-- **`sandbox` — all simulated confirmations rejected server-side:** `POST /invoices/:id/payments` returns 409 (`SIMULATION_DISABLED`) for **every** invoice, not only those with intents; the UI control is disabled/hidden (not merely ignored); charge creation + webhook route enabled. **[design]**
-- `off`: charges/webhooks disabled, reads only.
+- **`simulation` — unchanged, byte-for-byte.** The simulated button, `POST /invoices/:id/payments`, `SIM-` records, all existing tests: identical behavior. **[implemented]**
+- **`sandbox` — all simulated confirmations rejected server-side:** `POST /invoices/:id/payments` returns 409 (`SIMULATION_DISABLED`) for **every** invoice, not only those with intents; the UI control is disabled unless the mode is `simulation`; charge creation + webhook route enabled. **[implemented]**
+- `off`: charges/webhooks disabled, reads only. An unrecognised `PONTE_PAYMENTS_MODE` value fails closed as 503 `PAYMENTS_MODE_INVALID`. **[implemented]**
 - Production deployment of `sandbox` mode is a separate approval gate (§8).
 
 ### 5.5 Confirmation-only-from-verified-events invariant
 
-The single write that sets `invoices.status='Funded'` for a provider-backed invoice lives in the webhook/poll transaction above (step 7). Contract tests prove:
+The single write that sets `invoices.status='Funded'` for a provider-backed invoice lives in the verified webhook transaction above (§5.3, phase 2). These invariants are implemented and contract-tested on `main` (suite green in CI):
 
 - `POST /invoices/:id/payments` cannot fund anything in sandbox mode (D7);
 - forged webhook (bad token/signature) writes nothing;
@@ -368,7 +398,7 @@ The single write that sets `invoices.status='Funded'` for a provider-backed invo
 
 - Refund/dispute events **never change `invoices.status`** and never write a fabricated reversal identifier or chain effect (settlements' `transaction_hash` stays NULL; no invented blockchain state).
 - They write to the **refund/dispute record layer** (`payment_adjustments`, §6) plus the intent's money-state column. **The adjustment ledger and the `provider_webhook_events` inbox are the authoritative refund/dispute records.** Each adjustment row that is actually inserted is additionally mirrored, in the same transaction, into `payment_events` with `actor_kind='provider'` (D3, correlation = the adjustment id, previous/new state = the unchanged invoice state) so refunds and disputes are visible in the business activity history; replayed observations write neither a row nor an event.
-- **Adjustment identity (review correction):** each refund/dispute carries its OWN provider reference (refund id / dispute id) — never the payment reference. Every webhook delivery appends one row per adjustment observation, replay-guarded by `UNIQUE (provider, provider_reference, kind, provider_event_id)` behind the inbox's `(provider, event_id)` claim. Successive observations of the same adjustment from different deliveries (a refund growing 200 → 500, a dispute reopened after resolution) therefore persist as their own append-only rows instead of colliding, and multiple disputes on one payment are independent threads.
+- **Adjustment identity (review correction):** each refund/dispute carries its OWN provider reference (refund id / dispute id) — never the payment reference. Every webhook delivery appends one row per adjustment observation, replay-guarded by `UNIQUE NULLS NOT DISTINCT (provider, provider_reference, kind, provider_event_id, provider_observation_id)` (migration 013 — event-sourced rows key on the event id, recovery-sourced rows on the deterministic observation id) behind the inbox's `(provider, event_id)` claim. Successive observations of the same adjustment from different deliveries (a refund growing 200 → 500, a dispute reopened after resolution) therefore persist as their own append-only rows instead of colliding, and multiple disputes on one payment are independent threads.
 - **Routing guard:** before any `Funded → Routing` transition (and inside routing orchestration preflight), the service reads the **latest row per (reference, kind) thread** under the invoice row lock the webhook also takes: any pending/completed refund or open dispute → 409 `FUNDS_UNAVAILABLE`. The guard also fails closed when adjustment state is ambiguous — an intent in a money state (`refunded`/`partially_refunded`/`disputed`) or flagged `reconciliation_required` blocks regardless of rows. Resolving a dispute unblocks **its own thread only**. Settlement of an already-Routing invoice when a refund lands is a **reconciliation case**, handled manually under D8 — never an automatic state change.
 - Which provider events set `disputed` (Woovi `OPENPIX:DISPUTE_*`, MED flows, Asaas chargeback events) is adapter-specific classification, unit-tested.
 
@@ -377,8 +407,8 @@ The single write that sets `invoices.status='Funded'` for a provider-backed invo
 Some candidate products are poll-first (Woovi eFX today). The architecture therefore treats webhooks as **one notification input, never the sole path**:
 
 1. **Webhook** (when the adapter supports it) → fast confirmation, same verification pipeline.
-2. **Operator-controlled reconciliation (D8):** a read-only-then-transactional command (CLI script or admin-only endpoint invoked manually — no scheduler, no paid cron) that scans open intents past a threshold, calls `fetchCharge`, and runs the identical step-7 logic. This is the recovery path for missed webhooks and the *primary* path for poll-only providers.
-3. **Optional lightweight poll** while a user has the QR screen open (client asks server; server calls `fetchCharge` at a bounded rate) — convenience only, still verified server-side.
+2. **Operator-controlled reconciliation (D8) — implemented:** the authenticated, tenant-scoped **D8 deferred-webhook recovery endpoint** (`GET`/`POST /api/v1/payments/webhooks/deferred`; session + non-viewer + same-origin + stream-bounded body only) reprocesses deferred inbox rows through the identical verified pipeline, and same-key charge-creation recovery (consult → Phase C completion → observation application) recovers ambiguous creates. There is deliberately **no** scheduler and no paid cron; a generic background intent scanner does not exist. For a future poll-only provider the same read-only-then-transactional command (CLI script or admin endpoint, invoked manually) remains the designed primary path — not implemented, and not needed for the `fake` adapter.
+3. **Optional lightweight poll while a user has the QR screen open (client asks server; server calls `fetchCharge` at a bounded rate) — NOT IMPLEMENTED.** This is a design note only: the merged code contains no client-side QR-screen polling feature (no such endpoint call or timer exists in `src/`). It is a possible future convenience, still verified server-side, and must not be read as part of the delivered functionality.
 
 ### 5.8 Audit actor model (D3)
 
@@ -390,11 +420,11 @@ Three distinct actor kinds, no fake humans:
 | `system` | NULL | PONTE-internal automated actions (expiry bookkeeping, reconciliation runs — attributed to the command, not a person) |
 | `provider` | NULL | Provider-originated events; the provider identity + provider event id live in the event payload/correlation fields |
 
-Existing rows backfill as `user`. The append-only trigger is untouched. See §6 for the exact schema shape (pending approval, §10).
+Existing rows backfill as `user`. The append-only trigger is untouched. See §6 for the exact schema shape (approved as P2 and implemented in migration 010).
 
 ### 5.9 External-call transaction boundaries — Phase 3A.2 gate
 
-**Status: IMPLEMENTED on the Phase 3A.2 PR** — the three-phase creation flow, the pre-transaction webhook fetch, a fault-injecting `fake` adapter and the transaction-boundary audit are in place and contract-tested (evidence: `docs/PHASE3A2_TRANSACTION_RELIABILITY.md`). Phase 3A.1 shipped two boundaries that would have been **blocking defects** against a real provider API; both are now fixed:
+**Status: IMPLEMENTED and MERGED to `main` via PR #51 (squash commit `6218d38`)** — the three-phase creation flow, the pre-transaction webhook fetch, a fault-injecting `fake` adapter and the transaction-boundary audit are in place and contract-tested (evidence: `docs/PHASE3A2_TRANSACTION_RELIABILITY.md`). Phase 3A.1 shipped two boundaries that would have been **blocking defects** against a real provider API; both are now fixed:
 
 1. ~~Charge creation called the adapter from inside the database transaction~~ — `POST /invoices/:id/charges` now runs the §5.9 three-phase flow: no invoice lock and no transaction is held across `createCharge`.
 2. ~~Webhook processing performed the authoritative re-fetch inside the transaction~~ — `fetchCharge` now runs BEFORE any transaction opens; an outage is a clean 503 with zero writes, and drift between fetch and commit surfaces as `reconciliation_required`, never as a silent wrong write.
@@ -416,13 +446,15 @@ Existing rows backfill as `user`. The append-only trigger is untouched. See §6 
 
 **Final tenant-isolation and provider-contract review (same PR, five further corrections):** (1) operator recovery is now tenant-isolated as a PROCESSING-TRANSACTION invariant — no completed Phase C association fails closed 404 before any provider read, recovery carries `expectedBusinessId` into the shared pipeline, and the LOCKED intent's business is re-checked before correlation/adjustment/funding (a throw rolls the deferred re-claim back, so the inbox outcome never changes on a missing/mismatched association; the public webhook path is unchanged); (2) the operator recovery body is **stream-bounded to 16 KiB** (declared Content-Length rejected up front, oversized streams cancelled mid-read, malformed JSON → 400 — no transaction, no provider call for rejected requests); (3) the inbox persists the **adapter-normalized `provider_payment_id`** (migration 015, trigger-immutable, backfilled) so discovery and recovery never reparse raw payload JSON with provider-specific field names — proven end-to-end with a nested raw payload carrying no top-level identity fields; (4) authoritative correlation requires `charge.providerPaymentId` to equal BOTH the expected identity and the locked intent's persisted `provider_payment_id` on the webhook path and Phase C recovery — any mismatch fails closed to `reconciliation_required` (no funding, no adjustment association, no duplicate payment); (5) adjustment guard ordering uses the actual insert instant (`payment_adjustments.created_at` default → `clock_timestamp()`, migration 016) — a delayed transaction can no longer be ordered before a later inserter. **Provider-issued observation timestamps/versions do not exist on the adapter interface (`AuthoritativeRefund`/`AuthoritativeDispute` carry none)** — provider-ordered observations remain a MANDATORY provider-sandbox and production-readiness gate; no production ordering claim is made without it. Evidence: `docs/PHASE3A2_TRANSACTION_RELIABILITY.md` §1.7.
 
-**Gate:** the §5.9 code precondition for Phase 3A.2 real-provider work is **satisfied on this PR** (implemented, fault-injection tested, audited). `resolvePixAdapter()` still fails closed for every non-`fake` adapter until provider selection (D1/P6) is resolved and a real adapter is separately reviewed; no real adapter, credential or network payment operation exists here.
+**Deferred-event identity consistency (merged with PR #51):** the deferred re-claim in `insertWebhookEvent()` requires the FULL normalized identity — outcome `deferred` AND persisted `event_type` AND persisted `provider_payment_id` (NULL-safe `IS NOT DISTINCT FROM`) — so a delivery reusing an event id with a different payment id or event type fails closed as a `duplicate` no-op before intent lock, correlation, adjustment insertion or funding, preserving the original row's identity and its stored JSONB `payload` value (asserted by `deepStrictEqual`). Evidence: `docs/PHASE3A2_TRANSACTION_RELIABILITY.md` §1.8.
+
+**Gate:** the §5.9 code precondition for Phase 3A.2 real-provider work is **satisfied and merged to `main` @ `6218d38`** (implemented, fault-injection tested, audited). `resolvePixAdapter()` still fails closed for every non-`fake` adapter until provider selection (D1/P6) is resolved and a real adapter is separately reviewed; no real adapter, credential or network payment operation exists in this repository.
 
 ---
 
 ## 6. Database migration implications
 
-**Status:** `010_payment_provider_sandbox.sql` was **merged to `main` in PR #50** (merge commit `e93f98a`, post-merge CI green); the Phase 3A.2 PR adds `011_intent_creation_lifecycle.sql`, `012_deferred_webhook_outcome.sql`, `013_adjustment_observation_identity.sql`, `014_planned_intent_expiry.sql`, `015_webhook_provider_payment_id.sql` and `016_adjustment_observation_ordering.sql` (all unmerged, forward-only). All are versioned, non-destructive, runner-compatible, explicit grants. They have been applied only to disposable local/CI databases — **the shared Aiven and production databases have NOT been migrated** (this repository contains no record of any shared-DB application, and no production migration happens without the §8 blockers clearing). The items below describe the migrations as actually implemented (earlier draft shapes that drifted — e.g. `refunded_minor`/`disputed` columns — are corrected here; money state lives in `payment_intents.status` plus the adjustment ledger).
+**Status:** **migrations `010`–`016` are implemented and merged to `main`.** `010_payment_provider_sandbox.sql` merged in PR #50 (merge commit `e93f98a`, post-merge CI green); `011_intent_creation_lifecycle.sql`, `012_deferred_webhook_outcome.sql`, `013_adjustment_observation_identity.sql`, `014_planned_intent_expiry.sql`, `015_webhook_provider_payment_id.sql` and `016_adjustment_observation_ordering.sql` merged in PR #51 (squash commit `6218d38`, post-merge CI green). All are versioned, forward-only, non-destructive, runner-compatible, explicit grants. They have been applied only to disposable local/CI databases — **the shared Aiven and production databases have NOT been migrated** (this repository contains no record of any shared-DB application, and no production migration happens without the §8 blockers clearing). The items below describe the migrations as actually implemented (earlier draft shapes that drifted — e.g. `refunded_minor`/`disputed` columns — are corrected here; money state lives in `payment_intents.status` plus the adjustment ledger).
 
 1. **`payment_intents` (new, provider-neutral — D10):**
    `id uuid PK`, `business_id`, `invoice_id`, `provider text`, `provider_payment_id text`,
@@ -440,7 +472,7 @@ Existing rows backfill as `user`. The append-only trigger is untouched. See §6 
 2. **`provider_webhook_events` (new, provider-neutral — D10):**
    `provider text`, `event_id text`, `event_type text`, `payload jsonb`, `received_at`, `processed_at timestamptz NULL`, `outcome text`,
    `PRIMARY KEY (provider, event_id)`, append-only trigger (same pattern as `payment_events`).
-   **Phase 3A.2 addition (migration 012):** the `outcome` CHECK widens to include the recoverable `'deferred'` state (temporarily-uncorrelatable deliveries stay re-claimable by the same event id; `processed`/`ignored`/`reconciliation_required` remain terminal). Forward-only: one CHECK constraint, no row rewrites, no grant/index/trigger change.
+   **Phase 3A.2 additions:** migration 012 widens the `outcome` CHECK to include the recoverable `'deferred'` state (temporarily-uncorrelatable deliveries stay re-claimable by the same event id — and only when the full normalized identity matches; `processed`/`ignored`/`reconciliation_required` remain terminal). Migration 015 adds the normalized `provider_payment_id text` column (written at INSERT, backfilled once, immutability trigger extended via `CREATE OR REPLACE` on the same function) so discovery and operator recovery never reparse raw payload JSON. Forward-only: one CHECK + one nullable column, no row rewrites beyond the one-shot backfill, no grant change.
 
 **Phase 3A.2 addition (migration 013, `payment_adjustments`):** `provider_event_id` becomes nullable (the webhook-event FK is unchanged and still enforced when set) and a new `provider_observation_id text` carries explicit recovery-observation identities (`recovery:<intent>:<state-hash>`) — never fabricated event ids; a CHECK enforces exactly one identity and `UNIQUE NULLS NOT DISTINCT (provider, provider_reference, kind, provider_event_id, provider_observation_id)` preserves at-most-once replay per observation (equivalent to the previous unique key for event-sourced rows).
 
@@ -462,8 +494,11 @@ Existing rows backfill as `user`. The append-only trigger is untouched. See §6 
    `id uuid PK`, `business_id`, `invoice_id`, `intent_id`, `payment_id` (nullable — legal before funding),
    `provider`, `kind CHECK IN ('refund','dispute')`, status paired with kind
    (`pending|completed|failed` / `open|resolved`), `amount_minor`, `provider_reference`
-   (the adjustment's OWN refund/dispute id), `provider_event_id`, `created_at`;
-   `UNIQUE (provider, provider_reference, kind, provider_event_id)` replay guard;
+   (the adjustment's OWN refund/dispute id), `provider_event_id`, `provider_observation_id`
+   (migration 013 — exactly one of the two identities, CHECK-enforced), `created_at`
+   (`DEFAULT clock_timestamp()` since migration 016 — guard ordering follows the
+   actual insert instant);
+   `UNIQUE NULLS NOT DISTINCT (provider, provider_reference, kind, provider_event_id, provider_observation_id)` replay guard;
    append-only trigger; **composite foreign keys binding every reference to its exact context:**
    - `(business_id, invoice_id) → invoices(business_id, id)`
    - `(provider, business_id, invoice_id, intent_id) → payment_intents(provider, business_id, invoice_id, id)`
@@ -472,17 +507,19 @@ Existing rows backfill as `user`. The append-only trigger is untouched. See §6 
 
    The Routing guard (§5.6) reads this table; each inserted row is mirrored transactionally into `payment_events` with a provider actor for the activity history.
 
-6. **Grants** — app identity: `INSERT/SELECT` on new tables; `UPDATE` only on `payment_intents` status columns and `provider_webhook_events.processed_at/outcome`; **no UPDATE/DELETE** on either event store. Follows the column-level least-privilege pattern of migration 007. **[design]**
+6. **Grants — as implemented** (column-level, `src/server/database-provisioning.ts`): app identity gets `SELECT, INSERT` on the new tables and `UPDATE` on exactly `payment_intents (status, provider_status, paid_at, provider_payment_id, qr_payload, provider_expires_at)` (the lifecycle + provider-fact columns Phase C legitimately writes — never id/business/invoice/amount/idempotency/planned_expires_at) and `provider_webhook_events (processed_at, outcome)`; **no UPDATE/DELETE** on `payment_events`, `provider_webhook_events` payload/identity columns, or `payment_adjustments` (append-only triggers enforce). Follows the column-level least-privilege pattern of migration 007. **[implemented]**
 
 7. **Explicitly *not* changed:** `invoices.status` CHECK/state machine (reuse `Pending payment → Funded`), `idempotency`, `rate_limits`, quote/settlement simulation constraints, event immutability, snapshot-consistency CHECK. Simulation keeps working with zero schema friction (D7). **[design]**
 
-8. **TS model:** `Payment.simulated` becomes provenance (`simulated: boolean` or `provider` field); API keeps stamping `simulated: true` for `provider='simulation'` rows; settlement responses unchanged. **[design]**
+8. **TS model — as implemented:** `Payment.simulated` is provenance (`simulated: boolean` plus optional `provider: string`); the API stamps `simulated: true` only for `provider='simulation'` rows; settlement responses unchanged. **[implemented]**
 
 ---
 
 ## 7. Sandbox acceptance criteria
 
 ### Phase 3A.1 — seam + schema, zero network (runs before any provider exists)
+
+**Status: MET and merged** — Phase 3A.1 was executed against these criteria and merged to `main` via PR #50 (`e93f98a`), post-merge CI green. The criteria as approved:
 
 - Migration applies twice idempotently on a disposable local DB; `test:migrations` green; full `test:backend`, lint, typecheck, build, Playwright green.
 - `fake` adapter implements the §5.1 interface; contract-test suite exercises every §5.5 invariant against it (forged webhook, tampered amount, funds_pending, unknown status, duplicate delivery, expired→replacement intent, refund→routing block).
@@ -493,7 +530,9 @@ Existing rows backfill as `user`. The append-only trigger is untouched. See §6 
 
 ### Phase 3A.2 — first provider sandbox (only after D1 selection + your sandbox account)
 
-**Precondition:** the §5.9 transaction-boundary design (durable intent-first creation, provider-side idempotency, pre-transaction webhook fetch) is implemented and fault-injection tested — no provider API call inside a database transaction. **Code status: satisfied on the Phase 3A.2 PR** (see `docs/PHASE3A2_TRANSACTION_RELIABILITY.md`); the remaining preconditions are D1 provider selection, a provider sandbox account and the §8 blockers.
+**Precondition:** the §5.9 transaction-boundary design (durable intent-first creation, provider-side idempotency, pre-transaction webhook fetch) is implemented and fault-injection tested — no provider API call inside a database transaction. **Code status: satisfied and MERGED to `main` via PR #51 (`6218d38`)** (see `docs/PHASE3A2_TRANSACTION_RELIABILITY.md`).
+
+**Completed vs outstanding (do not conflate):** *completed* is all provider-neutral code — the adapter seam, the `fake` adapter, migrations 010–016, the three-phase creation flow, the signed webhook pipeline with the deferred inbox and operator recovery, the D6 ledger, the mode gate, and their local/stubbed contract, migration and Playwright suites (all green in CI). *Outstanding* is everything provider-specific: the numbered real-provider acceptance run below has **never been executed** — no real provider has been contacted, integrated or credentialed. The remaining preconditions are D1 provider selection, a provider sandbox account and the §8 blockers.
 
 End-to-end, recorded as evidence in a Phase 3A.2 doc, with request-id/event-id logs from the provider panel:
 
@@ -507,7 +546,7 @@ End-to-end, recorded as evidence in a Phase 3A.2 doc, with request-id/event-id l
 8. Provider-down window → operator reconciliation run recovers the missed event (D8).
 9. Poll-only provider variant: confirmation achieved via operator reconciliation alone, webhooks absent.
 
-Real-sandbox suites stay manual/opt-in; the stubbed equivalents run in CI.
+Real-sandbox suites stay manual/opt-in; the stubbed equivalents run in CI. **None of the nine criteria above has been run against a real provider — this entire section remains OUTSTANDING.**
 
 ---
 
@@ -534,15 +573,15 @@ All unresolved; none may be bypassed by sandbox success.
 
 **Blocked [B]:** eligibility answers from all three providers (§3); live sandbox execution (needs your account; no credential requested here); production deployment of any kind; the eventual provider choice (D1); eFX sandbox existence; Cross Border Pix API surface; USDG/FX partner choice (D9).
 
-**Current implementation status:** Phase 3A.1 is **merged to `main` via PR #50** (merge commit `e93f98a`; migration 010 with the composite tenant-integrity foreign keys, the mode gate, `fake` adapter, signed webhook pipeline, charge creation, fail-closed client gate, adjustment ledger + inbox, and the contract/Playwright suites — **P1, P2, P3, P5 and P7 approved and implemented**). The Phase 3A.2 PR (this branch) adds the §5.9 transaction-boundary implementation: migrations 011–016, durable intent-first three-phase charge creation, the pre-transaction webhook fetch (with the recoverable `deferred` inbox state, retryable 503 responses, the stream-bounded authenticated D8 operator recovery endpoint and the processing-transaction tenant invariant), recovery-time D6 adjustment synchronisation with explicit observation identities, the adapter-normalized inbox identity (migration 015), authoritative provider-payment-id correlation, `clock_timestamp()` adjustment-observation ordering (migration 016), deterministic fault injection in the `fake` adapter, the transaction-boundary audit, the seven independent-review corrections and the five final tenant-isolation/provider-contract review corrections (see `docs/PHASE3A2_TRANSACTION_RELIABILITY.md` §1.5–§1.7). Migrations have been applied only to disposable local/CI databases — **the shared Aiven and production databases have NOT been migrated**. Still unresolved: **provider selection (D1) and provider eligibility (§3 answers)**; the **real provider sandbox run (§7 Phase 3A.2 criteria)** and the **USDG/FX integration (D9)** remain outstanding, gated as documented (§7 criteria, §8 blockers).
+**Current implementation status (verified against `main` @ `6218d38`):** Phase 3A.1 is **merged to `main` via PR #50** (merge commit `e93f98a`; migration 010 with the composite tenant-integrity foreign keys, the mode gate, `fake` adapter, signed webhook pipeline, charge creation, fail-closed client gate, adjustment ledger + inbox, and the contract/Playwright suites — **P1, P2, P3, P5 and P7 approved and implemented**). The Phase 3A.2 transaction-reliability implementation is **merged to `main` via PR #51** (squash commit `6218d38`): migrations 011–016, durable intent-first three-phase charge creation, the pre-transaction webhook fetch (with the recoverable `deferred` inbox state, retryable 503 responses, the identity-consistent deferred re-claim, the stream-bounded authenticated D8 operator recovery endpoint and the processing-transaction tenant invariant), recovery-time D6 adjustment synchronisation with explicit observation identities, the adapter-normalized inbox identity (migration 015), authoritative provider-payment-id correlation, `clock_timestamp()` adjustment-observation ordering (migration 016), deterministic fault injection in the `fake` adapter, the transaction-boundary audit, and the full set of independent-review corrections (seven + five + the deferred-identity-consistency and payload-preservation corrections; see `docs/PHASE3A2_TRANSACTION_RELIABILITY.md` §1.5–§1.8). Migrations have been applied only to disposable local/CI databases — **the shared Aiven and production databases have NOT been migrated with migrations 010–016**. **No deployment or Render configuration change has been made for the Phase 3A.1/3A.2 payment implementation**; the current operational state of any pre-existing PONTE application/hosting deployment is not assumed without verification. Still unresolved (unchanged by the merges): **provider eligibility (§3 answers), provider selection (D1), provider outreach (P4) and selection approval (P6)**; the **real provider sandbox run (§7 Phase 3A.2 criteria)** and the **USDG/FX integration (D9)** remain outstanding, gated as documented (§7 criteria, §8 blockers). The completed work is provider-NEUTRAL code only — it is not, and must not be read as, provider approval or sandbox acceptance.
 
-**Not done, by instruction:** no real provider adapter, no provider credential created or requested, no network payment operations, no Aiven or Render contact or mutation, no production migration, no unrelated PR touched (PRs #45, #13 and #15 untouched; PR #50 was merged to `main` by maintainer approval before this phase), no security control removed, simulation behavior untouched.
+**Not done, by instruction:** no real provider adapter, no provider credential created or requested, no network payment operations, no Aiven or Render contact or mutation, no production migration (migrations 010–016 exist on `main` but touch only disposable local/CI databases), no unrelated PR touched (PRs #45, #13 and #15 untouched; PRs #50 and #51 were merged to `main` by maintainer approval), no security control removed, simulation behavior untouched. **No deployment or Render configuration change has been made for the Phase 3A.1/3A.2 payment implementation** (the operational state of any pre-existing PONTE hosting deployment is not assumed or verified here; hosting credentials/settings were not accessed or modified).
 
 ---
 
 ## 10. Decisions still requiring your approval
 
-**D1–D10 are recorded as decided — they are not on this list.** Status of the Phase 3A decision package (Phase 3A.1 merged to `main` in PR #50; Phase 3A.2 transaction reliability is on the current PR branch, **unmerged**):
+**D1–D10 are recorded as decided — they are not on this list.** Status of the Phase 3A decision package (both implementation phases merged to `main`: Phase 3A.1 via PR #50 `e93f98a`; Phase 3A.2 transaction reliability via PR #51 `6218d38`):
 
 | # | Decision | Status |
 | --- | --- | --- |
@@ -550,8 +589,8 @@ All unresolved; none may be bypassed by sandbox success.
 | **P2** | **Schema shape for D3's actor model:** (a) `actor_kind` CHECK column + nullable `actor_id` with a conditional constraint, or (b) a separate `principals` table. | **APPROVED as (a) and IMPLEMENTED** (010 §2; contract-tested; merged in PR #50). |
 | **P3** | **Refund/dispute storage shape for D6:** columns on `payments`/`payment_intents` vs. a dedicated `payment_adjustments` table. | **APPROVED as the dedicated `payment_adjustments` ledger and IMPLEMENTED** (010 §5, with composite tenant-integrity FKs, append-only trigger, inbox replay guard, provider-attributed activity mirror; merged in PR #50). |
 | **P4** | **Send the §3 open-question package** to Woovi (priority), Asaas, and optionally Mercado Pago — you send it; confirm recipients/edits first. | **OPEN** — no contact has been made. |
-| **P5** | **Approve the §7 sandbox acceptance criteria** as the gate for Phase 3A.2. | **APPROVED and in force** (Phase 3A.1 executed against them; the §5.9 transaction-boundary precondition is now implemented and fault-injection tested on the current PR; the real-provider sandbox run stays gated on P6/D1). |
+| **P5** | **Approve the §7 sandbox acceptance criteria** as the gate for Phase 3A.2. | **APPROVED and in force** (Phase 3A.1 executed against them and merged in PR #50; the §5.9 transaction-boundary precondition is implemented, fault-injection tested and merged in PR #51; the real-provider sandbox run itself stays gated on P6/D1 and has not been executed). |
 | **P6** | **Provider selection itself** — remains open by D1; when eligibility answers arrive, the chosen provider **and** its D5 `classifyStatus` mapping table come back for explicit approval before any provider adapter is written. | **OPEN** — provider selection and provider eligibility are unresolved. |
 | **P7** | **Webhook route/table naming** (cosmetic): `/api/webhooks/pix/[provider]`, `payment_intents`, `provider_webhook_events`. | **APPROVED as proposed and IMPLEMENTED** (merged in PR #50). |
 
-**Outstanding work items (not decision rows):** the **real provider sandbox run (§7 Phase 3A.2 criteria)** — gated on P6/D1 eligibility (the §5.9 code gate itself is now satisfied on the current PR) — and the **USDG/FX integration (D9)**, both remain outstanding. No real provider adapter, credential, or network payment operation exists in this PR.
+**Outstanding work items (not decision rows):** the **real provider sandbox run (§7 Phase 3A.2 criteria)** — gated on P6/D1 eligibility (the §5.9 code gate itself is satisfied and merged to `main` in PR #51) — and the **USDG/FX integration (D9, deferred)**, both remain outstanding. **P4 (provider outreach) and P6 (provider selection) remain OPEN until actual written provider responses are received** — no eligibility finding has been converted into an approval. No real provider adapter, credential, or network payment operation exists in this repository.
