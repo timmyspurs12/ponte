@@ -265,6 +265,30 @@ describe("migration-identity preflight", () => {
         result.applied.includes("010_payment_provider_sandbox"),
         "migration 010 must be applied",
       );
+      assert.ok(
+        result.applied.includes("011_intent_creation_lifecycle"),
+        "migration 011 must be applied",
+      );
+      assert.ok(
+        result.applied.includes("012_deferred_webhook_outcome"),
+        "migration 012 must be applied",
+      );
+      assert.ok(
+        result.applied.includes("013_adjustment_observation_identity"),
+        "migration 013 must be applied",
+      );
+      assert.ok(
+        result.applied.includes("014_planned_intent_expiry"),
+        "migration 014 must be applied",
+      );
+      assert.ok(
+        result.applied.includes("015_webhook_provider_payment_id"),
+        "migration 015 must be applied",
+      );
+      assert.ok(
+        result.applied.includes("016_adjustment_observation_ordering"),
+        "migration 016 must be applied",
+      );
     } finally {
       await pool.end().catch(() => {});
       await admin.end().catch(() => {});
@@ -508,6 +532,30 @@ describe("migration-identity preflight", () => {
       assert.ok(
         result.applied.includes("010_payment_provider_sandbox"),
         "migration 010 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("011_intent_creation_lifecycle"),
+        "migration 011 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("012_deferred_webhook_outcome"),
+        "migration 012 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("013_adjustment_observation_identity"),
+        "migration 013 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("014_planned_intent_expiry"),
+        "migration 014 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("015_webhook_provider_payment_id"),
+        "migration 015 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("016_adjustment_observation_ordering"),
+        "migration 016 must be applied by superuser",
       );
       await superPool.end().catch(() => {});
     } finally {

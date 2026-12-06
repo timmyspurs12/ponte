@@ -332,8 +332,19 @@ export const UPDATABLE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   // Phase 3A.1: the payment-intent lifecycle columns the webhook/charge
   // handlers advance, and the inbox maintenance columns. Payload, identity and
   // timestamps are deliberately absent — the inbox payload is immutable
-  // (deny_webhook_payload_mutation) and intent facts are insert-time.
-  payment_intents: ["status", "provider_status", "paid_at"],
+  // (deny_webhook_payload_mutation). Phase 3A.2 adds the provider-generated
+  // facts: migration 011 makes them nullable at insert time (intent-first
+  // creation) and Phase C UPDATEs them from the authoritative provider
+  // result — still never id, business_id, invoice_id, amount or the
+  // idempotency key.
+  payment_intents: [
+    "status",
+    "provider_status",
+    "paid_at",
+    "provider_payment_id",
+    "qr_payload",
+    "provider_expires_at",
+  ],
   provider_webhook_events: ["processed_at", "outcome"],
 };
 

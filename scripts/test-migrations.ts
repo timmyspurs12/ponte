@@ -399,11 +399,155 @@ async function main() {
     await db.query("BEGIN");
     await db.query(await migration("010_payment_provider_sandbox"));
     await db.query("COMMIT");
+    // 011 is plain DDL too (intent-first creation lifecycle): applied raw
+    // here so its states, guards and unique keys can be driven directly.
+    await db.query("BEGIN");
+    await db.query(await migration("011_intent_creation_lifecycle"));
+    await db.query("COMMIT");
+    // 012 widens one CHECK (webhook outcome vocabulary): applied raw here so
+    // the recoverable 'deferred' state can be driven directly.
+    await db.query("BEGIN");
+    await db.query(await migration("012_deferred_webhook_outcome"));
+    await db.query("COMMIT");
+    await db.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,outcome) VALUES('fake',$1,'charge.paid','{}'::jsonb,'deferred')",
+      [randomUUID()],
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,outcome) VALUES('fake',$1,'charge.paid','{}'::jsonb,'bogus_outcome')",
+        [randomUUID()],
+      ),
+      /provider_webhook_events_outcome_check/,
+    );
+    // 013/014 are plain DDL (dual adjustment observation identity +
+    // planned expiry): applied raw here; their CHECK/unique/column
+    // semantics are driven directly further below, once the payment
+    // sandbox context exists.
+    await db.query("BEGIN");
+    await db.query(await migration("013_adjustment_observation_identity"));
+    await db.query("COMMIT");
+    await db.query("BEGIN");
+    await db.query(await migration("014_planned_intent_expiry"));
+    await db.query("COMMIT");
+    // 015/016 are plain DDL too (normalized webhook provider payment id +
+    // adjustment observation default): applied raw; their semantics are
+    // asserted once the payment sandbox context exists below.
+    await db.query("BEGIN");
+    await db.query(await migration("015_webhook_provider_payment_id"));
+    await db.query("COMMIT");
+    await db.query("BEGIN");
+    await db.query(await migration("016_adjustment_observation_ordering"));
+    await db.query("COMMIT");
 
     // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
     // these statements reach the constraints and triggers themselves rather
     // than stopping at a privilege check.
     const paymentContext = await createContext(db, "payment-sandbox");
+
+    // Migration 015 semantics: the adapter-normalized provider payment id
+    // is a first-class immutable inbox column written at INSERT.
+    const webhookColumn015 = await db.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema='public' AND table_name='provider_webhook_events'
+         AND column_name='provider_payment_id'`,
+    );
+    assert.ok(
+      webhookColumn015.rowCount === 1,
+      "provider_payment_id column missing on provider_webhook_events",
+    );
+    const insertWebhook015 = await db.query(
+      `INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,provider_payment_id)
+       VALUES('fake','mig-015-1','charge.paid','{"eventId":"mig-015-1"}'::jsonb,'p15')
+       RETURNING provider_payment_id`,
+    );
+    assert.equal(
+      (insertWebhook015.rows[0] as { provider_payment_id: string })
+        .provider_payment_id,
+      "p15",
+      "provider_payment_id must be persisted at INSERT",
+    );
+    await assert.rejects(
+      db.query(
+        `UPDATE provider_webhook_events SET provider_payment_id='tampered'
+         WHERE provider='fake' AND event_id='mig-015-1'`,
+      ),
+      /Webhook events are append only/,
+      "provider_payment_id must be immutable like the payload",
+    );
+    // (No cleanup: the immutability trigger blocks DELETE by design, and
+    // each test:migrations run builds a fresh scratch database.)
+
+    // Migration 016 semantics: payment_adjustments.created_at defaults to
+    // clock_timestamp() — the ACTUAL insert instant — so a transaction
+    // that started earlier but inserted later cannot be ordered before a
+    // later inserter by findBlockingAdjustment (now() would freeze the
+    // transaction-start time and invert processing vs guard order).
+    const createdDefault016 = await db.query(
+      `SELECT column_default FROM information_schema.columns
+       WHERE table_schema='public' AND table_name='payment_adjustments'
+         AND column_name='created_at'`,
+    );
+    assert.ok(
+      String(
+        (createdDefault016.rows[0] as { column_default: string })
+          .column_default ?? "",
+      ).includes("clock_timestamp"),
+      `payment_adjustments.created_at default must be clock_timestamp; got: ${String(
+        (createdDefault016.rows[0] as { column_default: string })
+          .column_default,
+      )}`,
+    );
+
+    // Migration 013/014 semantics: recovery-sourced adjustments carry an
+    // explicit observation identity (never a fabricated event id), replay
+    // of the same observation is rejected, exactly one identity must be
+    // set, and every new intent persists planned_expires_at.
+    {
+      const obsInvoice = randomUUID();
+      await db.query(
+        "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Draft',$4)",
+        [
+          obsInvoice,
+          paymentContext.businessId,
+          `OBS-${obsInvoice}`,
+          JSON.stringify(invoiceData(obsInvoice, `OBS-${obsInvoice}`)),
+        ],
+      );
+      const obsIntent = randomUUID();
+      await db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,planned_expires_at) VALUES($1,$2,$3,'fake',$4,100,'creating',clock_timestamp() + interval '30 minutes')",
+        [obsIntent, paymentContext.businessId, obsInvoice, `${paymentContext.businessId}:${obsInvoice}`],
+      );
+      const obsRef = `obs_ref_${randomUUID()}`;
+      const obsInsert = (eventId: unknown, observationId: unknown) =>
+        db.query(
+          "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id,provider_observation_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','10',$5,$6,$7)",
+          [randomUUID(), paymentContext.businessId, obsInvoice, obsIntent, obsRef, eventId, observationId],
+        );
+      // Recovery-sourced observation: no event id, explicit observation id.
+      await obsInsert(null, `recovery:${obsIntent}:abc123`);
+      // Same observation replayed → replay protection (NULLS NOT DISTINCT unique).
+      await assert.rejects(
+        obsInsert(null, `recovery:${obsIntent}:abc123`),
+        (error: unknown) => (error as { code?: string }).code === "23505",
+      );
+      // Exactly one identity may be set — never both, never neither.
+      await assert.rejects(
+        obsInsert(randomUUID(), `recovery:${obsIntent}:other`),
+        /payment_adjustments_observation_source_check/,
+      );
+      await assert.rejects(
+        obsInsert(null, null),
+        /payment_adjustments_observation_source_check/,
+      );
+      // 014: planned expiry is persisted at the actual insertion.
+      const planned = await db.query(
+        "SELECT planned_expires_at FROM payment_intents WHERE id=$1",
+        [obsIntent],
+      );
+      assert.notEqual(planned.rows[0].planned_expires_at, null);
+    }
     // D3 actor model: user rows carry actor_id with no ref; provider/system
     // actors are ref-only. Every other combination is rejected.
     await db.query(
@@ -769,6 +913,118 @@ async function main() {
       foreignKey,
     );
     await db.query("ROLLBACK");
+
+    // ---- Migration 011: durable intent-first creation lifecycle ----
+    // Phase A shape: the intent exists BEFORE any provider fact does. It
+    // needs an invoice without a live intent yet (paymentContext.invoiceId
+    // already carries `liveIntent` from the 010 block).
+    const lifecycleInvoice = randomUUID();
+    await db.query(
+      "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Draft',$4)",
+      [
+        lifecycleInvoice,
+        paymentContext.businessId,
+        `LIFE-${lifecycleInvoice}`,
+        JSON.stringify(invoiceData(lifecycleInvoice, `LIFE-${lifecycleInvoice}`)),
+      ],
+    );
+    const creatingIntent = randomUUID();
+    const creatingKey = `key_${randomUUID()}`;
+    await db.query(
+      "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,'fake',$4,'2500001','creating',$5)",
+      [
+        creatingIntent,
+        paymentContext.businessId,
+        lifecycleInvoice,
+        `${paymentContext.businessId}:${lifecycleInvoice}`,
+        creatingKey,
+      ],
+    );
+    const creatingRow = (
+      await db.query(
+        "SELECT status,provider_payment_id,qr_payload,idempotency_key FROM payment_intents WHERE id=$1",
+        [creatingIntent],
+      )
+    ).rows[0];
+    assert.equal(creatingRow.status, "creating");
+    assert.equal(creatingRow.provider_payment_id, null);
+    assert.equal(creatingRow.qr_payload, null);
+    assert.equal(creatingRow.idempotency_key, creatingKey);
+    // The status CHECK admits both creation states and refuses anything else.
+    await db.query(
+      "UPDATE payment_intents SET status='creation_unknown' WHERE id=$1",
+      [creatingIntent],
+    );
+    await assert.rejects(
+      db.query(
+        "UPDATE payment_intents SET status='bogus' WHERE id=$1",
+        [creatingIntent],
+      ),
+      /payment_intents_status_check/,
+    );
+    // The live index now includes in-flight creation states: a second
+    // (different-key) intent for the same invoice cannot open while one is
+    // creating.
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,'fake',$4,$5,'2500001','pending','pix-fake://x')",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          lifecycleInvoice,
+          `fake_${randomUUID()}`,
+          `${paymentContext.businessId}:${lifecycleInvoice}`,
+        ],
+      ),
+      unique,
+    );
+    // The API idempotency key is unique per business: the same key can
+    // never back a second logical intent.
+    const otherInvoice = randomUUID();
+    await db.query(
+      "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Draft',$4)",
+      [
+        otherInvoice,
+        paymentContext.businessId,
+        `KEY-${otherInvoice}`,
+        JSON.stringify(invoiceData(otherInvoice, `KEY-${otherInvoice}`)),
+      ],
+    );
+    await assert.rejects(
+      db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,'fake',$4,'2500001','creating',$5)",
+        [
+          randomUUID(),
+          paymentContext.businessId,
+          otherInvoice,
+          `${paymentContext.businessId}:${otherInvoice}`,
+          creatingKey,
+        ],
+      ),
+      unique,
+    );
+    // Phase C completion is atomic: exactly one writer moves
+    // creating → pending with the provider facts; a second attempt is a
+    // no-op (rowCount 0), never a double-write.
+    const completed = await db.query(
+      "UPDATE payment_intents SET status='pending',provider_status=$2,provider_payment_id=$3,qr_payload=$4,provider_expires_at=now() WHERE id=$1 AND status IN ('creating','creation_unknown') AND provider_payment_id IS NULL",
+      [creatingIntent, "pending", `fake_${creatingIntent}`, "pix-fake://pay"],
+    );
+    assert.equal(completed.rowCount, 1);
+    const recompleted = await db.query(
+      "UPDATE payment_intents SET status='pending',provider_status='pending',provider_payment_id=$2,qr_payload='other',provider_expires_at=now() WHERE id=$1 AND status IN ('creating','creation_unknown') AND provider_payment_id IS NULL",
+      [creatingIntent, "fake_other"],
+    );
+    assert.equal(recompleted.rowCount, 0);
+    assert.equal(
+      (
+        await db.query(
+          "SELECT provider_payment_id FROM payment_intents WHERE id=$1",
+          [creatingIntent],
+        )
+      ).rows[0].provider_payment_id,
+      `fake_${creatingIntent}`,
+    );
 
     // Inbox: payload/event identity are immutable while the maintenance
     // columns (processed_at, outcome) stay updatable — step 8 of §5.3.
@@ -1151,6 +1407,12 @@ async function main() {
           "008_routing_lock_functions",
           "009_dek_wrapping_revisions",
           "010_payment_provider_sandbox",
+          "011_intent_creation_lifecycle",
+          "012_deferred_webhook_outcome",
+          "013_adjustment_observation_identity",
+          "014_planned_intent_expiry",
+          "015_webhook_provider_payment_id",
+          "016_adjustment_observation_ordering",
         ],
       );
 
