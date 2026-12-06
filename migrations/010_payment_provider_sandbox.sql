@@ -20,10 +20,15 @@
 --    payments.status deliberately stays CHECK (='Confirmed'): refund/dispute
 --    state lives in payment_adjustments (P3), so payments rows remain the
 --    immutable original funding record (no UPDATE grant exists anyway).
+--    The composite key exists so payment_adjustments can bind a payment to
+--    its EXACT tenant and invoice (FK target; invoice_id is already unique,
+--    so no duplicate row can satisfy this constraint).
 -- ---------------------------------------------------------------------------
 ALTER TABLE payments DROP CONSTRAINT payments_provider_check;
 ALTER TABLE payments ADD CONSTRAINT payments_provider_check
   CHECK (provider IN ('simulation', 'fake'));
+ALTER TABLE payments
+  ADD CONSTRAINT payments_tenant_invoice_key UNIQUE (business_id, invoice_id, id);
 
 -- ---------------------------------------------------------------------------
 -- 2) Audit actor model (D3/P2).
@@ -80,6 +85,10 @@ CREATE TABLE payment_intents (
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (provider, provider_payment_id),
+  -- FK target for payment_adjustments: binds provider AND tenant AND invoice
+  -- AND intent identity in one key, so an adjustment can never reference an
+  -- intent that belongs to another provider, business or invoice.
+  UNIQUE (provider, business_id, invoice_id, id),
   FOREIGN KEY (business_id, invoice_id) REFERENCES invoices(business_id, id)
 );
 CREATE UNIQUE INDEX payment_intent_live
@@ -135,7 +144,10 @@ CREATE TRIGGER immutable_webhook_events BEFORE UPDATE OR DELETE
 -- ---------------------------------------------------------------------------
 -- 5) payment_adjustments: refund/dispute facts, separate from invoice state
 --    (D6/P3). Append-only: every observed state of an adjustment is its own
---    immutable row; `payment_events` carries the full audit trail.
+--    immutable row. The adjustment ledger plus the provider_webhook_events
+--    inbox are the AUTHORITATIVE refund/dispute records; the webhook handler
+--    additionally mirrors each inserted row into `payment_events` with a
+--    provider actor so the business activity history shows the change.
 --    `provider_reference` is the adjustment's OWN provider identity (refund
 --    id / dispute id) — never the payment reference — so multiple disputes
 --    against one payment are independent threads and successive refund
@@ -151,13 +163,19 @@ CREATE TRIGGER immutable_webhook_events BEFORE UPDATE OR DELETE
 --    kind) thread: a completed or pending refund, or an open dispute, blocks
 --    routing; a resolved dispute stops blocking its own thread only; a
 --    money-state or reconciliation intent blocks regardless of rows.
+--    Tenant integrity: three composite FKs bind every reference to its exact
+--    context — the intent to (provider, business, invoice), the payment to
+--    (business, invoice), and the observing event to (provider, event id).
+--    A NULL payment_id is legal (an adjustment can be observed before the
+--    invoice funds); MATCH SIMPLE then skips the payment binding while the
+--    intent/invoice/event bindings still apply.
 -- ---------------------------------------------------------------------------
 CREATE TABLE payment_adjustments (
   id uuid PRIMARY KEY,
   business_id uuid NOT NULL REFERENCES businesses,
   invoice_id uuid NOT NULL,
-  intent_id uuid NOT NULL REFERENCES payment_intents,
-  payment_id uuid REFERENCES payments,
+  intent_id uuid NOT NULL,
+  payment_id uuid,
   provider text NOT NULL CHECK (provider IN ('fake')),
   kind text NOT NULL CHECK (kind IN ('refund', 'dispute')),
   status text NOT NULL CHECK (
@@ -168,7 +186,17 @@ CREATE TABLE payment_adjustments (
   provider_reference text NOT NULL,
   provider_event_id text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
-  FOREIGN KEY (business_id, invoice_id) REFERENCES invoices(business_id, id),
+  CONSTRAINT adjustment_invoice_fkey
+    FOREIGN KEY (business_id, invoice_id) REFERENCES invoices(business_id, id),
+  CONSTRAINT adjustment_intent_fkey
+    FOREIGN KEY (provider, business_id, invoice_id, intent_id)
+    REFERENCES payment_intents (provider, business_id, invoice_id, id),
+  CONSTRAINT adjustment_payment_fkey
+    FOREIGN KEY (business_id, invoice_id, payment_id)
+    REFERENCES payments (business_id, invoice_id, id),
+  CONSTRAINT adjustment_webhook_event_fkey
+    FOREIGN KEY (provider, provider_event_id)
+    REFERENCES provider_webhook_events (provider, event_id),
   UNIQUE (provider, provider_reference, kind, provider_event_id)
 );
 CREATE INDEX adjustment_invoice

@@ -288,8 +288,11 @@ Operator ──POST /api/v1/invoices/:id/charges──▶ service
    4. adapter.createCharge({ amountMinor = funding_minor,
                              externalReference = "<business>:<invoice>" })
    5. INSERT payment_intents(... provider_payment_id UNIQUE ...)
-   6. append payment_events kind = "pix.charge.created",
-      actor_kind = "provider" | "system" (D3 — never a user row)
+   6. append payment_events kind = "payment_intent.created",
+      actor_kind = "user" — the authenticated operator asked for the
+      charge (ratified in review: never fabricate a system identity for a
+      valid human actor; provider attribution is reserved for
+      provider-originated events such as invoice.Funded)
    7. return { chargeId, qrPayload, qrImageBase64, expiresAt } → UI renders QR
 ```
 
@@ -364,7 +367,7 @@ The single write that sets `invoices.status='Funded'` for a provider-backed invo
 ### 5.6 Refunds and disputes (D6)
 
 - Refund/dispute events **never change `invoices.status`** and never write a fabricated reversal identifier or chain effect (settlements' `transaction_hash` stays NULL; no invented blockchain state).
-- They write to the **refund/dispute record layer** (`payment_adjustments`, §6), plus the intent's money-state column, plus immutable `payment_events` entries attributed to the provider actor (D3).
+- They write to the **refund/dispute record layer** (`payment_adjustments`, §6) plus the intent's money-state column. **The adjustment ledger and the `provider_webhook_events` inbox are the authoritative refund/dispute records.** Each adjustment row that is actually inserted is additionally mirrored, in the same transaction, into `payment_events` with `actor_kind='provider'` (D3, correlation = the adjustment id, previous/new state = the unchanged invoice state) so refunds and disputes are visible in the business activity history; replayed observations write neither a row nor an event.
 - **Adjustment identity (review correction):** each refund/dispute carries its OWN provider reference (refund id / dispute id) — never the payment reference. Every webhook delivery appends one row per adjustment observation, replay-guarded by `UNIQUE (provider, provider_reference, kind, provider_event_id)` behind the inbox's `(provider, event_id)` claim. Successive observations of the same adjustment from different deliveries (a refund growing 200 → 500, a dispute reopened after resolution) therefore persist as their own append-only rows instead of colliding, and multiple disputes on one payment are independent threads.
 - **Routing guard:** before any `Funded → Routing` transition (and inside routing orchestration preflight), the service reads the **latest row per (reference, kind) thread** under the invoice row lock the webhook also takes: any pending/completed refund or open dispute → 409 `FUNDS_UNAVAILABLE`. The guard also fails closed when adjustment state is ambiguous — an intent in a money state (`refunded`/`partially_refunded`/`disputed`) or flagged `reconciliation_required` blocks regardless of rows. Resolving a dispute unblocks **its own thread only**. Settlement of an already-Routing invoice when a refund lands is a **reconciliation case**, handled manually under D8 — never an automatic state change.
 - Which provider events set `disputed` (Woovi `OPENPIX:DISPUTE_*`, MED flows, Asaas chargeback events) is adapter-specific classification, unit-tested.
@@ -417,7 +420,7 @@ Phase 3A.1 is safe with in-process calls, but two current boundaries would be **
 
 ## 6. Database migration implications
 
-One forward migration when implementation is approved (`010_payment_provider_sandbox.sql`), versioned, non-destructive, runner-compatible, explicit grants — **not created or applied now**. **[design]**
+**Status (current PR state):** `010_payment_provider_sandbox.sql` **exists on PR #50's branch** (`arena/4aa6a003-ponte`), versioned, non-destructive, runner-compatible, explicit grants — **unmerged**. It has been applied only to disposable local/CI databases; **the shared Aiven and production databases have NOT been migrated**, and no production migration happens without the §8 blockers clearing. The items below describe the migration as actually implemented on the branch (earlier draft shapes that drifted — e.g. `refunded_minor`/`disputed` columns — are corrected here; money state lives in `payment_intents.status` plus the adjustment ledger).
 
 1. **`payment_intents` (new, provider-neutral — D10):**
    `id uuid PK`, `business_id`, `invoice_id`, `provider text`, `provider_payment_id text`,
@@ -425,9 +428,9 @@ One forward migration when implementation is approved (`010_payment_provider_san
    `status text CHECK IN ('pending','funds_pending','paid','expired','failed','cancelled','refunded','partially_refunded','disputed','reconciliation_required')`,
    `provider_status text` (raw vocabulary for audit),
    `qr_payload text`, `provider_expires_at timestamptz`, `paid_at timestamptz`,
-   `refunded_minor bigint NOT NULL DEFAULT 0`, `disputed boolean NOT NULL DEFAULT false`,
    `created_at/updated_at` (DB-maintained trigger pattern),
    `UNIQUE(provider, provider_payment_id)`,
+   `UNIQUE(provider, business_id, invoice_id, id)` — FK target that binds provider + tenant + invoice + intent identity for `payment_adjustments`,
    `UNIQUE(business_id, invoice_id) WHERE status IN ('pending','funds_pending','paid')` — partial unique index: at most one *live-or-funding* intent per invoice; expired/failed/cancelled intents drop out so **D4 replacement intents** work,
    composite FK `(business_id, invoice_id) → invoices`.
 
@@ -435,17 +438,33 @@ One forward migration when implementation is approved (`010_payment_provider_san
    `provider text`, `event_id text`, `event_type text`, `payload jsonb`, `received_at`, `processed_at timestamptz NULL`, `outcome text`,
    `PRIMARY KEY (provider, event_id)`, append-only trigger (same pattern as `payment_events`).
 
-3. **`payment_events` actor model (D3):**
-   add `actor_kind text NOT NULL DEFAULT 'user' CHECK (actor_kind IN ('user','system','provider'))`;
-   relax `actor_id` to **nullable** with a conditional constraint `(actor_kind = 'user') = (actor_id IS NOT NULL)`; keep the existing FK to `users` (satisfied whenever non-null); backfill existing rows as `user`. The append-only trigger and all immutability tests are unchanged. *(Exact representation — conditional CHECK vs. separate principals table — is pending approval, §10.)*
+3. **`payment_events` actor model (D3) — approved as option (a) (P2) and implemented:**
+   `actor_kind text NOT NULL DEFAULT 'user' CHECK (actor_kind IN ('user','system','provider'))`;
+   `actor_id` **nullable** with the conditional constraint `event_actor_combination_valid`:
+   `(actor_kind='user' AND actor_id IS NOT NULL AND actor_ref IS NULL)
+    OR (actor_kind='system' AND actor_id IS NULL AND actor_ref IS NOT NULL AND actor_ref LIKE 'system:%')
+    OR (actor_kind='provider' AND actor_id IS NULL AND actor_ref IS NOT NULL AND actor_ref LIKE 'provider:%')`;
+   the existing FK to `users` stays (satisfied whenever non-null); existing rows default to `user`. The append-only trigger and all immutability tests are unchanged.
 
-4. **`payments` — widen, don't rewrite:**
-   `provider` CHECK → `IN ('simulation','asaas','woovi','mercadopago',…)` (whitelist grows only by reviewed migration);
-   `status` CHECK → `IN ('Confirmed','Refunded','PartiallyRefunded','Disputed')`;
-   add `refunded_minor bigint NOT NULL DEFAULT 0`, `disputed boolean NOT NULL DEFAULT false`, `provider_metadata jsonb` (nullable, bounded);
-   existing `simulation` rows untouched. *(If D6's "separately" is read strictly, refunds/disputes can instead live only on `payment_intents` + a `payment_adjustments` table; both shapes are pending approval, §10.)*
+4. **`payments` — widen, don't rewrite (as implemented):**
+   `provider` CHECK → `IN ('simulation','fake')` (whitelist grows only by reviewed migration alongside `payment_intents`);
+   add `UNIQUE (business_id, invoice_id, id)` — the FK target for `payment_adjustments.payment_id`;
+   `status` stays `CHECK (='Confirmed')` and no money-state columns are added here: refund/dispute state lives in the adjustment ledger (the original draft's `Refunded`/`PartiallyRefunded`/`Disputed` statuses and `refunded_minor`/`disputed` columns were **not** implemented; `invoices.status` is never reversed either).
+   Existing `simulation` rows untouched.
 
-5. **Refund/dispute layer (D6):** either the columns above or a small `payment_adjustments` table (`kind CHECK IN ('refund','dispute_open','dispute_resolved')`, amount, provider ref, timestamps, FK to intent/payment). The Routing guard (§5.6) reads whichever shape is approved.
+5. **Refund/dispute layer (D6) — the dedicated `payment_adjustments` table (P3), as implemented:**
+   `id uuid PK`, `business_id`, `invoice_id`, `intent_id`, `payment_id` (nullable — legal before funding),
+   `provider`, `kind CHECK IN ('refund','dispute')`, status paired with kind
+   (`pending|completed|failed` / `open|resolved`), `amount_minor`, `provider_reference`
+   (the adjustment's OWN refund/dispute id), `provider_event_id`, `created_at`;
+   `UNIQUE (provider, provider_reference, kind, provider_event_id)` replay guard;
+   append-only trigger; **composite foreign keys binding every reference to its exact context:**
+   - `(business_id, invoice_id) → invoices(business_id, id)`
+   - `(provider, business_id, invoice_id, intent_id) → payment_intents(provider, business_id, invoice_id, id)`
+   - `(business_id, invoice_id, payment_id) → payments(business_id, invoice_id, id)` (skipped while `payment_id IS NULL`)
+   - `(provider, provider_event_id) → provider_webhook_events(provider, event_id)`
+
+   The Routing guard (§5.6) reads this table; each inserted row is mirrored transactionally into `payment_events` with a provider actor for the activity history.
 
 6. **Grants** — app identity: `INSERT/SELECT` on new tables; `UPDATE` only on `payment_intents` status columns and `provider_webhook_events.processed_at/outcome`; **no UPDATE/DELETE** on either event store. Follows the column-level least-privilege pattern of migration 007. **[design]**
 
@@ -509,20 +528,24 @@ All unresolved; none may be bypassed by sandbox success.
 
 **Blocked [B]:** eligibility answers from all three providers (§3); live sandbox execution (needs your account; no credential requested here); production deployment of any kind; the eventual provider choice (D1); eFX sandbox existence; Cross Border Pix API surface; USDG/FX partner choice (D9).
 
-**Not done, by instruction:** no implementation, no migration created or applied, no database resource touched, no Render/Aiven contact, no PR merged or closed, no implementation PR opened, no credential created or requested, no security control removed, simulation untouched.
+**Current implementation status (PR #50, unmerged):** Phase 3A.1 is **implemented on the `arena/4aa6a003-ponte` branch** — migration `010_payment_provider_sandbox.sql` exists there (with the composite tenant-integrity foreign keys), the mode gate, `fake` adapter, signed webhook pipeline, charge creation, fail-closed client gate, adjustment ledger + inbox, and the contract/Playwright suites are all on the branch; **P1, P2, P3, P5 and P7 are approved and implemented**. The migration has been applied only to disposable local/CI databases — **the shared Aiven and production databases have NOT been migrated**. Still unresolved: **provider selection (D1) and provider eligibility (§3 answers)**; the **real provider sandbox (Phase 3A.2)** and the **USDG/FX integration (D9)** remain outstanding, both gated as documented (§5.9 transaction-boundary gate, §7 Phase 3A.2 criteria, §8 blockers).
+
+**Not done, by instruction:** no real provider adapter, no provider credential created or requested, no network payment operations, no Render/Aiven contact or mutation, no production migration, no PR merged or closed (PR #50 awaits human review; PRs #45, #13 and #15 untouched), no security control removed, simulation behavior untouched.
 
 ---
 
 ## 10. Decisions still requiring your approval
 
-**D1–D10 are recorded as decided — they are not on this list.** The following remain open:
+**D1–D10 are recorded as decided — they are not on this list.** Status of the Phase 3A.1 decision package (current PR state — everything below lives on PR #50's branch, **unmerged**):
 
-| # | Pending decision | Recommendation |
+| # | Decision | Status |
 | --- | --- | --- |
-| **P1** | **Start Phase 3A.1 implementation** (migration 010 + provider-neutral tables + adapter seam + `fake` adapter + contract tests + mode switch). This revision explicitly forbade code; nothing begins until you say go. | Proceed with 3A.1 only — it is provider-independent and unblocks everything else without betting on a provider. |
-| **P2** | **Schema shape for D3's actor model:** (a) `actor_kind` CHECK column + nullable `actor_id` with a conditional constraint (recommended — minimal, keeps the FK), or (b) a separate `principals`/actors table. | Option (a). |
-| **P3** | **Refund/dispute storage shape for D6:** columns on `payments`/`payment_intents` (simpler) vs. a dedicated `payment_adjustments` table (cleaner audit, more joins). | Dedicated `payment_adjustments` table — refunds are events with identity and time, not just counters. |
-| **P4** | **Send the §3 open-question package** to Woovi (priority), Asaas, and optionally Mercado Pago — you send it; confirm recipients/edits first. | Send W1–W7 and A1–A5 as drafted. |
-| **P5** | **Approve the §7 sandbox acceptance criteria** as the gate for Phase 3A.2. | Approve as written. |
-| **P6** | **Provider selection itself** — remains open by D1; when eligibility answers arrive, the chosen provider **and** its D5 `classifyStatus` mapping table come back to you for explicit approval before any provider adapter is written. | Deferred by design; no action now. |
-| **P7** | **Webhook route/table naming** (cosmetic): `/api/webhooks/pix/[provider]`, `payment_intents`, `provider_webhook_events`. | Approve as proposed, or rename during P1. |
+| **P1** | **Start Phase 3A.1 implementation** (migration 010 + provider-neutral tables + adapter seam + `fake` adapter + contract tests + mode switch). | **APPROVED and IMPLEMENTED** on the PR branch (migration 010 exists there; shared/production databases not migrated). |
+| **P2** | **Schema shape for D3's actor model:** (a) `actor_kind` CHECK column + nullable `actor_id` with a conditional constraint, or (b) a separate `principals` table. | **APPROVED as (a) and IMPLEMENTED** (010 §2; contract-tested). |
+| **P3** | **Refund/dispute storage shape for D6:** columns on `payments`/`payment_intents` vs. a dedicated `payment_adjustments` table. | **APPROVED as the dedicated `payment_adjustments` ledger and IMPLEMENTED** (010 §5, with composite tenant-integrity FKs, append-only trigger, inbox replay guard, provider-attributed activity mirror). |
+| **P4** | **Send the §3 open-question package** to Woovi (priority), Asaas, and optionally Mercado Pago — you send it; confirm recipients/edits first. | **OPEN** — no contact has been made. |
+| **P5** | **Approve the §7 sandbox acceptance criteria** as the gate for Phase 3A.2. | **APPROVED and in force** (Phase 3A.1 executed against them; Phase 3A.2 remains gated). |
+| **P6** | **Provider selection itself** — remains open by D1; when eligibility answers arrive, the chosen provider **and** its D5 `classifyStatus` mapping table come back for explicit approval before any provider adapter is written. | **OPEN** — provider selection and provider eligibility are unresolved. |
+| **P7** | **Webhook route/table naming** (cosmetic): `/api/webhooks/pix/[provider]`, `payment_intents`, `provider_webhook_events`. | **APPROVED as proposed and IMPLEMENTED** on the PR branch. |
+
+**Outstanding work items (not decision rows):** the **real provider sandbox (Phase 3A.2)** — gated on P6/D1 eligibility plus the §5.9 transaction-boundary implementation and §7 criteria — and the **USDG/FX integration (D9)**, both remain outstanding. No real provider adapter, credential, or network payment operation exists in this PR.

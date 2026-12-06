@@ -235,8 +235,15 @@ export async function processProviderWebhook(
  * colliding, and multiple disputes on one payment stay independent threads.
  * The invoice row is locked FOR UPDATE before any write, so the routing
  * guard (which reads under the same lock) serialises correctly.
+ *
+ * Audit: the adjustment ledger + webhook inbox are the authoritative
+ * records; each row actually inserted is additionally mirrored into
+ * `payment_events` with a provider actor (D3) in the SAME transaction, so
+ * the business activity history shows refunds/disputes (previous/new state
+ * are the unchanged invoice state — adjustments never move invoices).
  * Returns `reconciliation_required` only for the defensive missing-invoice
- * case; inserts are idempotent per (provider, reference, kind, event).
+ * case; inserts are idempotent per (provider, reference, kind, event), and
+ * the mirror event follows the row only on a real insert.
  */
 async function syncAdjustments(
   db: PoolClient,
@@ -251,39 +258,67 @@ async function syncAdjustments(
     true,
   );
   if (!invoiceRows.rowCount) return "reconciliation_required";
+  const invoice = invoiceRows.rows[0].data as Invoice;
   const paymentRows = await repository.findPaymentIdForInvoice(db, [
     intent.business_id,
     intent.invoice_id,
   ]);
   const paymentId = paymentRows.rows[0]?.id ?? null;
-  for (const refund of charge.refunds)
-    await repository.insertPaymentAdjustment(db, [
-      randomUUID(),
+  const record = async (
+    kind: "refund" | "dispute",
+    status: string,
+    amountMinor: string,
+    reference: string,
+  ) => {
+    const adjustmentId = randomUUID();
+    const inserted = await repository.insertPaymentAdjustment(db, [
+      adjustmentId,
       intent.business_id,
       intent.invoice_id,
       intent.id,
       paymentId,
       provider,
+      kind,
+      status,
+      amountMinor,
+      reference,
+      eventId,
+    ]);
+    if (!inserted.rowCount) return; // replayed observation: row + event both once
+    // Provider-attributed activity mirror (D3): actor is the provider, the
+    // correlation is the adjustment row, and the invoice state is unchanged.
+    await repository.appendEvent(
+      db,
+      [
+        randomUUID(),
+        intent.business_id,
+        intent.invoice_id,
+        null,
+        adjustmentId,
+        `payment.${kind}`,
+        JSON.stringify({
+          status: invoice.status,
+          provider,
+          providerReference: reference,
+          adjustmentStatus: status,
+          amountMinor,
+          providerEventId: eventId,
+        }),
+        invoice.status,
+        invoice.status,
+      ],
+      { kind: "provider", ref: `provider:${provider}` },
+    );
+  };
+  for (const refund of charge.refunds)
+    await record(
       "refund",
       refund.status,
       refund.amountMinor,
       refund.id,
-      eventId,
-    ]);
+    );
   for (const dispute of charge.disputes)
-    await repository.insertPaymentAdjustment(db, [
-      randomUUID(),
-      intent.business_id,
-      intent.invoice_id,
-      intent.id,
-      paymentId,
-      provider,
-      "dispute",
-      dispute.status,
-      String(intent.amount_minor),
-      dispute.id,
-      eventId,
-    ]);
+    await record("dispute", dispute.status, String(intent.amount_minor), dispute.id);
 }
 
 /**

@@ -6,6 +6,7 @@ import type { Invoice } from "../src/lib/models";
 import { findBlockingAdjustment, pool } from "../src/server/repository";
 import { execute, ApiError } from "../src/server/service";
 import { fixtures } from "./helpers/fixtures";
+import { adminPool } from "./helpers/database-identities";
 import {
   __testOnlyResetFakeProvider,
   __testOnlySetFakeChargeState,
@@ -202,7 +203,7 @@ async function invoiceEventRows(invoiceId: string, kind: string) {
 
 async function adjustmentRows(invoiceId: string) {
   const result = await pool.query<Record<string, any>>(
-    "SELECT kind,status,amount_minor,provider_reference FROM payment_adjustments WHERE business_id=$1 AND invoice_id=$2 ORDER BY created_at,id",
+    "SELECT id,kind,status,amount_minor,provider_reference,payment_id FROM payment_adjustments WHERE business_id=$1 AND invoice_id=$2 ORDER BY created_at,id",
     [business, invoiceId],
   );
   return result.rows;
@@ -682,6 +683,18 @@ test("refund adjustments block routing until operator reconciliation (D6)", asyn
   assert.notEqual(adjustments[0].provider_reference, charge.providerPaymentId);
   // Refunds never reverse invoice state (D6).
   assert.equal(await invoiceStatus(invoice.id), "Funded");
+  // The mirror event is visible in the business activity history, attributed
+  // to the provider, with the unchanged invoice state.
+  const refundActivity = (
+    (await apiRequest("activity", "")) as Array<Record<string, any>>
+  ).find(
+    (row) => row.kind === "payment.refund" && row.invoice_id === invoice.id,
+  );
+  assert.ok(refundActivity, "refund activity event missing");
+  assert.equal(refundActivity.actor_kind, "provider");
+  assert.equal(refundActivity.actor_ref, "provider:fake");
+  assert.equal(refundActivity.new_state, "Funded");
+  assert.equal(refundActivity.correlation_id, adjustments[0].id);
   assert.equal((await intentRow(charge.id)).status, "refunded");
   assert.equal((await paymentRows(invoice.id)).length, 1);
 
@@ -968,6 +981,249 @@ test("duplicate delivery of a refund event creates no duplicate adjustment (D6)"
   assert.equal(adjustments[0].provider_reference, refundRef);
 });
 
+test("refund observed before funding: NULL payment_id and a provider activity event (D6)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  const refundRef = `fake_refund_${charge.providerPaymentId}`;
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "partially_refunded",
+    refunds: [{ id: refundRef, amountMinor: "100", status: "completed" }],
+  });
+  const result = await deliver({
+    eventId: randomUUID(),
+    providerPaymentId: charge.providerPaymentId,
+    eventType: "charge.refunded",
+  });
+  assert.equal(result.body.data.outcome, "processed");
+
+  // The lifecycle permits an adjustment before funding: there is no payment
+  // row yet, so payment_id stays NULL while every other binding holds.
+  const adjustments = await adjustmentRows(invoice.id);
+  assert.equal(adjustments.length, 1);
+  assert.equal(adjustments[0].payment_id, null);
+  assert.equal(String(adjustments[0].amount_minor), "100");
+  assert.equal(adjustments[0].provider_reference, refundRef);
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await intentRow(charge.id)).status, "partially_refunded");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+
+  // The transactional mirror event shows up in the business activity
+  // history with the provider as actor and the unchanged invoice state.
+  const mirror = (
+    (await apiRequest("activity", "")) as Array<Record<string, any>>
+  ).find(
+    (row) => row.kind === "payment.refund" && row.invoice_id === invoice.id,
+  );
+  assert.ok(mirror, "refund activity event missing");
+  assert.equal(mirror.actor_kind, "provider");
+  assert.equal(mirror.actor_ref, "provider:fake");
+  assert.equal(mirror.previous_state, "Pending payment");
+  assert.equal(mirror.new_state, "Pending payment");
+  assert.equal(mirror.correlation_id, adjustments[0].id);
+});
+
+test("adjustment composite foreign keys reject every cross-context reference", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  const foreignKey = (error: unknown) =>
+    (error as { code?: string }).code === "23503";
+  const adjustmentSql =
+    "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,$5,'fake','refund','completed','100',$6,$7)";
+  const intentSql =
+    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,provider_payment_id,external_reference,amount_minor,status,qr_payload) VALUES($1,$2,$3,$4,$5,$6,'2500001',$7,$8)";
+  const sharedEvent = `evt-${randomUUID()}`;
+  await fixtures(
+    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.refunded',$2)",
+    [sharedEvent, JSON.stringify({ eventId: sharedEvent })],
+  );
+  const ref = (tag: string) => `fake_refund_${tag}_${randomUUID()}`;
+  const attempt = (
+    intentId: unknown,
+    paymentId: unknown,
+    reference: string,
+    eventId: string,
+  ) =>
+    fixtures(adjustmentSql, [
+      randomUUID(),
+      business,
+      invoice.id,
+      intentId,
+      paymentId,
+      reference,
+      eventId,
+    ]);
+
+  // (1) Tenant A adjustment referencing Tenant B's payment intent.
+  const other = randomUUID();
+  await fixtures("INSERT INTO businesses(id,name) VALUES($1,$2)", [
+    other,
+    `FK tenant ${other}`,
+  ]);
+  const foreignInvoice = randomUUID();
+  const foreignData = {
+    id: foreignInvoice,
+    reference: `FK-${foreignInvoice}`,
+    status: "Draft",
+    fundingMinor: "2500001",
+    amount: 25000.01,
+    supplier: "FK supplier",
+    wallet: `0x${"c".repeat(40)}`,
+    fundingCurrency: "BRL",
+    settlementCurrency: "USDG",
+    due: "2027-12-20",
+    description: "FK fixture invoice",
+  };
+  await fixtures(
+    "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Draft',$4)",
+    [foreignInvoice, other, foreignData.reference, JSON.stringify(foreignData)],
+  );
+  const foreignIntent = randomUUID();
+  await fixtures(intentSql, [
+    foreignIntent,
+    other,
+    foreignInvoice,
+    "fake",
+    `fake_${foreignIntent}`,
+    `${other}:${foreignInvoice}`,
+    "pending",
+    "pix-fake://pay/fk-foreign",
+  ]);
+  await assert.rejects(
+    attempt(foreignIntent, null, ref("tenant"), sharedEvent),
+    foreignKey,
+  );
+
+  // (2) Invoice A adjustment referencing an intent for invoice B in the
+  // same tenant.
+  const sibling = randomUUID();
+  const siblingData = {
+    id: sibling,
+    reference: `FK-${sibling}`,
+    status: "Draft",
+    fundingMinor: "2500001",
+    amount: 25000.01,
+    supplier: "FK sibling supplier",
+    wallet: `0x${"d".repeat(40)}`,
+    fundingCurrency: "BRL",
+    settlementCurrency: "USDG",
+    due: "2027-12-20",
+    description: "FK sibling invoice",
+  };
+  await fixtures(
+    "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Draft',$4)",
+    [sibling, business, siblingData.reference, JSON.stringify(siblingData)],
+  );
+  const siblingIntent = randomUUID();
+  await fixtures(intentSql, [
+    siblingIntent,
+    business,
+    sibling,
+    "fake",
+    `fake_${siblingIntent}`,
+    `${business}:${sibling}`,
+    "pending",
+    "pix-fake://pay/fk-sibling",
+  ]);
+  await assert.rejects(
+    attempt(siblingIntent, null, ref("invoice"), sharedEvent),
+    foreignKey,
+  );
+
+  // (3) Adjustment referencing a payment that belongs to another invoice.
+  const siblingPayment = randomUUID();
+  await fixtures(
+    "INSERT INTO payments(id,business_id,invoice_id,provider,provider_reference,funding_minor) VALUES($1,$2,$3,'simulation',$4,'2500001')",
+    [siblingPayment, business, sibling, `SIM-${randomUUID()}`],
+  );
+  await assert.rejects(
+    attempt(charge.id, siblingPayment, ref("payment"), sharedEvent),
+    foreignKey,
+  );
+
+  // (4) Adjustment citing an inbox event that does not exist for its
+  // provider (the event id is scoped per provider by the composite FK).
+  await assert.rejects(
+    attempt(charge.id, null, ref("missing-event"), `evt-${randomUUID()}`),
+    foreignKey,
+  );
+
+  // (5) Provider A adjustment referencing a Provider B intent. The whitelist
+  // only admits `fake`, so the foreign-provider intent exists only inside
+  // this rolled-back transaction; the composite FK still refuses it.
+  // DDL needs the table owner: ponte_migrator holds SET-enabled membership
+  // in ponte_owner, so the elevation is transaction-scoped like fixtures'.
+  const admin = adminPool();
+  assert.ok(admin, "administrative identity required for DDL");
+  const widenIntent = await admin.connect();
+  try {
+    await widenIntent.query("BEGIN");
+    await widenIntent.query("SET LOCAL ROLE ponte_owner");
+    await widenIntent.query(
+      "ALTER TABLE payment_intents DROP CONSTRAINT payment_intents_provider_check",
+    );
+    const otherProviderIntent = randomUUID();
+    await widenIntent.query(intentSql, [
+      otherProviderIntent,
+      business,
+      invoice.id,
+      "other",
+      `other_${otherProviderIntent}`,
+      `${business}:${invoice.id}`,
+      "expired",
+      "pix-other://pay/fk",
+    ]);
+    await assert.rejects(
+      widenIntent.query(adjustmentSql, [
+        randomUUID(),
+        business,
+        invoice.id,
+        otherProviderIntent,
+        null,
+        ref("provider"),
+        sharedEvent,
+      ]),
+      foreignKey,
+    );
+  } finally {
+    // Never leak an open transaction into the shared pool.
+    await widenIntent.query("ROLLBACK").catch(() => undefined);
+    widenIntent.release();
+  }
+
+  // (6) Adjustment citing a webhook event that belongs to ANOTHER provider's
+  // inbox — same widened-CHECK, rolled-back technique as (5).
+  const widenEvent = await admin.connect();
+  try {
+    await widenEvent.query("BEGIN");
+    await widenEvent.query("SET LOCAL ROLE ponte_owner");
+    await widenEvent.query(
+      "ALTER TABLE provider_webhook_events DROP CONSTRAINT provider_webhook_events_provider_check",
+    );
+    const foreignProviderEvent = `evt-${randomUUID()}`;
+    await widenEvent.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('other',$1,'charge.refunded',$2)",
+      [foreignProviderEvent, JSON.stringify({ eventId: foreignProviderEvent })],
+    );
+    await assert.rejects(
+      widenEvent.query(adjustmentSql, [
+        randomUUID(),
+        business,
+        invoice.id,
+        charge.id,
+        null,
+        ref("foreign-event"),
+        foreignProviderEvent,
+      ]),
+      foreignKey,
+    );
+  } finally {
+    await widenEvent.query("ROLLBACK").catch(() => undefined);
+    widenEvent.release();
+  }
+});
+
 test("an adjustment committed before route selection cannot be bypassed by concurrency (D6)", async () => {
   useSandbox();
   const { invoice, charge } = await fundedCharge();
@@ -981,6 +1237,13 @@ test("an adjustment committed before route selection cannot be bypassed by concu
       "SELECT id FROM invoices WHERE business_id=$1 AND id=$2 FOR UPDATE",
       [business, invoice.id],
     );
+    // The inbox claim must exist first: adjustments cite a real event of the
+    // same provider (composite FK), exactly as the webhook flow does.
+    const concurrencyEvent = `evt-${randomUUID()}`;
+    await client.query(
+      "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.refunded',$2)",
+      [concurrencyEvent, JSON.stringify({ eventId: concurrencyEvent })],
+    );
     await client.query(
       "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
       [
@@ -989,7 +1252,7 @@ test("an adjustment committed before route selection cannot be bypassed by concu
         invoice.id,
         charge.id,
         `fake_refund_${charge.providerPaymentId}`,
-        `evt-${randomUUID()}`,
+        concurrencyEvent,
       ],
     );
     // Route selection contends for the same invoice lock while the
@@ -1271,6 +1534,11 @@ test("database constraints reject actor, provider, intent, and adjustment tamper
   const adjustmentId = randomUUID();
   const adjustmentRef = `fake_refund_${charge.id}`;
   const adjustmentEvent = `evt-${randomUUID()}`;
+  // Adjustments must cite a real inbox event of the same provider.
+  await fixtures(
+    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.refunded',$2)",
+    [adjustmentEvent, JSON.stringify({ eventId: adjustmentEvent })],
+  );
   await fixtures(
     "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
     [
@@ -1296,6 +1564,11 @@ test("database constraints reject actor, provider, intent, and adjustment tamper
     ),
     unique,
   );
+  const secondObservationEvent = `evt-${randomUUID()}`;
+  await fixtures(
+    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.refunded',$2)",
+    [secondObservationEvent, JSON.stringify({ eventId: secondObservationEvent })],
+  );
   await fixtures(
     "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','750',$5,$6)",
     [
@@ -1304,7 +1577,7 @@ test("database constraints reject actor, provider, intent, and adjustment tamper
       invoice.id,
       charge.id,
       adjustmentRef,
-      `evt-${randomUUID()}`,
+      secondObservationEvent,
     ],
   );
   await assert.rejects(
