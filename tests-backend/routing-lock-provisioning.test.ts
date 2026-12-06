@@ -203,6 +203,8 @@ describe("routing lock migration and provisioning", {
           "012_deferred_webhook_outcome",
           "013_adjustment_observation_identity",
           "014_planned_intent_expiry",
+          "015_webhook_provider_payment_id",
+          "016_adjustment_observation_ordering",
         ]);
 
         // Both lock functions exist with the approved security properties.

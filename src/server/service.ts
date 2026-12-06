@@ -137,6 +137,46 @@ export interface ChargeCreationTestHooks {
   beforeIntentInsert?: () => void | Promise<void>;
 }
 
+/**
+ * Streaming JSON body reader with a hard byte bound (16 KiB — the same cap
+ * the normal mutation parser enforces). The declared Content-Length is a
+ * cheap early reject; the running total cancels oversized streams
+ * immediately, so an unauthenticated-but-authorized caller can never force
+ * an unbounded read. Used by the operator deferred-recovery POST, which is
+ * dispatched BEFORE the normal mutation parser.
+ */
+async function readBoundedJsonBody(
+  request: Request,
+  maxBytes = 16 * 1024,
+): Promise<unknown> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null) {
+    const bytes = Number(declared);
+    if (Number.isFinite(bytes) && bytes > maxBytes)
+      fail(413, "BODY_TOO_LARGE");
+  }
+  const reader = request.body?.getReader();
+  if (!reader) return fail(400, "INVALID_JSON");
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      fail(413, "BODY_TOO_LARGE");
+    }
+    chunks.push(value);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  try {
+    return JSON.parse(text);
+  } catch {
+    fail(400, "INVALID_JSON");
+  }
+}
+
 /** Normal API entrypoint: Routing selects preparation dependencies through the fail-closed evidence composition point. */
 export async function execute(request: Request, parts: string[]) {
   return executeWithDependencies(request, parts);
@@ -229,12 +269,7 @@ async function executeWithDependencies(
         .startsWith("application/json")
     )
       fail(415, "UNSUPPORTED_MEDIA_TYPE");
-    let recoverBody: unknown;
-    try {
-      recoverBody = JSON.parse(await request.text());
-    } catch {
-      fail(400, "INVALID_JSON");
-    }
+    const recoverBody = await readBoundedJsonBody(request);
     const recoverInput = z
       .object({ provider: z.string().min(1).max(64), eventId: z.string().min(1).max(200) })
       .strict()
@@ -825,43 +860,53 @@ async function createChargeIntent(
         current.status,
         current.status,
       ]);
-      // Recovery may re-read an ALREADY-AUTHORITATIVE charge (paid,
-      // refunded, disputed — whatever the provider knows NOW). Persist
-      // Phase C first (above), then apply the observation through the
-      // SAME pipeline the webhook uses — correlation (D5) →
-      // applyAuthoritativeObservation = D6 adjustment sync FIRST (refund/
-      // dispute rows + provider-attributed mirrors, deterministic recovery
-      // observation identity, invoice lock) → classification/funding
-      // switch (funds-available, D4/D6 guards). No path can fund without
-      // the adjustment ledger the routing guard reads. A correlation
-      // conflict goes sticky reconciliation — never a silent fund on
-      // mismatching facts.
-      if (reconciled) {
-        if (!chargeMatchesIntent(row as IntentRow, reconciled)) {
-          await repository.updatePaymentIntentStatus(db, [
-            intentId,
-            "reconciliation_required",
-            reconciled.providerStatus,
-            (row as IntentRow).paid_at,
-          ]);
-        } else {
-          await applyAuthoritativeObservation(db, {
-            provider: adapter.id,
-            providerPaymentId: (row as IntentRow).provider_payment_id!,
-            intent: row as IntentRow,
-            charge: reconciled,
-            observation: {
-              source: "intent_recovery",
-              observationId: recoveryObservationId(intentId, reconciled),
-            },
-          });
-        }
-        // Re-read so the stored response reflects the applied status.
-        rows = await repository.findPaymentIntentById(db, [intentId]);
-        row = rows.rowCount ? (rows.rows[0] as IntentRow) : null;
-        if (row === null || row.provider_payment_id === null)
-          fail(500, "CHARGE_CREATION_STATE_INVALID");
+    }
+    // Recovery may re-read an ALREADY-AUTHORITATIVE charge (paid,
+    // refunded, disputed — whatever the provider knows NOW). Persist
+    // Phase C first (above), then apply the observation through the
+    // SAME pipeline the webhook uses — correlation (D5) →
+    // applyAuthoritativeObservation = D6 adjustment sync FIRST (refund/
+    // dispute rows + provider-attributed mirrors, deterministic recovery
+    // observation identity, invoice lock) → classification/funding
+    // switch (funds-available, D4/D6 guards). No path can fund without
+    // the adjustment ledger the routing guard reads. A correlation
+    // conflict goes sticky reconciliation — never a silent fund on
+    // mismatching facts. The identity check compares the authoritative
+    // re-read against the intent's PERSISTED provider_payment_id (the
+    // value this or a concurrent completion actually stored), so an
+    // adapter echoing a different charge identity fails closed even when
+    // a concurrent winner completed the row first.
+    if (reconciled) {
+      if (
+        !chargeMatchesIntent(
+          row as IntentRow,
+          reconciled,
+          (row as IntentRow).provider_payment_id!,
+        )
+      ) {
+        await repository.updatePaymentIntentStatus(db, [
+          intentId,
+          "reconciliation_required",
+          reconciled.providerStatus,
+          (row as IntentRow).paid_at,
+        ]);
+      } else {
+        await applyAuthoritativeObservation(db, {
+          provider: adapter.id,
+          providerPaymentId: (row as IntentRow).provider_payment_id!,
+          intent: row as IntentRow,
+          charge: reconciled,
+          observation: {
+            source: "intent_recovery",
+            observationId: recoveryObservationId(intentId, reconciled),
+          },
+        });
       }
+      // Re-read so the stored response reflects the applied status.
+      rows = await repository.findPaymentIntentById(db, [intentId]);
+      row = rows.rowCount ? (rows.rows[0] as IntentRow) : null;
+      if (row === null || row.provider_payment_id === null)
+        fail(500, "CHARGE_CREATION_STATE_INVALID");
     }
     const response = chargeResponseFromRow(row as IntentRow);
     // Race-tolerant: a concurrent recovery may have stored the equivalent

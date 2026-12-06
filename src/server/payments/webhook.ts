@@ -186,39 +186,34 @@ export async function recoverDeferredWebhook(
     | {
         event_id: string;
         event_type: string;
+        provider_payment_id: string | null;
         payload: unknown;
         outcome: string | null;
       }
     | undefined;
   if (!row) throw new ApiError(404, "NOT_FOUND");
   if (row.outcome !== "deferred") throw new ApiError(409, "EVENT_NOT_DEFERRED");
+  // Identity comes from the PERSISTED normalized columns the adapter
+  // produced at first receipt (migration 015) — never from re-parsing raw
+  // payload JSON with provider-specific field names. The raw payload is
+  // carried through unchanged as the verified immutable body.
+  if (!row.provider_payment_id) throw new ApiError(404, "NOT_FOUND");
   const payload =
     typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload;
-  const body = payload as {
-    eventId?: unknown;
-    providerPaymentId?: unknown;
-    eventType?: unknown;
-  };
-  if (
-    !body ||
-    body.eventId !== row.event_id ||
-    typeof body.providerPaymentId !== "string" ||
-    typeof body.eventType !== "string" ||
-    body.eventType !== row.event_type
-  )
-    throw new WebhookPayloadError();
-  // Tenant scoping (advisory — Phase 2 locks the intent regardless): a
-  // charge that already correlates to another business is not ours to run.
+  // Fail-closed tenant scoping BEFORE any provider read: if the event's
+  // charge has no completed intent association yet (Phase C has not run),
+  // or that association belongs to another business, this operator may not
+  // recover it — no fetch, no processing, inbox untouched.
   const intentRows = await transaction((db) =>
     repository.findPaymentIntentByProviderPayment(db, [
       provider,
-      body.providerPaymentId as string,
+      row.provider_payment_id as string,
     ]),
   );
+  if (!intentRows.rowCount) throw new ApiError(404, "NOT_FOUND");
   if (
-    intentRows.rowCount &&
     (intentRows.rows[0] as { business_id: string }).business_id !==
-      expectedBusinessId
+    expectedBusinessId
   )
     throw new ApiError(404, "NOT_FOUND");
   return processVerifiedEvent(
@@ -226,10 +221,11 @@ export async function recoverDeferredWebhook(
     adapter,
     {
       eventId: row.event_id,
-      providerPaymentId: body.providerPaymentId as string,
+      providerPaymentId: row.provider_payment_id,
       eventType: row.event_type,
     },
     payload,
+    { expectedBusinessId },
   );
 }
 
@@ -242,11 +238,22 @@ export async function recoverDeferredWebhook(
  * call. Outage → clean 503 with zero writes; an unknown charge is
  * recorded as reconciliation in the tiny claim transaction below.
  */
-async function processVerifiedEvent(
+export async function processVerifiedEvent(
   provider: string,
   adapter: PixProviderAdapter,
   event: { eventId: string; providerPaymentId: string; eventType: string },
   payload: unknown,
+  options?: {
+    /**
+     * Operator recovery only: the tenant this recovery is authorised for.
+     * When set, the LOCKED intent inside the processing transaction must
+     * belong to this business — the check is an invariant of the
+     * transaction (throwing rolls the deferred re-claim back, leaving the
+     * inbox outcome untouched), not an advisory pre-check. The public
+     * provider webhook path passes no tenant context and is unchanged.
+     */
+    expectedBusinessId?: string;
+  },
 ): Promise<WebhookResult> {
   const identity = {
     eventId: event.eventId,
@@ -264,6 +271,7 @@ async function processVerifiedEvent(
         event.eventId,
         event.eventType,
         JSON.stringify(payload),
+        event.providerPaymentId,
       ]);
       if (!claimed.rowCount) return { outcome: "duplicate", ...identity };
       await repository.markWebhookProcessed(db, [
@@ -285,6 +293,7 @@ async function processVerifiedEvent(
       event.eventId,
       event.eventType,
       JSON.stringify(payload),
+      event.providerPaymentId,
     ]);
     if (!claimed.rowCount) return { outcome: "duplicate", ...identity };
 
@@ -297,6 +306,18 @@ async function processVerifiedEvent(
       provider,
       event.providerPaymentId,
     ]);
+    // Operator recovery invariant: the LOCKED intent must belong to the
+    // caller's business BEFORE correlation, adjustment insertion or
+    // funding. Throwing rolls back this transaction — including the
+    // deferred re-claim above — so a missing or mismatched association
+    // never changes the webhook inbox outcome.
+    if (
+      options?.expectedBusinessId !== undefined &&
+      (!intentRows.rowCount ||
+        (intentRows.rows[0] as PaymentIntentRow).business_id !==
+          options.expectedBusinessId)
+    )
+      throw new ApiError(404, "NOT_FOUND");
     if (!intentRows.rowCount) {
       // The charge exists (phase 1 fetched it) but Phase C has not
       // persisted provider_payment_id yet — TEMPORARILY uncorrelatable.
@@ -317,7 +338,7 @@ async function processVerifiedEvent(
     // 5. Correlation (D5): the re-read must agree with our own intent row —
     //    amount, currency, and the external reference minted at creation.
     //    Mismatch → intent + inbox reconciliation, no invoice/payment write.
-    if (!chargeMatchesIntent(intent, charge)) {
+    if (!chargeMatchesIntent(intent, charge, event.providerPaymentId)) {
       await repository.updatePaymentIntentStatus(db, [
         intent.id,
         "reconciliation_required",
@@ -505,12 +526,23 @@ async function syncAdjustments(
 export function chargeMatchesIntent(
   intent: Pick<
     PaymentIntentRow,
-    "business_id" | "invoice_id" | "external_reference" | "amount_minor"
+    | "business_id"
+    | "invoice_id"
+    | "external_reference"
+    | "amount_minor"
+    | "provider_payment_id"
   >,
   charge: AuthoritativeCharge,
+  expectedProviderPaymentId: string,
 ): boolean {
   const expectedReference = `${intent.business_id}:${intent.invoice_id}`;
   return (
+    // Provider payment identity first (D5): the authoritative re-read must
+    // echo the id we asked for AND the locked intent's persisted id must
+    // be that same id — an adapter returning a different charge identity
+    // can never drive correlation, adjustments or funding.
+    charge.providerPaymentId === expectedProviderPaymentId &&
+    intent.provider_payment_id === expectedProviderPaymentId &&
     charge.amountMinor === String(intent.amount_minor) &&
     charge.currency === "BRL" &&
     charge.externalReference === intent.external_reference &&

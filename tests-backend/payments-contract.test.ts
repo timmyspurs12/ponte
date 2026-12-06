@@ -21,6 +21,7 @@ import {
   __testOnlySetFakeChargeState,
   __testOnlySetFakeCreateChargeFault,
   __testOnlySetFakeProviderDown,
+  __testOnlySetFakeWebhookShape,
   fakeAdapter,
   fakeWebhookSignature,
   type FakeCallKind,
@@ -28,6 +29,7 @@ import {
 import { POST as webhookPOST } from "../src/app/api/webhooks/pix/[provider]/route";
 import {
   applyAuthoritativeObservation,
+  processVerifiedEvent,
   recoveryObservationId,
 } from "../src/server/payments/webhook";
 
@@ -2856,6 +2858,16 @@ test("database constraints reject actor, provider, intent, and adjustment tamper
     ),
     /Webhook events are append only/,
   );
+  // Migration 015: the normalized provider payment identity column is
+  // immutable under the same trigger (admin path reaches the trigger; the
+  // app identity is column-scoped and never names it).
+  await assert.rejects(
+    fixtures(
+      "UPDATE provider_webhook_events SET provider_payment_id='tampered' WHERE provider='fake' AND event_id=$1",
+      [eventId],
+    ),
+    /Webhook events are append only/,
+  );
   const updated = await pool.query(
     "UPDATE provider_webhook_events SET processed_at=now(),outcome='processed' WHERE provider='fake' AND event_id=$1",
     [eventId],
@@ -2868,4 +2880,663 @@ test("database constraints reject actor, provider, intent, and adjustment tamper
     ),
     (error: unknown) => (error as { code?: string }).code === "42501",
   );
+});
+
+
+// ---------------------------------------------------------------------------
+// Final tenant-isolation and provider-contract review (PR #51 review round).
+
+/** Raw operator POST used by the body-bound tests (no JSON serialization). */
+function apiRawPost(
+  resource: string,
+  path: string,
+  body: BodyInit,
+  headers: Record<string, string> = {},
+) {
+  return execute(
+    new Request(`http://localhost/api/v1/${resource}${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "idempotency-key": randomUUID(),
+        ...headers,
+      },
+      body,
+      duplex: "half",
+    } as RequestInit & { duplex?: string }),
+    [resource, ...path.split("/").filter(Boolean)],
+  );
+}
+
+/**
+ * Review item 1 — operator recovery tenant isolation is a processing-
+ * transaction invariant: no completed Phase C association fails closed
+ * BEFORE any provider read; a wrong-tenant attempt changes nothing; the
+ * LOCKED intent's business is re-checked inside the processing
+ * transaction (rollback leaves the inbox deferred); the legitimate
+ * business still recovers after Phase C completes.
+ */
+test("operator recovery enforces tenant isolation as a processing-transaction invariant (review §1)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const invoice = await createPending();
+  const key = randomUUID();
+  // Phase A runs, the provider call times out AFTER creating the charge:
+  // the intent row survives as creation_unknown with NO persisted provider
+  // payment association (Phase C never completed).
+  __testOnlySetFakeCreateChargeFault("timeout_after_create");
+  try {
+    await assert.rejects(
+      request(`/${invoice.id}/charges`, {}, key),
+      fails("PROVIDER_UNAVAILABLE"),
+    );
+  } finally {
+    __testOnlySetFakeCreateChargeFault("none");
+  }
+  const inFlight = await fixtures(
+    "SELECT id,status FROM payment_intents WHERE invoice_id=$1",
+    [invoice.id],
+  );
+  assert.equal(inFlight.rows[0].status, "creation_unknown");
+  const intentId = inFlight.rows[0].id as string;
+  const providerId = `fake_${intentId}`;
+  assert.ok(__testOnlyGetFakeCharge(providerId), "provider kept the charge");
+
+  // The event is delivered and deferred (no completed association yet).
+  const eventId = randomUUID();
+  const delivered = await deliver({
+    eventId,
+    providerPaymentId: providerId,
+    eventType: "charge.paid",
+  });
+  assert.equal(delivered.status, 503);
+  assert.equal(delivered.body.error.code, "WEBHOOK_DEFERRED");
+  assert.equal((await inboxRow(eventId))?.outcome, "deferred");
+
+  // (2) No completed Phase C association → recovery fails closed 404
+  // BEFORE any provider read; the inbox stays deferred and nothing in the
+  // payment tables changes.
+  const observed: FakeCallKind[] = [];
+  __testOnlySetFakeCallObserver((kind) => observed.push(kind));
+  await assert.rejects(
+    apiRequest(
+      "payments",
+      "/webhooks/deferred",
+      { provider: "fake", eventId },
+      randomUUID(),
+      "POST",
+    ),
+    fails("NOT_FOUND"),
+  );
+  __testOnlySetFakeCallObserver(null);
+  assert.equal(
+    observed.filter((kind) => kind === "fetchCharge").length,
+    0,
+    "no provider read before the fail-closed 404",
+  );
+  assert.equal((await inboxRow(eventId))?.outcome, "deferred");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+  assert.equal(
+    (await fixtures(
+      "SELECT status FROM payment_intents WHERE id=$1",
+      [intentId],
+    )).rows[0].status,
+    "creation_unknown",
+  );
+
+  // (3) Phase C completes BETWEEN the operator's initial lookup and any
+  // later processing transaction: the retry adopts the charge and
+  // persists the association.
+  const completed = (await request(
+    `/${invoice.id}/charges`,
+    {},
+    key,
+  )) as ChargeResult;
+  assert.equal(completed.providerPaymentId, providerId);
+
+  // (1) An event belonging to another business's charge → 404 with ZERO
+  // payment changes (advisory mismatch fails closed before any provider
+  // read; the inbox outcome is untouched).
+  const beforePayments = (await paymentRows(invoice.id)).length;
+  await assert.rejects(
+    __testOnlyExecute(
+      new Request(
+        `http://localhost/api/v1/payments/webhooks/deferred?bust=${randomUUID()}`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+            "idempotency-key": randomUUID(),
+          },
+          body: JSON.stringify({ provider: "fake", eventId }),
+        },
+      ),
+      ["payments", "webhooks", "deferred"],
+      {
+        authenticate: async () => ({
+          business: randomUUID(),
+          user: devUser,
+          role: "operator" as const,
+          authMode: "development" as const,
+          isPublicDemo: false,
+        }),
+      },
+    ),
+    fails("NOT_FOUND"),
+  );
+  assert.equal((await inboxRow(eventId))?.outcome, "deferred");
+  assert.equal((await paymentRows(invoice.id)).length, beforePayments);
+
+  // (4) The tenant check is an invariant of the PROCESSING TRANSACTION:
+  // calling the shared pipeline directly with a foreign expected business
+  // re-claims the deferred row, locks the intent, detects the mismatch and
+  // throws — the rollback restores the deferred inbox outcome.
+  const stored = await pool.query<{
+    payload: unknown;
+    event_type: string;
+    provider_payment_id: string;
+  }>(
+    "SELECT payload,event_type,provider_payment_id FROM provider_webhook_events WHERE provider='fake' AND event_id=$1",
+    [eventId],
+  );
+  assert.equal(stored.rows[0].provider_payment_id, providerId);
+  await assert.rejects(
+    processVerifiedEvent(
+      "fake",
+      fakeAdapter,
+      {
+        eventId,
+        providerPaymentId: providerId,
+        eventType: stored.rows[0].event_type,
+      },
+      stored.rows[0].payload,
+      { expectedBusinessId: randomUUID() },
+    ),
+    (error: unknown) =>
+      error instanceof ApiError &&
+      error.status === 404 &&
+      error.code === "NOT_FOUND",
+  );
+  assert.equal(
+    (await inboxRow(eventId))?.outcome,
+    "deferred",
+    "failed tenant check must roll the re-claim back",
+  );
+  assert.equal((await paymentRows(invoice.id)).length, beforePayments);
+  assert.equal((await adjustmentRows(invoice.id)).length, 0);
+
+  // (5) The legitimate business operator still recovers after Phase C.
+  __testOnlySetFakeChargeState(providerId, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+  const recovered = (await apiRequest(
+    "payments",
+    "/webhooks/deferred",
+    { provider: "fake", eventId },
+    randomUUID(),
+    "POST",
+  )) as Record<string, any>;
+  assert.equal(recovered.outcome, "processed");
+  assert.equal((await inboxRow(eventId))?.outcome, "processed");
+  assert.equal((await paymentRows(invoice.id)).length, 1);
+  assert.equal(await invoiceStatus(invoice.id), "Funded");
+});
+
+/**
+ * Review item 2 — the operator recovery body is bounded to 16 KiB while
+ * STREAMING: the declared Content-Length is rejected up front, an
+ * oversized body without any Content-Length is cancelled mid-stream, and
+ * malformed JSON is a 400 — none of them reaching the provider or the
+ * database.
+ */
+test("operator recovery body is streamed-bounded to 16 KiB with no provider or DB work on rejection (review §2)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  // A deferred event exists so inbox/payment state can be compared.
+  const invoice = await createPending();
+  const key = randomUUID();
+  __testOnlySetFakeCreateChargeFault("timeout_after_create");
+  try {
+    await assert.rejects(
+      request(`/${invoice.id}/charges`, {}, key),
+      fails("PROVIDER_UNAVAILABLE"),
+    );
+  } finally {
+    __testOnlySetFakeCreateChargeFault("none");
+  }
+  const inFlight = await fixtures(
+    "SELECT id FROM payment_intents WHERE invoice_id=$1",
+    [invoice.id],
+  );
+  const providerId = `fake_${inFlight.rows[0].id}`;
+  const eventId = randomUUID();
+  const delivered = await deliver({
+    eventId,
+    providerPaymentId: providerId,
+    eventType: "charge.paid",
+  });
+  assert.equal(delivered.status, 503);
+  assert.equal(delivered.body.error.code, "WEBHOOK_DEFERRED");
+
+  const snapshot = async () => ({
+    inbox: (await inboxRow(eventId))?.outcome,
+    payments: (await paymentRows(invoice.id)).length,
+    adjustments: (await adjustmentRows(invoice.id)).length,
+    intents: (
+      await fixtures(
+        "SELECT count(*)::text AS count FROM payment_intents WHERE invoice_id=$1",
+        [invoice.id],
+      )
+    ).rows[0].count,
+    fetches: 0,
+  });
+  const before = await snapshot();
+  const observed: FakeCallKind[] = [];
+  __testOnlySetFakeCallObserver((kind) => observed.push(kind));
+  const depths: number[] = [];
+  try {
+    // (a) Declared Content-Length over the cap → 413 before the stream is
+    // even read.
+    const declared = await apiRawPost(
+      "payments",
+      "/webhooks/deferred",
+      "{}",
+      { "content-length": String(16 * 1024 + 1) },
+    ).catch((error: unknown) => error);
+    assert.ok(declared instanceof ApiError && declared.code === "BODY_TOO_LARGE");
+
+    // (b) Oversized body WITHOUT Content-Length (streaming) → the running
+    // total trips the cap and the stream is cancelled immediately.
+    const oversized = "x".repeat(16 * 1024 + 1);
+    const streamed = await apiRawPost(
+      "payments",
+      "/webhooks/deferred",
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(oversized));
+          controller.close();
+        },
+      }),
+    ).catch((error: unknown) => error);
+    assert.ok(streamed instanceof ApiError && streamed.code === "BODY_TOO_LARGE");
+
+    // (c) Malformed JSON inside the cap → strict 400.
+    const malformed = await apiRawPost(
+      "payments",
+      "/webhooks/deferred",
+      '{"provider":',
+    ).catch((error: unknown) => error);
+    assert.ok(malformed instanceof ApiError && malformed.code === "INVALID_JSON");
+  } finally {
+    __testOnlySetFakeCallObserver(null);
+    depths.push(openDbTransactionDepth());
+  }
+
+  // No provider fetch, no database mutation, no leaked transaction.
+  assert.equal(
+    observed.filter((kind) => kind === "fetchCharge").length,
+    0,
+    "rejected bodies must not reach the provider",
+  );
+  assert.deepEqual(depths, [0], "rejected bodies must not leave a transaction");
+  const after = await snapshot();
+  after.fetches = before.fetches;
+  assert.deepEqual(after, before, "rejected bodies must not mutate anything");
+  assert.equal((await inboxRow(eventId))?.outcome, "deferred");
+});
+
+/**
+ * Review item 3 — the inbox persists the ADAPTER-NORMALIZED provider
+ * payment identity: discovery and operator recovery read the stored
+ * column (join and persisted identity), never raw-JSON top-level field
+ * names; the raw payload stays immutable and replay-protected.
+ */
+test("webhook inbox persists adapter-normalized identity for discovery and recovery (review §3)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+
+  // (1) Standard flat payload: the normalized id lands in its own column.
+  const standard = await fundedCharge();
+  const stdEvent = randomUUID();
+  const std = await deliver({
+    eventId: stdEvent,
+    providerPaymentId: standard.charge.providerPaymentId,
+    eventType: "charge.paid",
+  });
+  assert.equal(std.body.data.outcome, "processed");
+  const stdRow = await pool.query<{ provider_payment_id: string }>(
+    "SELECT provider_payment_id FROM provider_webhook_events WHERE provider='fake' AND event_id=$1",
+    [stdEvent],
+  );
+  assert.equal(
+    stdRow.rows[0].provider_payment_id,
+    standard.charge.providerPaymentId,
+  );
+
+  // (2) Nested raw payload with DIFFERENT field names: the adapter
+  // normalizes it; the inbox stores the normalized identity; the raw
+  // payload keeps no top-level identity fields at all.
+  __testOnlySetFakeWebhookShape("nested");
+  try {
+    const invoice = await createPending();
+    const key = randomUUID();
+    __testOnlySetFakeCreateChargeFault("timeout_after_create");
+    try {
+      await assert.rejects(
+        request(`/${invoice.id}/charges`, {}, key),
+        fails("PROVIDER_UNAVAILABLE"),
+      );
+    } finally {
+      __testOnlySetFakeCreateChargeFault("none");
+    }
+    const inFlight = await fixtures(
+      "SELECT id FROM payment_intents WHERE invoice_id=$1",
+      [invoice.id],
+    );
+    const providerId = `fake_${inFlight.rows[0].id}`;
+    const eventId = randomUUID();
+    const nestedRaw = JSON.stringify({
+      data: { event: eventId, charge: providerId, kind: "charge.paid" },
+    });
+    const response = await webhookPOST(
+      new Request("http://localhost/api/webhooks/pix/fake", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fake-signature": fakeWebhookSignature(nestedRaw, FAKE_SECRET),
+        },
+        body: nestedRaw,
+      }),
+      { params: Promise.resolve({ provider: "fake" }) },
+    );
+    assert.equal(response.status, 503);
+    assert.equal(
+      ((await response.json()) as any).error.code,
+      "WEBHOOK_DEFERRED",
+      "no completed association → deferred",
+    );
+    const nestedRow = await pool.query<{
+      provider_payment_id: string;
+      payload: Record<string, any>;
+    }>(
+      "SELECT provider_payment_id,payload FROM provider_webhook_events WHERE provider='fake' AND event_id=$1",
+      [eventId],
+    );
+    assert.equal(nestedRow.rows[0].provider_payment_id, providerId);
+    assert.equal(
+      nestedRow.rows[0].payload.eventId,
+      undefined,
+      "raw payload must not gain top-level identity fields",
+    );
+    assert.equal(nestedRow.rows[0].payload.data.charge, providerId);
+
+    // (4) Before Phase C the association is missing → fail-closed 404
+    // (a raw-top-level reparse would raise WebhookPayloadError instead).
+    await assert.rejects(
+      apiRequest(
+        "payments",
+        "/webhooks/deferred",
+        { provider: "fake", eventId },
+        randomUUID(),
+        "POST",
+      ),
+      fails("NOT_FOUND"),
+    );
+    assert.equal((await inboxRow(eventId))?.outcome, "deferred");
+
+    // Complete Phase C (association persisted), then discovery joins on
+    // the STORED normalized column — the payload has no top-level
+    // providerPaymentId to reparse.
+    __testOnlySetFakeChargeState(providerId, {
+      status: "paid",
+      paidAt: new Date().toISOString(),
+    });
+    const completed = (await request(
+      `/${invoice.id}/charges`,
+      {},
+      key,
+    )) as ChargeResult;
+    assert.equal(completed.providerPaymentId, providerId);
+    const list = (await apiRequest(
+      "payments",
+      "/webhooks/deferred",
+      undefined,
+      randomUUID(),
+      "GET",
+    )) as Array<Record<string, any>>;
+    const entry = list.find((row) => row.eventId === eventId);
+    assert.ok(entry, "deferred event discoverable via stored identity");
+    assert.equal(entry.providerPaymentId, providerId);
+
+    // Recover through the persisted identity (no raw-JSON reparse).
+    const recovered = (await apiRequest(
+      "payments",
+      "/webhooks/deferred",
+      { provider: "fake", eventId },
+      randomUUID(),
+      "POST",
+    )) as Record<string, any>;
+    assert.equal(recovered.outcome, "processed");
+    assert.equal((await inboxRow(eventId))?.outcome, "processed");
+    assert.equal((await paymentRows(invoice.id)).length, 1);
+
+    // Replay protection: re-sending the same nested raw body against the
+    // terminal row stays a duplicate (claim cannot re-fire).
+    const replay = await webhookPOST(
+      new Request("http://localhost/api/webhooks/pix/fake", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fake-signature": fakeWebhookSignature(nestedRaw, FAKE_SECRET),
+        },
+        body: nestedRaw,
+      }),
+      { params: Promise.resolve({ provider: "fake" }) },
+    );
+    assert.equal(
+      ((await replay.json()) as any).data.outcome,
+      "duplicate",
+      "replay of the same normalized identity stays a duplicate",
+    );
+    assert.equal((await paymentRows(invoice.id)).length, 1);
+  } finally {
+    __testOnlySetFakeWebhookShape("top");
+  }
+});
+
+/**
+ * Review item 4 — authoritative provider payment identity correlation: a
+ * charge is usable only when the adapter's re-read echoes the expected id
+ * AND the locked intent's persisted id matches it. Mismatch fails closed
+ * as reconciliation_required on BOTH the webhook path and Phase C
+ * recovery — no funding, no adjustments, no duplicate payment.
+ */
+test("provider payment id mismatch fails closed on webhook and Phase C paths (review §4)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+
+  // (a) Webhook path: the adapter's re-read echoes a DIFFERENT provider
+  // payment id than the one this event claims.
+  const funded = await fundedCharge();
+  const originalId = funded.charge.providerPaymentId;
+  __testOnlySetFakeChargeState(originalId, {
+    providerPaymentId: "fake_OTHER_IDENTITY",
+  });
+  let mismatch: { status: number; body: Record<string, any> };
+  try {
+    mismatch = await deliver({
+      eventId: randomUUID(),
+      providerPaymentId: originalId,
+      eventType: "charge.paid",
+    });
+  } finally {
+    __testOnlySetFakeChargeState(originalId, {
+      providerPaymentId: originalId,
+    });
+  }
+  assert.equal(mismatch.status, 200);
+  assert.equal(mismatch.body.data.outcome, "reconciliation_required");
+  // No second payment, no adjustment association, inbox terminal recon.
+  assert.equal((await paymentRows(funded.invoice.id)).length, 1);
+  assert.equal((await adjustmentRows(funded.invoice.id)).length, 0);
+  const reconEvents = await pool.query(
+    "SELECT outcome FROM provider_webhook_events WHERE provider='fake' AND event_id=$1",
+    [mismatch.body.data.eventId],
+  );
+  assert.equal(reconEvents.rows[0].outcome, "reconciliation_required");
+
+  // (b) Phase C path: a concurrent winner persists a DIFFERENT provider
+  // payment id on the locked intent before completion — the authoritative
+  // re-read can never satisfy both identities → reconciliation_required,
+  // invoice stays Pending, nothing funded.
+  const invoice = await createPending();
+  const key = randomUUID();
+  __testOnlySetFakeCreateChargeFault("timeout_after_create");
+  try {
+    await assert.rejects(
+      request(`/${invoice.id}/charges`, {}, key),
+      fails("PROVIDER_UNAVAILABLE"),
+    );
+  } finally {
+    __testOnlySetFakeCreateChargeFault("none");
+  }
+  const inFlight = await fixtures(
+    "SELECT id FROM payment_intents WHERE invoice_id=$1",
+    [invoice.id],
+  );
+  const intentId = inFlight.rows[0].id as string;
+  const providerId = `fake_${intentId}`;
+  const winnerId = `fake_CONCURRENT_WINNER_${randomUUID()}`;
+  const admin = adminPool();
+  assert.ok(admin, "administrative identity required for the race simulation");
+  const retried = (await __testOnlyExecute(
+    new Request(`http://localhost/api/v1/invoices/${invoice.id}/charges`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "idempotency-key": key,
+      },
+      body: "{}",
+    }),
+    ["invoices", invoice.id, "charges"],
+    {
+      chargeCreationTestHooks: {
+        beforePhaseC: async () => {
+          // Concurrent winner: another transaction persists a different
+          // provider payment identity before our completion lands. The
+          // administrative identity elevates to the table owner for the
+          // duration of that transaction (same pattern as fixtures()).
+          const winner = await admin.connect();
+          try {
+            await winner.query("BEGIN");
+            await winner.query("SET LOCAL ROLE ponte_owner");
+            const updated = await winner.query(
+              "UPDATE payment_intents SET provider_payment_id=$2 WHERE id=$1",
+              [intentId, winnerId],
+            );
+            assert.equal(updated.rowCount, 1);
+            await winner.query("COMMIT");
+          } catch (error) {
+            await winner.query("ROLLBACK").catch(() => {});
+            throw error;
+          } finally {
+            winner.release();
+          }
+        },
+      },
+    },
+  )) as Record<string, any>;
+  assert.equal(retried.status, "reconciliation_required");
+  const intentAfter = await fixtures(
+    "SELECT status,provider_payment_id FROM payment_intents WHERE id=$1",
+    [intentId],
+  );
+  assert.equal(intentAfter.rows[0].status, "reconciliation_required");
+  assert.equal(intentAfter.rows[0].provider_payment_id, winnerId);
+  assert.equal(await invoiceStatus(invoice.id), "Pending payment");
+  assert.equal((await paymentRows(invoice.id)).length, 0);
+  assert.equal((await adjustmentRows(invoice.id)).length, 0);
+  // The authoritative charge itself is untouched (nothing was funded).
+  assert.equal(__testOnlyGetFakeCharge(providerId)?.status, "pending");
+});
+
+/**
+ * Review item 5 — adjustment guard ordering uses the ACTUAL insert
+ * instant: a transaction that started earlier but inserted later must be
+ * ordered AFTER the later-started inserter (clock_timestamp default,
+ * migration 016). Provider-issued observation timestamps remain a
+ * documented provider-sandbox gate — this test only proves our own
+ * observation ordering.
+ */
+test("adjustment guard order follows the actual insert instant, not transaction start (review §5)", async () => {
+  await clearRateLimitWindow();
+  useSandbox();
+  const { invoice, charge } = await fundedCharge();
+  const ref = `ord_ref_${randomUUID()}`;
+  const earlyObs = `recovery:${charge.id}:early`;
+  const lateObs = `recovery:${charge.id}:late`;
+  const insertAdjustment = (client: PoolClient, observationId: string) =>
+    client.query(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id,provider_observation_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','10',$5,NULL,$6)",
+      [randomUUID(), business, invoice.id, charge.id, ref, observationId],
+    );
+
+  const first = await pool.connect();
+  const second = await pool.connect();
+  try {
+    // Transaction FIRST starts, sleeps, then inserts SECOND — with a
+    // now() (transaction-start) default its created_at would predate the
+    // later-started inserter and invert guard order.
+    await first.query("BEGIN");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await second.query("BEGIN");
+    await insertAdjustment(second, earlyObs);
+    await second.query("COMMIT");
+    await insertAdjustment(first, lateObs);
+    await first.query("COMMIT");
+  } finally {
+    first.release();
+    second.release();
+  }
+
+  const times = await pool.query<{
+    provider_observation_id: string;
+    created_at: Date;
+  }>(
+    "SELECT provider_observation_id,created_at FROM payment_adjustments WHERE business_id=$1 AND invoice_id=$2 AND provider_reference=$3",
+    [business, invoice.id, ref],
+  );
+  assert.equal(times.rowCount, 2);
+  const early = times.rows.find(
+    (row) => row.provider_observation_id === earlyObs,
+  )!;
+  const late = times.rows.find(
+    (row) => row.provider_observation_id === lateObs,
+  )!;
+  assert.ok(
+    new Date(late.created_at).getTime() > new Date(early.created_at).getTime(),
+    `later insert must carry the later created_at (early=${early.created_at}, late=${late.created_at})`,
+  );
+
+  // The exact guard order (DISTINCT ON … created_at DESC, id DESC) must
+  // select the physically-later insert as the thread's latest observation.
+  const latest = await pool.query<{ provider_observation_id: string }>(
+    `SELECT DISTINCT ON (provider, provider_reference, kind) provider_observation_id
+     FROM payment_adjustments
+     WHERE business_id=$1 AND invoice_id=$2 AND provider_reference=$3
+     ORDER BY provider, provider_reference, kind, created_at DESC, id DESC`,
+    [business, invoice.id, ref],
+  );
+  assert.equal(latest.rows[0].provider_observation_id, lateObs);
+
+  // The blocking-adjustment guard still sees the thread as blocking.
+  const blocking = await findBlockingAdjustment(pool as unknown as PoolClient, [
+    business,
+    invoice.id,
+  ]);
+  assert.ok(blocking, "completed refund observation must block");
 });

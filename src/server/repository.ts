@@ -535,7 +535,7 @@ export const updatePaymentIntentStatus = (db: PoolClient, values: unknown[]) =>
  */
 export const insertWebhookEvent = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES($1,$2,$3,$4) ON CONFLICT (provider,event_id) DO UPDATE SET outcome=NULL,processed_at=NULL WHERE provider_webhook_events.outcome='deferred'",
+    "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,provider_payment_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT (provider,event_id) DO UPDATE SET outcome=NULL,processed_at=NULL WHERE provider_webhook_events.outcome='deferred'",
     values,
   );
 
@@ -547,7 +547,7 @@ export const insertWebhookEvent = (db: PoolClient, values: unknown[]) =>
  */
 export const findWebhookEvent = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "SELECT provider,event_id,event_type,payload,outcome,received_at FROM provider_webhook_events WHERE provider=$1 AND event_id=$2",
+    "SELECT provider,event_id,event_type,provider_payment_id,payload,outcome,received_at FROM provider_webhook_events WHERE provider=$1 AND event_id=$2",
     values,
   );
 
@@ -561,11 +561,11 @@ export const listDeferredWebhookEvents = (db: PoolClient, values: unknown[]) =>
   db.query(
     `SELECT e.provider, e.event_id AS "eventId", e.event_type AS "eventType",
             e.received_at AS "receivedAt",
-            e.payload->>'providerPaymentId' AS "providerPaymentId"
+            e.provider_payment_id AS "providerPaymentId"
      FROM provider_webhook_events e
      JOIN payment_intents i
        ON i.provider = e.provider
-      AND i.provider_payment_id = e.payload->>'providerPaymentId'
+      AND i.provider_payment_id = e.provider_payment_id
      WHERE e.outcome = 'deferred' AND i.business_id = $1
      ORDER BY e.received_at, e.event_id`,
     values,

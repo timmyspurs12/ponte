@@ -16,7 +16,7 @@ unchanged. Unrelated PRs #45, #13 and #15 were not touched.
 
 ## 1. What changed
 
-### 1.1 Forward-only migrations `011`–`014`
+### 1.1 Forward-only migrations `011`–`016`
 
 The Phase 3A.1 schema assumed a provider round-trip had already happened
 (`provider_payment_id` and `qr_payload` were `NOT NULL`, and the status
@@ -56,6 +56,28 @@ insertion instant — `created_at`'s `now()` is the transaction start and
 keeps its general-purpose semantics) and backfilled for existing rows with
 the historical `created_at + 30 min` formula. Deliberately not
 app-updatable: no application UPDATE ever names it.
+
+Migration `015_webhook_provider_payment_id.sql` (final-review correction)
+adds `provider_webhook_events.provider_payment_id text` — the ADAPTER-
+NORMALIZED provider payment identity persisted at the same INSERT as the
+verified raw payload, with a one-shot backfill from the current fake
+payload shape for pre-existing rows. Discovery and operator recovery read
+this stored column (join and persisted identity) instead of reparsing raw
+JSON with provider-specific top-level field names — a requirement no real
+nested-payload adapter could satisfy. The immutability trigger
+`deny_webhook_payload_mutation()` is extended (same function, `CREATE
+OR REPLACE`, trigger name unchanged) to reject any UPDATE of the new
+column; no grant changes (the application holds column-scoped UPDATE on
+exactly `outcome`/`processed_at` and never names this column).
+
+Migration `016_adjustment_observation_ordering.sql` changes
+`payment_adjustments.created_at`'s DEFAULT from `now()` (transaction
+start) to `clock_timestamp()` (the ACTUAL insert instant), so
+`findBlockingAdjustment`'s `ORDER BY created_at DESC, id DESC` guard
+cannot be inverted by a transaction that started earlier but inserted
+later. This is OUR observation instant only — provider-issued observation
+timestamps/versions do not exist on the adapter interface yet and remain
+a mandatory provider-sandbox / production-readiness gate (readiness §5.9).
 
 No tenant-integrity, uniqueness, audit or authorization constraint was
 weakened — uniqueness only grows. The privilege matrix gains UPDATE on the
@@ -252,6 +274,80 @@ migration action, no real provider API call or credential, and Phase 3A.1
 tenant-integrity constraints, least-privilege grants and the
 transaction-boundary audit are unchanged (regression-tested below).
 
+### 1.7 Final tenant-isolation and provider-contract review (same PR)
+
+Five further findings, each fixed with regression tests:
+
+1. **Operator recovery had a tenant-isolation race.** The advisory
+   `findPaymentIntentByProviderPayment` lookup only rejected when an
+   intent existed AND belonged to another business — an event with no
+   completed association fell through into `processVerifiedEvent`, which
+   had no tenant context and never re-checked the locked intent's
+   business. Now: no completed association → fail-closed **404 BEFORE any
+   provider read or processing**; recovery passes `expectedBusinessId`
+   into the shared pipeline; and AFTER `lockPaymentIntent()` the locked
+   intent's `business_id` must equal `expectedBusinessId` BEFORE
+   correlation, adjustment insertion or funding. The check is an
+   invariant of the processing transaction — a throw rolls back the
+   deferred re-claim, so a missing/mismatched association NEVER changes
+   the webhook inbox outcome. The public provider webhook path passes no
+   tenant context and is unchanged. Tests: foreign-business attempt → 404
+   with zero payment changes; no-association attempt → 404 with zero
+   provider reads, inbox stays deferred; Phase C completing between
+   lookup and processing → the same key then recovers for the legitimate
+   business; a direct pipeline call with a foreign expected business →
+   404 with the re-claim rolled back (inbox still `deferred`); the
+   legitimate operator still recovers.
+2. **The operator recovery body bypassed the 16 KiB limit.**
+   `JSON.parse(await request.text())` read the whole stream unbounded.
+   `readBoundedJsonBody` now enforces 16 KiB WHILE STREAMING: a declared
+   `Content-Length` over the cap is rejected before the body is read, an
+   oversized body without `Content-Length` trips the running total and
+   `reader.cancel()`s immediately, and malformed JSON is a strict 400 —
+   all after the existing auth/origin/content-type gates and before Zod
+   or `recoverDeferredWebhook`, so rejected requests create no database
+   transaction and no provider call (contract-tested: zero `fetchCharge`
+   entries, transaction depth 0, inbox/payments/intents unchanged).
+3. **The inbox stored only part of the webhook identity.** Discovery
+   reparsed `payload->>'providerPaymentId'` and recovery re-read raw
+   top-level `eventId`/`providerPaymentId`/`eventType` — an undocumented
+   fake-shape requirement. Migration 015 (§1.1) persists the
+   adapter-normalized `provider_payment_id` column (backfilled) and
+   extends the immutability trigger; `insertWebhookEvent` writes it at
+   the claim (raw payload untouched, immutability + replay protection
+   intact); discovery joins on the stored column; recovery builds its
+   identity from the persisted columns and passes the original verified
+   raw payload through unchanged. Contract-tested with a nested raw
+   payload whose identity lives under different field names inside
+   `data` — normalized at verification, persisted, discoverable and
+   recoverable with NO top-level identity fields anywhere.
+4. **Authoritative correlation ignored the provider payment id.**
+   `chargeMatchesIntent()` now requires `charge.providerPaymentId ===
+   expectedProviderPaymentId` AND the locked intent's persisted
+   `provider_payment_id === expectedProviderPaymentId`, ahead of the
+   amount/currency/reference checks, on BOTH the webhook path (expected =
+   the event's identity) and Phase C recovery (expected = the intent's
+   persisted id — evaluated even when a concurrent winner completed the
+   row first). Any mismatch fails closed to `reconciliation_required`:
+   no funding, no adjustment association, no duplicate payment. Tested
+   with a test-adapter response deliberately echoing a different provider
+   payment id on each path.
+5. **Adjustment guard ordering could be inverted.** `created_at` was
+   `now()` (transaction start), so a delayed transaction inserting later
+   could be ordered before a later inserter. Migration 016 (§1.1) moves
+   the default to `clock_timestamp()` — ordering now reflects our actual
+   observation instant; the two-connection interleaved-insert test proves
+   the later inserter wins the guard order. Provider-issued observation
+   timestamps/versions are NOT available on the adapter interface
+   (`AuthoritativeRefund`/`AuthoritativeDispute` carry none) — provider-
+   ordered observations remain a MANDATORY provider-sandbox and
+   production-readiness gate (readiness §5.9); no production-ordering
+   claim is made without it.
+
+Restrictions for this round were honored identically: PR #51 updated in
+place, no merge/deploy/Aiven/Render/production-migration action, no real
+provider adapter, credential or external payment API call.
+
 ---
 
 ## 2. Transaction-boundary audit
@@ -292,13 +388,13 @@ Local disposable PostgreSQL, full chain:
 | --- | --- |
 | `npm run lint` | pass |
 | `npx tsc --noEmit` | pass |
-| `npm run test:migrations` | pass — includes the 011 lifecycle block (Phase A shape, both creation states in the status CHECK, live-index blocking, per-business idempotency uniqueness, atomic Phase C completion with a single-writer guard), the 012 outcome-vocabulary block (`deferred` accepted, unknown outcome words still rejected), the 013 observation-identity block (recovery-sourced adjustment accepted, same-observation replay rejected 23505, both/neither identities rejected by `payment_adjustments_observation_source_check`), the 014 planned-expiry column, and the full 010 tenant-integrity matrix |
-| `npm run test:backend` | **454 tests / 431 pass / 0 fail / 23 skip** (Phase 3A.1 baseline was 432/409/0/23; contract suite grew 36 → 50) |
+| `npm run test:migrations` | pass — includes the 011 lifecycle block (Phase A shape, both creation states in the status CHECK, live-index blocking, per-business idempotency uniqueness, atomic Phase C completion with a single-writer guard), the 012 outcome-vocabulary block (`deferred` accepted, unknown outcome words still rejected), the 013 observation-identity block (recovery-sourced adjustment accepted, same-observation replay rejected 23505, both/neither identities rejected by `payment_adjustments_observation_source_check`), the 014 planned-expiry column, the 015 normalized inbox-identity block (column persisted at INSERT, trigger-immutable `provider_payment_id`), the 016 `clock_timestamp()` adjustment-observation default, and the full 010 tenant-integrity matrix |
+| `npm run test:backend` | **459 tests / 436 pass / 0 fail / 23 skip** (Phase 3A.1 baseline was 432/409/0/23; contract suite grew 36 → 55) |
 | `npm run build` | pass |
 | Playwright (`PONTE_BROWSER_FALLBACK=1 npm test`) | **25 passed** |
 
 New/changed contract tests (`tests-backend/payments-contract.test.ts`, suite
-now 50/50):
+now 55/55):
 
 1. duplicate charge-creation requests collapse onto one charge (same key →
    identical response, one intent, one provider charge, one audit event;
@@ -369,6 +465,33 @@ now 50/50):
     `planned_expires_at` reflects the actual insertion instant
     (≥ delay after `created_at`), and the provider request carries exactly
     that value; retry inputs deep-equal against the durable column.
+24. operator-recovery tenant invariant (§1.7 correction 1): no completed
+    association → 404 with zero provider reads and the inbox still
+    deferred; foreign-business attempt → 404 with zero payment changes;
+    Phase C completing between lookup and processing → same-key recovery
+    succeeds for the legitimate business; a direct pipeline call with a
+    foreign expected business → 404 with the re-claim rolled back.
+25. operator body bound (§1.7 correction 2): declared Content-Length
+    over 16 KiB → `BODY_TOO_LARGE` before the body is read; oversized
+    streaming body without Content-Length → `BODY_TOO_LARGE` mid-stream;
+    malformed JSON → `INVALID_JSON`; all three with zero `fetchCharge`
+    entries, transaction depth 0 and unchanged inbox/payments/intents.
+26. normalized inbox identity (§1.7 correction 3): standard payload
+    persists `provider_payment_id`; nested raw payload (different field
+    names inside `data`) is normalized at verification, stored, and
+    recoverable with no top-level identity fields; discovery reads the
+    stored column; replay of the terminal row stays `duplicate`; payload
+    immutability (admin and app paths) and tenant-scoped discovery intact.
+27. provider payment id mismatch (§1.7 correction 4): a test-adapter
+    response echoing a different provider payment id →
+    `reconciliation_required` on the webhook path (no second payment, no
+    adjustments) and on Phase C recovery behind a concurrent-writer
+    simulation (invoice stays Pending, nothing funded).
+28. adjustment guard ordering (§1.7 correction 5): two interleaved
+    connections where the EARLIER-started transaction inserts SECOND →
+    the later insert carries the later `created_at` and wins the exact
+    `DISTINCT ON … created_at DESC` guard order; the blocking-adjustment
+    guard still sees the thread.
 
 Existing coverage retained: forged webhook (401, zero writes), duplicate
 webhook delivery, provider-outage fetch (503, zero writes — now with no
@@ -390,7 +513,7 @@ gates (D7), simulation-mode regression tests — all unchanged and green.
    needs the selected provider's account, request-id/event-id evidence and
    the §8 blockers cleared. Real-sandbox suites stay manual/opt-in.
 3. **USDG / FX partner integration (D9)** — outstanding.
-4. **Deployment blockers (§8)** — production migration (migrations 010–014
+4. **Deployment blockers (§8)** — production migration (migrations 010–016
    have only ever touched disposable local/CI databases; the shared
    Aiven and production databases are NOT migrated), Render/Aiven changes
    and production payment activation all remain blocked.

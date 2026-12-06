@@ -430,11 +430,74 @@ async function main() {
     await db.query("BEGIN");
     await db.query(await migration("014_planned_intent_expiry"));
     await db.query("COMMIT");
+    // 015/016 are plain DDL too (normalized webhook provider payment id +
+    // adjustment observation default): applied raw; their semantics are
+    // asserted once the payment sandbox context exists below.
+    await db.query("BEGIN");
+    await db.query(await migration("015_webhook_provider_payment_id"));
+    await db.query("COMMIT");
+    await db.query("BEGIN");
+    await db.query(await migration("016_adjustment_observation_ordering"));
+    await db.query("COMMIT");
 
     // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
     // these statements reach the constraints and triggers themselves rather
     // than stopping at a privilege check.
     const paymentContext = await createContext(db, "payment-sandbox");
+
+    // Migration 015 semantics: the adapter-normalized provider payment id
+    // is a first-class immutable inbox column written at INSERT.
+    const webhookColumn015 = await db.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema='public' AND table_name='provider_webhook_events'
+         AND column_name='provider_payment_id'`,
+    );
+    assert.ok(
+      webhookColumn015.rowCount === 1,
+      "provider_payment_id column missing on provider_webhook_events",
+    );
+    const insertWebhook015 = await db.query(
+      `INSERT INTO provider_webhook_events(provider,event_id,event_type,payload,provider_payment_id)
+       VALUES('fake','mig-015-1','charge.paid','{"eventId":"mig-015-1"}'::jsonb,'p15')
+       RETURNING provider_payment_id`,
+    );
+    assert.equal(
+      (insertWebhook015.rows[0] as { provider_payment_id: string })
+        .provider_payment_id,
+      "p15",
+      "provider_payment_id must be persisted at INSERT",
+    );
+    await assert.rejects(
+      db.query(
+        `UPDATE provider_webhook_events SET provider_payment_id='tampered'
+         WHERE provider='fake' AND event_id='mig-015-1'`,
+      ),
+      /Webhook events are append only/,
+      "provider_payment_id must be immutable like the payload",
+    );
+    // (No cleanup: the immutability trigger blocks DELETE by design, and
+    // each test:migrations run builds a fresh scratch database.)
+
+    // Migration 016 semantics: payment_adjustments.created_at defaults to
+    // clock_timestamp() — the ACTUAL insert instant — so a transaction
+    // that started earlier but inserted later cannot be ordered before a
+    // later inserter by findBlockingAdjustment (now() would freeze the
+    // transaction-start time and invert processing vs guard order).
+    const createdDefault016 = await db.query(
+      `SELECT column_default FROM information_schema.columns
+       WHERE table_schema='public' AND table_name='payment_adjustments'
+         AND column_name='created_at'`,
+    );
+    assert.ok(
+      String(
+        (createdDefault016.rows[0] as { column_default: string })
+          .column_default ?? "",
+      ).includes("clock_timestamp"),
+      `payment_adjustments.created_at default must be clock_timestamp; got: ${String(
+        (createdDefault016.rows[0] as { column_default: string })
+          .column_default,
+      )}`,
+    );
 
     // Migration 013/014 semantics: recovery-sourced adjustments carry an
     // explicit observation identity (never a fabricated event id), replay
@@ -1348,6 +1411,8 @@ async function main() {
           "012_deferred_webhook_outcome",
           "013_adjustment_observation_identity",
           "014_planned_intent_expiry",
+          "015_webhook_provider_payment_id",
+          "016_adjustment_observation_ordering",
         ],
       );
 

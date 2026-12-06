@@ -333,7 +333,21 @@ export const fakeAdapter: PixProviderAdapter = {
     } catch {
       throw new WebhookPayloadError();
     }
-    const body = parsed as Record<string, unknown>;
+    const raw = parsed as Record<string, unknown>;
+    // The adapter NORMALIZES whatever raw shape the provider sends; the
+    // caller only ever sees {eventId, providerPaymentId, eventType}.
+    const body =
+      webhookShape === "top"
+        ? raw
+        : (() => {
+            const data = raw.data as Record<string, unknown> | undefined;
+            if (!data) throw new WebhookPayloadError();
+            return {
+              eventId: data.event,
+              providerPaymentId: data.charge,
+              eventType: data.kind,
+            };
+          })();
     if (
       typeof body.eventId !== "string" ||
       body.eventId.length < 1 ||
@@ -395,6 +409,19 @@ export function __testOnlySetFakeCreateChargeFault(
   createChargeFault = fault;
 }
 
+/**
+ * Test-only raw webhook JSON shape. "top" (default) is the flat
+ * `{eventId, providerPaymentId, eventType}` shape. "nested" delivers the
+ * SAME identity under different field names inside `data` — proving the
+ * inbox persists the ADAPTER-NORMALIZED identity and that discovery /
+ * operator recovery never re-parse raw payload JSON with provider-specific
+ * top-level field names.
+ */
+let webhookShape: "top" | "nested" = "top";
+export function __testOnlySetFakeWebhookShape(shape: "top" | "nested"): void {
+  webhookShape = shape;
+}
+
 /** Test-only: observe every external-call entry (transaction-depth audit). */
 export function __testOnlySetFakeCallObserver(
   observer: ((kind: FakeCallKind) => void) | null,
@@ -409,6 +436,7 @@ export function __testOnlyResetFakeProvider(): void {
   createChargeFault = "none";
   callObserver = null;
   createChargeInputs.clear();
+  webhookShape = "top";
 }
 
 /** Test-only: every createCharge attempt for one intent idempotency key. */

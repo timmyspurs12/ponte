@@ -281,6 +281,14 @@ describe("migration-identity preflight", () => {
         result.applied.includes("014_planned_intent_expiry"),
         "migration 014 must be applied",
       );
+      assert.ok(
+        result.applied.includes("015_webhook_provider_payment_id"),
+        "migration 015 must be applied",
+      );
+      assert.ok(
+        result.applied.includes("016_adjustment_observation_ordering"),
+        "migration 016 must be applied",
+      );
     } finally {
       await pool.end().catch(() => {});
       await admin.end().catch(() => {});
@@ -540,6 +548,14 @@ describe("migration-identity preflight", () => {
       assert.ok(
         result.applied.includes("014_planned_intent_expiry"),
         "migration 014 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("015_webhook_provider_payment_id"),
+        "migration 015 must be applied by superuser",
+      );
+      assert.ok(
+        result.applied.includes("016_adjustment_observation_ordering"),
+        "migration 016 must be applied by superuser",
       );
       await superPool.end().catch(() => {});
     } finally {
