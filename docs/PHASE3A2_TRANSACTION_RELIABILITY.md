@@ -363,8 +363,12 @@ now requires ALL of — existing outcome `deferred`, persisted `event_type`
 `IS NOT DISTINCT FROM EXCLUDED.event_type`, and persisted
 `provider_payment_id` `IS NOT DISTINCT FROM EXCLUDED.provider_payment_id`
 (NULL-safe). The `DO UPDATE` still touches only the maintenance columns
-(`outcome`, `processed_at`) — the original normalized identity and raw
-payload are never overwritten. A conflicting identity gets `rowCount` 0
+(`outcome`, `processed_at`) — the original normalized identity and the
+stored JSONB `payload` value are never overwritten. The regression test
+asserts `deepStrictEqual` of the stored payload against its pre-conflict
+value after each conflicting delivery: the guarantee is preservation of
+the stored JSONB payload VALUE, not byte-identity of the original raw
+HTTP bytes. A conflicting identity gets `rowCount` 0
 and surfaces as the **`duplicate` no-op** at both claim sites (fresh-
 unknown-charge path and phase-2 claim), BEFORE intent lock, correlation,
 adjustment insertion or funding: the original row keeps its identity and
@@ -377,10 +381,11 @@ from the persisted columns) — re-claims and processes exactly as before.
 Regression test (contract suite, item 29): event X deferred for payment
 A → same event id delivered with payment B (completed, PAID intent — the
 case that would fund if wrongly re-claimed) → `duplicate` no-op, inbox row
-still `deferred` with A's identity and untouched maintenance columns,
-zero payments/adjustments on both invoices and both intents unchanged;
-same event id with payment A but `charge.refunded` → also `duplicate`,
-original `event_type` preserved; Phase C for A completes → genuine same-
+still `deferred` with A's identity, untouched maintenance columns and a
+`deepStrictEqual` payload, zero payments/adjustments on both invoices
+and both intents unchanged; same event id with payment A but
+`charge.refunded` → also `duplicate`, original `event_type` and stored
+payload preserved (`deepStrictEqual`); Phase C for A completes → genuine same-
 identity redelivery → `processed`, invoice A `Funded` with exactly one
 payment, further redelivery `duplicate`; payment B never funded. The
 existing concurrent provider/operator recovery tests are unchanged and
@@ -532,12 +537,13 @@ now 56/56):
     guard still sees the thread.
 29. deferred re-claim identity consistency (§1.8): event X deferred for
     payment A → same event id with payment B (completed PAID intent) →
-    `duplicate` no-op, inbox row keeps A's identity and stays deferred,
-    no payment/adjustment on either invoice; same id with payment A but
-    a different event type → also `duplicate`, original identity
-    preserved; Phase C for A completes → genuine retry processes and
-    funds exactly once (further redelivery `duplicate`); payment B never
-    funded.
+    `duplicate` no-op, inbox row keeps A's identity and stays deferred
+    with the stored JSONB payload `deepStrictEqual` to its pre-conflict
+    value, no payment/adjustment on either invoice; same id with payment
+    A but a different event type → also `duplicate`, original identity
+    and stored payload preserved; Phase C for A completes → genuine
+    retry processes and funds exactly once (further redelivery
+    `duplicate`); payment B never funded.
 
 Existing coverage retained: forged webhook (401, zero writes), duplicate
 webhook delivery, provider-outage fetch (503, zero writes — now with no

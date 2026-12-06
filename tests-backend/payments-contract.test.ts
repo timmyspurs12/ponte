@@ -3637,7 +3637,11 @@ test("deferred re-claim requires full normalized identity match (identity consis
     String(original.processed_at),
     "conflicting delivery must not touch the maintenance columns",
   );
-  assert.equal(afterConflict.payload.data, undefined, "raw payload untouched");
+  assert.deepStrictEqual(
+    afterConflict.payload,
+    original.payload,
+    "stored JSONB payload value must be preserved by the conflicting delivery",
+  );
   // Neither payment was funded; nothing was adjusted.
   assert.equal((await paymentRows(invoiceA.id)).length, 0);
   assert.equal((await paymentRows(invoiceB.id)).length, 0);
@@ -3673,6 +3677,16 @@ test("deferred re-claim requires full normalized identity match (identity consis
   assert.equal(afterTypeConflict.provider_payment_id, providerA);
   assert.equal(afterTypeConflict.event_type, "charge.paid");
   assert.equal(afterTypeConflict.outcome, "deferred");
+  assert.equal(
+    String(afterTypeConflict.processed_at),
+    String(original.processed_at),
+    "type-conflicting delivery must not touch the maintenance columns",
+  );
+  assert.deepStrictEqual(
+    afterTypeConflict.payload,
+    original.payload,
+    "stored JSONB payload value must be preserved by the type-conflicting delivery",
+  );
   assert.equal((await adjustmentRows(invoiceA.id)).length, 0);
   assert.equal((await paymentRows(invoiceA.id)).length, 0);
 
