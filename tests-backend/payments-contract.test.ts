@@ -238,6 +238,13 @@ async function inboxRow(eventId: string) {
   return result.rows[0];
 }
 
+async function inboxCount(): Promise<number> {
+  const result = await pool.query<{ count: string }>(
+    "SELECT count(*)::text AS count FROM provider_webhook_events WHERE provider='fake'",
+  );
+  return Number(result.rows[0].count);
+}
+
 async function evidenceCount(invoiceId: string): Promise<number> {
   const result = await pool.query<{ count: string }>(
     "SELECT count(*)::text AS count FROM route_decision_evidence WHERE business_id=$1 AND invoice_id=$2",
@@ -764,6 +771,53 @@ test("forged webhook deliveries write nothing (401)", async () => {
   assert.equal(await invoiceStatus(invoice.id), "Pending payment");
   assert.equal((await paymentRows(invoice.id)).length, 0);
   assert.equal((await intentRow(charge.id)).status, "pending");
+});
+
+test("signed webhook deliveries with non-object JSON roots fail closed (400)", async () => {
+  useSandbox();
+  const invoice = await createPending();
+  const charge = await createCharge(invoice.id);
+  __testOnlySetFakeChargeState(charge.providerPaymentId, {
+    status: "paid",
+    paidAt: new Date().toISOString(),
+  });
+  const before = await inboxCount();
+  // Correctly signed raw bodies whose root is NOT a JSON object: `null`,
+  // array, string, number and boolean must all fail through
+  // WebhookPayloadError (400 INVALID_WEBHOOK_EVENT) — never an uncaught
+  // TypeError surfaced as 500 INTERNAL_ERROR, and never a write of any
+  // kind (inbox row, payment, adjustment, or state change).
+  const roots = ["null", "[1,2,3]", '"a-string"', "42", "true"];
+  for (const text of roots) {
+    const response = await webhookPOST(
+      new Request("http://localhost/api/webhooks/pix/fake", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fake-signature": fakeWebhookSignature(text, FAKE_SECRET),
+        },
+        body: text,
+      }),
+      { params: Promise.resolve({ provider: "fake" }) },
+    );
+    assert.equal(response.status, 400, `root ${text}`);
+    const payload = (await response.json()) as any;
+    assert.equal(
+      payload.error.code,
+      "INVALID_WEBHOOK_EVENT",
+      `root ${text}`,
+    );
+
+    assert.equal(await inboxCount(), before, `root ${text} wrote no inbox row`);
+    assert.equal(
+      await invoiceStatus(invoice.id),
+      "Pending payment",
+      `root ${text}`,
+    );
+    assert.equal((await paymentRows(invoice.id)).length, 0, `root ${text}`);
+    assert.equal((await adjustmentRows(invoice.id)).length, 0, `root ${text}`);
+    assert.equal((await intentRow(charge.id)).status, "pending", `root ${text}`);
+  }
 });
 
 test("verified paid webhook funds exactly once with provider audit attribution (D3/D5)", async () => {

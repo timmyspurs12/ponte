@@ -333,6 +333,12 @@ export const fakeAdapter: PixProviderAdapter = {
     } catch {
       throw new WebhookPayloadError();
     }
+    // A correctly signed body must still be a JSON object at the root:
+    // `null`, arrays and other primitives cannot carry the required
+    // identity fields (property access on `null` would throw a TypeError
+    // that surfaces as 500 INTERNAL_ERROR instead of the contract's 400).
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      throw new WebhookPayloadError();
     const raw = parsed as Record<string, unknown>;
     // The adapter NORMALIZES whatever raw shape the provider sends; the
     // caller only ever sees {eventId, providerPaymentId, eventType}.
