@@ -420,11 +420,71 @@ async function main() {
       ),
       /provider_webhook_events_outcome_check/,
     );
+    // 013/014 are plain DDL (dual adjustment observation identity +
+    // planned expiry): applied raw here; their CHECK/unique/column
+    // semantics are driven directly further below, once the payment
+    // sandbox context exists.
+    await db.query("BEGIN");
+    await db.query(await migration("013_adjustment_observation_identity"));
+    await db.query("COMMIT");
+    await db.query("BEGIN");
+    await db.query(await migration("014_planned_intent_expiry"));
+    await db.query("COMMIT");
 
     // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
     // these statements reach the constraints and triggers themselves rather
     // than stopping at a privilege check.
     const paymentContext = await createContext(db, "payment-sandbox");
+
+    // Migration 013/014 semantics: recovery-sourced adjustments carry an
+    // explicit observation identity (never a fabricated event id), replay
+    // of the same observation is rejected, exactly one identity must be
+    // set, and every new intent persists planned_expires_at.
+    {
+      const obsInvoice = randomUUID();
+      await db.query(
+        "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,'2500001','Draft',$4)",
+        [
+          obsInvoice,
+          paymentContext.businessId,
+          `OBS-${obsInvoice}`,
+          JSON.stringify(invoiceData(obsInvoice, `OBS-${obsInvoice}`)),
+        ],
+      );
+      const obsIntent = randomUUID();
+      await db.query(
+        "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,planned_expires_at) VALUES($1,$2,$3,'fake',$4,100,'creating',clock_timestamp() + interval '30 minutes')",
+        [obsIntent, paymentContext.businessId, obsInvoice, `${paymentContext.businessId}:${obsInvoice}`],
+      );
+      const obsRef = `obs_ref_${randomUUID()}`;
+      const obsInsert = (eventId: unknown, observationId: unknown) =>
+        db.query(
+          "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id,provider_observation_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','10',$5,$6,$7)",
+          [randomUUID(), paymentContext.businessId, obsInvoice, obsIntent, obsRef, eventId, observationId],
+        );
+      // Recovery-sourced observation: no event id, explicit observation id.
+      await obsInsert(null, `recovery:${obsIntent}:abc123`);
+      // Same observation replayed → replay protection (NULLS NOT DISTINCT unique).
+      await assert.rejects(
+        obsInsert(null, `recovery:${obsIntent}:abc123`),
+        (error: unknown) => (error as { code?: string }).code === "23505",
+      );
+      // Exactly one identity may be set — never both, never neither.
+      await assert.rejects(
+        obsInsert(randomUUID(), `recovery:${obsIntent}:other`),
+        /payment_adjustments_observation_source_check/,
+      );
+      await assert.rejects(
+        obsInsert(null, null),
+        /payment_adjustments_observation_source_check/,
+      );
+      // 014: planned expiry is persisted at the actual insertion.
+      const planned = await db.query(
+        "SELECT planned_expires_at FROM payment_intents WHERE id=$1",
+        [obsIntent],
+      );
+      assert.notEqual(planned.rows[0].planned_expires_at, null);
+    }
     // D3 actor model: user rows carry actor_id with no ref; provider/system
     // actors are ref-only. Every other combination is rejected.
     await db.query(
@@ -1286,6 +1346,8 @@ async function main() {
           "010_payment_provider_sandbox",
           "011_intent_creation_lifecycle",
           "012_deferred_webhook_outcome",
+          "013_adjustment_observation_identity",
+          "014_planned_intent_expiry",
         ],
       );
 

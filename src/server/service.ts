@@ -23,7 +23,12 @@ import { mapEvidenceError } from "./evidence/error-boundary";
 import { resolveEvidencePreparationDependencies } from "./evidence/production-routing-config";
 import { invoiceEvidenceStatus } from "./evidence/status";
 import { paymentsMode } from "./payments/mode";
-import { chargeMatchesIntent, classifyAndApply } from "./payments/webhook";
+import {
+  applyAuthoritativeObservation,
+  chargeMatchesIntent,
+  recoveryObservationId,
+  recoverDeferredWebhook,
+} from "./payments/webhook";
 import {
   ChargeNotFoundError,
   ProviderConfigError,
@@ -123,6 +128,13 @@ interface ExecuteTestDependencies {
  */
 export interface ChargeCreationTestHooks {
   beforePhaseC?: () => void | Promise<void>;
+  /**
+   * Runs INSIDE the Phase A transaction immediately before the intent
+   * INSERT (locks already held). Sleeping here proves the planned expiry
+   * derives from `clock_timestamp()` at the actual insertion, not the
+   * transaction-start `now()` of `created_at`.
+   */
+  beforeIntentInsert?: () => void | Promise<void>;
 }
 
 /** Normal API entrypoint: Routing selects preparation dependencies through the fail-closed evidence composition point. */
@@ -193,6 +205,48 @@ async function executeWithDependencies(
     method === "GET"
   )
     return { mode: paymentsMode() };
+  // Operator-controlled deferred-webhook recovery (D8): authenticated
+  // session, never unauthenticated, never a background scheduler. Discovery
+  // lists this business's recoverable deferred events; recovery re-runs the
+  // normal verified pipeline on the persisted immutable payload.
+  if (
+    parts[0] === "payments" &&
+    parts[1] === "webhooks" &&
+    parts[2] === "deferred" &&
+    parts.length === 3
+  ) {
+    if (method === "GET")
+      return transaction(async (db) =>
+        (await repository.listDeferredWebhookEvents(db, [ctx.business])).rows,
+      );
+    if (method !== "POST") fail(405, "METHOD_NOT_ALLOWED");
+    if (ctx.role === "viewer") fail(403, "FORBIDDEN");
+    if (!sameOrigin(request)) fail(403, "ORIGIN_REJECTED");
+    if (
+      !request.headers
+        .get("content-type")
+        ?.toLowerCase()
+        .startsWith("application/json")
+    )
+      fail(415, "UNSUPPORTED_MEDIA_TYPE");
+    let recoverBody: unknown;
+    try {
+      recoverBody = JSON.parse(await request.text());
+    } catch {
+      fail(400, "INVALID_JSON");
+    }
+    const recoverInput = z
+      .object({ provider: z.string().min(1).max(64), eventId: z.string().min(1).max(200) })
+      .strict()
+      .parse(recoverBody);
+    // No API idempotency key: the inbox claim IS the idempotency (atomic
+    // deferred re-claim), and a repeated attempt is a clean 409.
+    return recoverDeferredWebhook(
+      recoverInput.provider,
+      recoverInput.eventId,
+      ctx.business,
+    );
+  }
   if (parts[0] !== "invoices") fail(404, "NOT_FOUND");
   const id = parts[1] ? uuid.parse(parts[1]) : undefined,
     resource = parts[2];
@@ -611,8 +665,9 @@ async function createChargeIntent(
     // backstop, this pre-check gives the documented 409 code.
     if (live.rowCount) fail(409, "LIVE_INTENT_EXISTS");
     const intentId = randomUUID();
-    let createdAt: Date;
+    let plannedExpiresAt: Date;
     try {
+      if (hooks?.beforeIntentInsert) await hooks.beforeIntentInsert();
       const inserted = await repository.insertCreatingPaymentIntent(db, [
         intentId,
         ctx.business,
@@ -622,13 +677,13 @@ async function createChargeIntent(
         invoice.fundingMinor,
         key,
       ]);
-      createdAt = inserted.rows[0].created_at as Date;
+      plannedExpiresAt = inserted.rows[0].planned_expires_at as Date;
     } catch (error) {
       if ((error as { code?: string }).code === "23505")
         fail(409, "LIVE_INTENT_EXISTS");
       throw error;
     }
-    return { kind: "created" as const, intentId, invoice, createdAt };
+    return { kind: "created" as const, intentId, invoice, plannedExpiresAt };
   });
 
   if (phaseA.kind === "replay") return phaseA.response;
@@ -653,15 +708,22 @@ async function createChargeIntent(
 
   const intentId = phaseA.kind === "recover" ? phaseA.intent.id : phaseA.intentId;
   const invoice = phaseA.invoice;
-  // The intended expiry is a deterministic function of the DURABLE intent
-  // creation timestamp (Phase A), never of the current clock: every retry
-  // of the same logical charge sends identical creation parameters
-  // (same intent UUID idempotency key, same expiresAt, same amount and
-  // external reference) to the provider.
-  const intentCreatedAt =
-    phaseA.kind === "recover" ? phaseA.intent.created_at : phaseA.createdAt;
+  // The intended expiry is the DURABLE planned value persisted by Phase A
+  // (`planned_expires_at`, migration 014 — clock_timestamp() at the actual
+  // INSERT, never the transaction-start `now()` of `created_at` and never
+  // Date.now() at retry time): every retry of the same logical charge
+  // sends byte-identical creation parameters (same intent UUID idempotency
+  // key, same expiresAt, same amount and external reference). Rows created
+  // before 014 fall back to the historical created_at + 30 min formula.
+  const plannedSource =
+    phaseA.kind === "recover"
+      ? (phaseA.intent.planned_expires_at ?? phaseA.intent.created_at)
+      : phaseA.plannedExpiresAt;
   const plannedExpiry = new Date(
-    new Date(intentCreatedAt).getTime() + 30 * 60000,
+    new Date(plannedSource).getTime() +
+      (phaseA.kind === "recover" && !phaseA.intent.planned_expires_at
+        ? 30 * 60000
+        : 0),
   ).toISOString();
 
   // ---- Phase B: the provider call — outside every transaction/lock ----
@@ -763,13 +825,18 @@ async function createChargeIntent(
         current.status,
         current.status,
       ]);
-      // Recovery may re-read an ALREADY-AUTHORITATIVE charge (e.g. paid
-      // before Phase C ran). Persist Phase C first (above), then apply the
-      // recovered status through the SAME validated logic the webhook uses:
-      // correlation (D5) → classifyAndApply (invoice lock, adjustment guard,
-      // funds-available rules, D4/D6 branches). A correlation conflict goes
-      // sticky reconciliation — never a silent fund on mismatching facts.
-      if (reconciled && reconciled.classification.normalized !== "pending") {
+      // Recovery may re-read an ALREADY-AUTHORITATIVE charge (paid,
+      // refunded, disputed — whatever the provider knows NOW). Persist
+      // Phase C first (above), then apply the observation through the
+      // SAME pipeline the webhook uses — correlation (D5) →
+      // applyAuthoritativeObservation = D6 adjustment sync FIRST (refund/
+      // dispute rows + provider-attributed mirrors, deterministic recovery
+      // observation identity, invoice lock) → classification/funding
+      // switch (funds-available, D4/D6 guards). No path can fund without
+      // the adjustment ledger the routing guard reads. A correlation
+      // conflict goes sticky reconciliation — never a silent fund on
+      // mismatching facts.
+      if (reconciled) {
         if (!chargeMatchesIntent(row as IntentRow, reconciled)) {
           await repository.updatePaymentIntentStatus(db, [
             intentId,
@@ -778,11 +845,15 @@ async function createChargeIntent(
             (row as IntentRow).paid_at,
           ]);
         } else {
-          await classifyAndApply(db, {
+          await applyAuthoritativeObservation(db, {
             provider: adapter.id,
             providerPaymentId: (row as IntentRow).provider_payment_id!,
             intent: row as IntentRow,
             charge: reconciled,
+            observation: {
+              source: "intent_recovery",
+              observationId: recoveryObservationId(intentId, reconciled),
+            },
           });
         }
         // Re-read so the stored response reflects the applied status.
@@ -821,6 +892,8 @@ interface IntentRow {
   qr_payload: string | null;
   provider_status: string | null;
   provider_expires_at: Date | string | null;
+  planned_expires_at: Date | string | null;
+  created_at: Date | string;
   paid_at: Date | string | null;
   status: string;
 }

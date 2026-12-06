@@ -632,6 +632,14 @@ describe(
           result.applied.includes("012_deferred_webhook_outcome"),
           `migration 012 must run; got ${result.applied.join(", ")}`,
         );
+        assert.ok(
+          result.applied.includes("013_adjustment_observation_identity"),
+          `migration 013 must run; got ${result.applied.join(", ")}`,
+        );
+        assert.ok(
+          result.applied.includes("014_planned_intent_expiry"),
+          `migration 014 must run; got ${result.applied.join(", ")}`,
+        );
 
         // The temporary SET-enabled self-grant must NOT survive: the admin
         // holds only the ADMIN OPTION membership in ponte_owner (INHERIT FALSE,

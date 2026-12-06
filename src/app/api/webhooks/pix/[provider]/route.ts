@@ -78,6 +78,24 @@ async function handler(
       raw,
       request.headers,
     );
+    // A `deferred` outcome is COMMITTED (durable inbox state — never rolled
+    // back to produce this response) but NOT processed: acknowledging it
+    // with 200 would tell the provider delivery succeeded and it may never
+    // retry, stranding the event. Answer 503 so the provider redelivers the
+    // SAME event id, which the atomic deferred re-claim then processes once
+    // Phase C has completed; operators have the authenticated D8 recovery
+    // endpoint for providers that do not retry.
+    if (result.outcome === "deferred")
+      return Response.json(
+        { error: { code: "WEBHOOK_DEFERRED" }, requestId },
+        {
+          status: 503,
+          headers: {
+            "Cache-Control": "no-store",
+            "Retry-After": "1",
+          },
+        },
+      );
     return Response.json(
       { data: result, requestId },
       { status: 200, headers: { "Cache-Control": "no-store" } },

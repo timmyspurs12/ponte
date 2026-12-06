@@ -1,5 +1,5 @@
 import "server-only";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { Invoice } from "../../lib/models";
 import * as repository from "../repository";
@@ -75,9 +75,46 @@ export interface PaymentIntentRow {
 const TERMINAL = new Set(["expired", "failed", "cancelled"]);
 const MONEY = new Set(["refunded", "partially_refunded", "disputed"]);
 
+/**
+ * Where an authoritative adjustment observation came from. Exactly one
+ * source: a genuine webhook event id (inbox FK) or a deterministic recovery
+ * observation id (migration 013) — never a fabricated event id.
+ */
+export type AdjustmentObservation =
+  | { source: "webhook_event"; eventId: string }
+  | { source: "intent_recovery"; observationId: string };
+
+/**
+ * Deterministic identity for a charge-recovery observation: the same intent
+ * observing the same refund/dispute state always maps to the same id (the
+ * adjustment insert is idempotent per observation), while any changed state
+ * (a refund grew, a dispute resolved) hashes differently and appends a new
+ * row — thread history is preserved, never rewritten.
+ */
+export function recoveryObservationId(
+  intentId: string,
+  charge: Pick<AuthoritativeCharge, "refunds" | "disputes">,
+): string {
+  const facts = [
+    ...charge.refunds.map(
+      (refund) => `refund:${refund.id}:${refund.status}:${refund.amountMinor}`,
+    ),
+    ...charge.disputes.map(
+      (dispute) => `dispute:${dispute.id}:${dispute.status}`,
+    ),
+  ]
+    .sort()
+    .join("|");
+  const hash = createHash("sha256")
+    .update(`${intentId}|${facts}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `recovery:${intentId}:${hash}`;
+}
+
 interface WebhookWorkArgs {
   provider: string;
-  eventId: string;
+  observation: AdjustmentObservation;
   providerPaymentId: string;
   intent: PaymentIntentRow;
   charge: AuthoritativeCharge;
@@ -118,16 +155,104 @@ export async function processProviderWebhook(
   } catch {
     throw new WebhookPayloadError();
   }
+  return processVerifiedEvent(provider, adapter, event, payload);
+}
 
+/**
+ * Operator-controlled recovery of ONE `deferred` inbox row (D8: an
+ * authenticated operator acts; there is no background scheduler). The row's
+ * payload was signature-verified on first receipt and is append-only, so
+ * the persisted event identity is reused verbatim; the authoritative charge
+ * is re-fetched OUTSIDE every transaction, and the normal claim → lock →
+ * correlate → adjust → classify pipeline runs unchanged — including the
+ * atomic deferred re-claim, so a concurrent provider redelivery of the
+ * same event id can never process or fund it twice.
+ *
+ * `expectedBusinessId` scopes the operator to their own tenant: an event
+ * whose charge already belongs to another business's intent is invisible
+ * (404). Terminal outcomes (`processed`, `ignored`,
+ * `reconciliation_required`) are never reprocessed (409).
+ */
+export async function recoverDeferredWebhook(
+  provider: string,
+  eventId: string,
+  expectedBusinessId: string,
+): Promise<WebhookResult> {
+  const { adapter } = preauthorizeWebhook(provider);
+  const rows = await transaction((db) =>
+    repository.findWebhookEvent(db, [provider, eventId]),
+  );
+  const row = rows.rows[0] as
+    | {
+        event_id: string;
+        event_type: string;
+        payload: unknown;
+        outcome: string | null;
+      }
+    | undefined;
+  if (!row) throw new ApiError(404, "NOT_FOUND");
+  if (row.outcome !== "deferred") throw new ApiError(409, "EVENT_NOT_DEFERRED");
+  const payload =
+    typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload;
+  const body = payload as {
+    eventId?: unknown;
+    providerPaymentId?: unknown;
+    eventType?: unknown;
+  };
+  if (
+    !body ||
+    body.eventId !== row.event_id ||
+    typeof body.providerPaymentId !== "string" ||
+    typeof body.eventType !== "string" ||
+    body.eventType !== row.event_type
+  )
+    throw new WebhookPayloadError();
+  // Tenant scoping (advisory — Phase 2 locks the intent regardless): a
+  // charge that already correlates to another business is not ours to run.
+  const intentRows = await transaction((db) =>
+    repository.findPaymentIntentByProviderPayment(db, [
+      provider,
+      body.providerPaymentId as string,
+    ]),
+  );
+  if (
+    intentRows.rowCount &&
+    (intentRows.rows[0] as { business_id: string }).business_id !==
+      expectedBusinessId
+  )
+    throw new ApiError(404, "NOT_FOUND");
+  return processVerifiedEvent(
+    provider,
+    adapter,
+    {
+      eventId: row.event_id,
+      providerPaymentId: body.providerPaymentId as string,
+      eventType: row.event_type,
+    },
+    payload,
+  );
+}
+
+/**
+ * Shared pipeline for a verified event identity (fresh delivery or operator
+ * recovery of the persisted deferred payload).
+ *
+ * Phase 1 (§5.9): the authoritative re-read runs BEFORE any transaction
+ * opens, so no row lock or inbox claim is ever held across a provider
+ * call. Outage → clean 503 with zero writes; an unknown charge is
+ * recorded as reconciliation in the tiny claim transaction below.
+ */
+async function processVerifiedEvent(
+  provider: string,
+  adapter: PixProviderAdapter,
+  event: { eventId: string; providerPaymentId: string; eventType: string },
+  payload: unknown,
+): Promise<WebhookResult> {
   const identity = {
     eventId: event.eventId,
     providerPaymentId: event.providerPaymentId,
   };
 
-  // Phase 1 (§5.9): the authoritative re-read runs BEFORE any transaction
-  // opens, so no row lock or inbox claim is ever held across a provider
-  // call. Outage → clean 503 with zero writes; an unknown charge is
-  // recorded as reconciliation in the tiny claim transaction below.
   let charge: AuthoritativeCharge;
   try {
     charge = await adapter.fetchCharge(event.providerPaymentId);
@@ -152,7 +277,9 @@ export async function processProviderWebhook(
 
   // Phase 2: one short transaction — claim → lock → correlate → apply.
   return transaction(async (db) => {
-    // 3. Durable replay guard, claimed inside this transaction.
+    // 3. Durable replay guard, claimed inside this transaction. For a
+    //    deferred row this is the ATOMIC re-claim (012): exactly one of a
+    //    concurrent provider redelivery / operator recovery wins.
     const claimed = await repository.insertWebhookEvent(db, [
       provider,
       event.eventId,
@@ -174,7 +301,10 @@ export async function processProviderWebhook(
       // The charge exists (phase 1 fetched it) but Phase C has not
       // persisted provider_payment_id yet — TEMPORARILY uncorrelatable.
       // Record `deferred`: the same event id may re-claim this row once
-      // recovery completes the intent; terminal outcomes never do.
+      // recovery completes the intent; terminal outcomes never do. The
+      // ROUTE answers such a claim with a retryable 503 (never a 200), so
+      // a real provider keeps redelivering; operators recover it through
+      // the authenticated D8 endpoint when the provider does not.
       await repository.markWebhookProcessed(db, [
         provider,
         event.eventId,
@@ -214,29 +344,14 @@ export async function processProviderWebhook(
       return { outcome: "ignored", ...identity };
     }
 
-    // 7. D6 adjustment sync BEFORE classification so the routing guard sees
-    //    refund/dispute facts no matter how the status classifies.
-    const sync = await syncAdjustments(db, {
-      provider,
-      eventId: event.eventId,
-      intent,
-      charge,
-    });
-    if (sync === "reconciliation_required") {
-      await repository.markWebhookProcessed(db, [
-        provider,
-        event.eventId,
-        "reconciliation_required",
-      ]);
-      return { outcome: "reconciliation_required", ...identity };
-    }
-
-    // 8. Classification switch — state driven ONLY by the re-read (D5/D6).
-    const outcome = await classifyAndApply(db, {
+    // 7+8. D6 adjustment sync BEFORE classification (D5/D6) — the one
+    //    authoritative-observation pipeline, shared with charge recovery.
+    const outcome = await applyAuthoritativeObservation(db, {
       provider,
       providerPaymentId: event.providerPaymentId,
       intent,
       charge,
+      observation: { source: "webhook_event", eventId: event.eventId },
     });
 
     // 9. Record the outcome on the claim, then commit (§5.3 steps 8–9).
@@ -246,6 +361,28 @@ export async function processProviderWebhook(
       outcome,
     ]);
     return { outcome, ...identity };
+  });
+}
+
+/**
+ * Apply one authoritative charge observation: D6 adjustment synchronisation
+ * FIRST (refund/dispute rows + provider-attributed mirrors under the
+ * invoice lock), then the classification/funding switch. Charge recovery
+ * and webhook processing both go through this function, so no path can
+ * fund without first persisting the adjustment ledger the D6 routing
+ * guard reads.
+ */
+export async function applyAuthoritativeObservation(
+  db: PoolClient,
+  args: WebhookWorkArgs,
+): Promise<"processed" | "reconciliation_required"> {
+  const sync = await syncAdjustments(db, args);
+  if (sync === "reconciliation_required") return "reconciliation_required";
+  return classifyAndApply(db, {
+    provider: args.provider,
+    providerPaymentId: args.providerPaymentId,
+    intent: args.intent,
+    charge: args.charge,
   });
 }
 
@@ -269,9 +406,13 @@ export async function processProviderWebhook(
  */
 async function syncAdjustments(
   db: PoolClient,
-  args: Pick<WebhookWorkArgs, "provider" | "eventId" | "intent" | "charge">,
+  args: Pick<WebhookWorkArgs, "provider" | "observation" | "intent" | "charge">,
 ): Promise<void | "reconciliation_required"> {
-  const { provider, eventId, intent, charge } = args;
+  const { provider, observation, intent, charge } = args;
+  const providerEventId =
+    observation.source === "webhook_event" ? observation.eventId : null;
+  const providerObservationId =
+    observation.source === "intent_recovery" ? observation.observationId : null;
   if (!charge.refunds.length && !charge.disputes.length) return;
   const invoiceRows = await repository.findInvoice(
     db,
@@ -304,7 +445,8 @@ async function syncAdjustments(
       status,
       amountMinor,
       reference,
-      eventId,
+      providerEventId,
+      providerObservationId,
     ]);
     if (!inserted.rowCount) return; // replayed observation: row + event both once
     // Provider-attributed activity mirror (D3): actor is the provider, the
@@ -324,7 +466,9 @@ async function syncAdjustments(
           providerReference: reference,
           adjustmentStatus: status,
           amountMinor,
-          providerEventId: eventId,
+          ...(providerEventId !== null
+            ? { providerEventId }
+            : { providerObservationId }),
         }),
         invoice.status,
         invoice.status,
@@ -376,7 +520,7 @@ export function chargeMatchesIntent(
 
 export async function classifyAndApply(
   db: PoolClient,
-  args: Omit<WebhookWorkArgs, "eventId">,
+  args: Omit<WebhookWorkArgs, "observation">,
 ): Promise<"processed" | "reconciliation_required"> {
   const { provider, providerPaymentId, intent, charge } = args;
   const cls = charge.classification;
@@ -511,7 +655,7 @@ export async function classifyAndApply(
  */
 async function fundInvoice(
   db: PoolClient,
-  args: Omit<WebhookWorkArgs, "eventId"> & { invoice: Invoice },
+  args: Omit<WebhookWorkArgs, "observation"> & { invoice: Invoice },
 ): Promise<"processed"> {
   const { provider, providerPaymentId, intent, charge, invoice } = args;
   const paymentId = randomUUID();

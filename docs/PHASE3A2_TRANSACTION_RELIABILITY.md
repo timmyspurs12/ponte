@@ -16,7 +16,7 @@ unchanged. Unrelated PRs #45, #13 and #15 were not touched.
 
 ## 1. What changed
 
-### 1.1 Forward-only migrations `011_intent_creation_lifecycle.sql` and `012_deferred_webhook_outcome.sql`
+### 1.1 Forward-only migrations `011`–`014`
 
 The Phase 3A.1 schema assumed a provider round-trip had already happened
 (`provider_payment_id` and `qr_payload` were `NOT NULL`, and the status
@@ -36,6 +36,26 @@ widens exactly one CHECK constraint — `provider_webhook_events_outcome_check`
 `'deferred'`, the recoverable webhook state described in §1.5. Forward-only:
 no row is rewritten, no grant, index, trigger or tenant-integrity object is
 touched.
+
+Migration `013_adjustment_observation_identity.sql` gives
+`payment_adjustments` an explicit observation identity that is NOT a
+webhook delivery: `provider_event_id` becomes nullable (FK unchanged,
+still enforced when set), a new `provider_observation_id text` column
+carries deterministic recovery identities (`recovery:<intent>:<state-hash>`),
+a CHECK enforces exactly-one-of-the-two, and the replay uniqueness becomes
+`UNIQUE NULLS NOT DISTINCT (provider, provider_reference, kind,
+provider_event_id, provider_observation_id)` — for event-sourced rows this
+is exactly the previous unique key, and recovery-sourced rows get the same
+at-most-once guarantee per observation. No fabricated event ids, no weakened
+replay protection, no row rewrites.
+
+Migration `014_planned_intent_expiry.sql` adds
+`payment_intents.planned_expires_at timestamptz`, written once by the
+Phase A INSERT as `clock_timestamp() + interval '30 minutes'` (the ACTUAL
+insertion instant — `created_at`'s `now()` is the transaction start and
+keeps its general-purpose semantics) and backfilled for existing rows with
+the historical `created_at + 30 min` formula. Deliberately not
+app-updatable: no application UPDATE ever names it.
 
 No tenant-integrity, uniqueness, audit or authorization constraint was
 weakened — uniqueness only grows. The privilege matrix gains UPDATE on the
@@ -107,7 +127,18 @@ Failure matrix:
    Phase C, after which it correlates and funds exactly once. Terminal
    outcomes (`processed`, `ignored`, `reconciliation_required`) stay
    terminal no-ops, so integrity conflicts can never be retried into a
-   funding operation.
+   funding operation. The route NEVER acknowledges a committed `deferred`
+   claim with 200 — it answers **HTTP 503 + `Retry-After`** (the record is
+   never rolled back to produce the response), so a real provider keeps
+   redelivering; because provider retry guarantees are unknown until D1,
+   an authenticated **operator recovery endpoint** (D8 — operator-driven,
+   no background scheduler) discovers this business's deferred events
+   (`GET /api/v1/payments/webhooks/deferred`) and reprocesses one
+   (`POST`, same endpoint, `{provider, eventId}`): session-authenticated,
+   non-viewer only, same-origin, tenant-scoped to the caller's business,
+   reusing the persisted event id + verified immutable payload and the
+   normal claim → fetch → correlate → adjust → classify pipeline. Terminal
+   outcomes answer `409 EVENT_NOT_DEFERRED` and are never reprocessed.
 
 ### 1.4 Fault injection in the `fake` adapter
 
@@ -178,10 +209,46 @@ Four defects raised in review of this PR, each fixed with a regression test:
    every attempt sends identical parameters (verified by comparing the
    fake's recorded `createCharge` inputs attempt-over-attempt).
 
-Restrictions for this round were honored: PR #51 was updated in place (no
-new implementation PR), no merge/deploy/Aiven/Render/production-migration
-action, no real provider API call or credential, and Phase 3A.1 /
-simulation-mode behavior, the provider-neutral adapter seam, composite
+### 1.6 Final independent-review corrections (same PR)
+
+Three further findings, each fixed with regression tests:
+
+1. **Deferred deliveries were acknowledged with HTTP 200.** A provider
+   treats 200 as final and may never redeliver, stranding the event even
+   though the `deferred` row was durable. The route now answers **503 +
+   `Retry-After`** after the committed claim (never rolling the record
+   back), and — because provider retry behavior is unknown before D1 — an
+   authenticated, tenant-scoped **operator recovery endpoint** (D8) lists
+   and reprocesses deferred events using the original persisted event id
+   and verified immutable payload, through the unchanged two-phase
+   pipeline (authoritative fetch outside any transaction, atomic deferred
+   re-claim inside it). Unauthenticated calls get 401, viewers 403,
+   non-deferred (terminal) rows 409; concurrent provider + operator
+   attempts cannot process or fund the same event twice.
+2. **The recovered-charge path bypassed D6 adjustment synchronisation.**
+   Phase C recovery called `classifyAndApply` without `syncAdjustments`,
+   so authoritative refunds/disputes read during recovery never reached
+   `payment_adjustments` or the provider-attributed `payment_events`
+   mirrors the routing guard depends on. Both paths now run the one
+   exported pipeline `applyAuthoritativeObservation` = **D6 adjustment
+   sync FIRST → classification/funding switch**, with recovery-sourced
+   rows carrying the migration-013 observation identity (deterministic
+   `recovery:<intent>:<state-hash>` — same observation replays to one row,
+   changed state appends to the same thread without erasing history).
+   Funding therefore can never proceed without the ledger, an unresolved
+   refund/dispute blocks routing exactly as on the webhook path, and no
+   path can produce a duplicate payment or activity event.
+3. **Planned expiry used the transaction-start `now()`.** Phase A takes
+   locks before the INSERT, so `created_at + 30 min` could understate the
+   intended expiry by any delay inside the transaction. Migration 014
+   persists `planned_expires_at` from `clock_timestamp()` at the actual
+   INSERT; every retry reads the same durable value (byte-identical
+   provider parameters), and `created_at` keeps its semantics.
+
+Restrictions for these rounds were honored: PR #51 was updated in place
+(no new implementation PR), no merge/deploy/Aiven/Render/production-
+migration action, no real provider API call or credential, and Phase 3A.1
+/ simulation-mode behavior, the provider-neutral adapter seam, composite
 tenant-integrity constraints, least-privilege grants and the
 transaction-boundary audit are unchanged (regression-tested below).
 
@@ -225,13 +292,13 @@ Local disposable PostgreSQL, full chain:
 | --- | --- |
 | `npm run lint` | pass |
 | `npx tsc --noEmit` | pass |
-| `npm run test:migrations` | pass — includes the 011 lifecycle block (Phase A shape, both creation states in the status CHECK, live-index blocking, per-business idempotency uniqueness, atomic Phase C completion with a single-writer guard), the 012 outcome-vocabulary block (`deferred` accepted, unknown outcome words still rejected by `provider_webhook_events_outcome_check`), and the full 010 tenant-integrity matrix |
-| `npm run test:backend` | **447 tests / 424 pass / 0 fail / 23 skip** (Phase 3A.1 baseline was 432/409/0/23; contract suite grew 36 → 43) |
+| `npm run test:migrations` | pass — includes the 011 lifecycle block (Phase A shape, both creation states in the status CHECK, live-index blocking, per-business idempotency uniqueness, atomic Phase C completion with a single-writer guard), the 012 outcome-vocabulary block (`deferred` accepted, unknown outcome words still rejected), the 013 observation-identity block (recovery-sourced adjustment accepted, same-observation replay rejected 23505, both/neither identities rejected by `payment_adjustments_observation_source_check`), the 014 planned-expiry column, and the full 010 tenant-integrity matrix |
+| `npm run test:backend` | **454 tests / 431 pass / 0 fail / 23 skip** (Phase 3A.1 baseline was 432/409/0/23; contract suite grew 36 → 50) |
 | `npm run build` | pass |
 | Playwright (`PONTE_BROWSER_FALLBACK=1 npm test`) | **25 passed** |
 
 New/changed contract tests (`tests-backend/payments-contract.test.ts`, suite
-now 43/43):
+now 50/50):
 
 1. duplicate charge-creation requests collapse onto one charge (same key →
    identical response, one intent, one provider charge, one audit event;
@@ -277,6 +344,31 @@ now 43/43):
     the durable `created_at` + 30 min.
 15. delayed out-of-order observation after funding → `processed` with no
     regression (paid intent stays paid, invoice stays Funded, one payment).
+16. early deferred delivery → committed claim + **retryable HTTP 503**
+    (`WEBHOOK_DEFERRED`), never a 200 (§1.6 correction 1).
+17. operator recovery without any provider redelivery (D8): discovery
+    listing contains the event, POST processes it exactly once (funded,
+    one payment, inbox `processed`), a repeated attempt gets
+    `409 EVENT_NOT_DEFERRED`, an unauthenticated caller gets 401 and a
+    viewer 403.
+18. concurrent provider redelivery + operator recovery of the SAME event
+    id → exactly one `processed`, the loser a no-op, one funding event.
+19. operator recovery of a permanent amount mismatch → terminal
+    `reconciliation_required`; every later attempt is 409, never a fund.
+20. recovery with a completed partial refund → D6 ledger row with the
+    recovery observation identity + provider-attributed mirror, funding
+    refused, routing guard blocks; same observation replayed twice keeps
+    one row/one mirror; same-key API replay changes nothing.
+21. recovery with an open dispute → dispute row + mirror, intent
+    `disputed`, no payment, routing guard blocks.
+22. recovery with an already-resolved dispute → funds exactly once with
+    one dispute row/mirror; replay adds nothing; a reopened observation
+    APPENDS to the same thread (history intact) and routing is blocked
+    again (`FUNDS_UNAVAILABLE`).
+23. planned expiry under an injected pre-INSERT delay → persisted
+    `planned_expires_at` reflects the actual insertion instant
+    (≥ delay after `created_at`), and the provider request carries exactly
+    that value; retry inputs deep-equal against the durable column.
 
 Existing coverage retained: forged webhook (401, zero writes), duplicate
 webhook delivery, provider-outage fetch (503, zero writes — now with no
@@ -298,7 +390,7 @@ gates (D7), simulation-mode regression tests — all unchanged and green.
    needs the selected provider's account, request-id/event-id evidence and
    the §8 blockers cleared. Real-sandbox suites stay manual/opt-in.
 3. **USDG / FX partner integration (D9)** — outstanding.
-4. **Deployment blockers (§8)** — production migration (migrations 010,
-   011 and 012 have only ever touched disposable local/CI databases; the shared
+4. **Deployment blockers (§8)** — production migration (migrations 010–014
+   have only ever touched disposable local/CI databases; the shared
    Aiven and production databases are NOT migrated), Render/Aiven changes
    and production payment activation all remain blocked.

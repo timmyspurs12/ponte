@@ -446,7 +446,7 @@ export const lockPaymentIntent = (db: PoolClient, values: unknown[]) =>
  */
 export const insertCreatingPaymentIntent = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,$4,$5,$6,'creating',$7) RETURNING created_at",
+    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key,planned_expires_at) VALUES($1,$2,$3,$4,$5,$6,'creating',$7,clock_timestamp() + interval '30 minutes') RETURNING created_at, planned_expires_at",
     values,
   );
 
@@ -539,6 +539,48 @@ export const insertWebhookEvent = (db: PoolClient, values: unknown[]) =>
     values,
   );
 
+/**
+ * One inbox row for operator recovery: the persisted, immutable payload is
+ * the verified delivery (signature-checked on receipt; the append-only
+ * trigger keeps it unchanged). Callers check `outcome === 'deferred'`
+ * themselves — terminal outcomes are never reprocessed.
+ */
+export const findWebhookEvent = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    "SELECT provider,event_id,event_type,payload,outcome,received_at FROM provider_webhook_events WHERE provider=$1 AND event_id=$2",
+    values,
+  );
+
+/**
+ * Discovery for operator-controlled recovery (D8): deferred events whose
+ * charge now correlates to THIS business's intent — i.e. the ones that are
+ * actually recoverable, and never another tenant's rows. Events whose Phase
+ * C has not completed yet have no intent and are not yet recoverable.
+ */
+export const listDeferredWebhookEvents = (db: PoolClient, values: unknown[]) =>
+  db.query(
+    `SELECT e.provider, e.event_id AS "eventId", e.event_type AS "eventType",
+            e.received_at AS "receivedAt",
+            e.payload->>'providerPaymentId' AS "providerPaymentId"
+     FROM provider_webhook_events e
+     JOIN payment_intents i
+       ON i.provider = e.provider
+      AND i.provider_payment_id = e.payload->>'providerPaymentId'
+     WHERE e.outcome = 'deferred' AND i.business_id = $1
+     ORDER BY e.received_at, e.event_id`,
+    values,
+  );
+
+/** Non-locking intent lookup by the provider's charge identity (tenant check). */
+export const findPaymentIntentByProviderPayment = (
+  db: PoolClient,
+  values: unknown[],
+) =>
+  db.query(
+    "SELECT id,business_id FROM payment_intents WHERE provider=$1 AND provider_payment_id=$2",
+    values,
+  );
+
 export const markWebhookProcessed = (db: PoolClient, values: unknown[]) =>
   db.query(
     "UPDATE provider_webhook_events SET processed_at=now(),outcome=$3 WHERE provider=$1 AND event_id=$2",
@@ -547,16 +589,24 @@ export const markWebhookProcessed = (db: PoolClient, values: unknown[]) =>
 
 /**
  * Append one refund/dispute observation. The replay identity is
- * (provider, provider_reference, kind, provider_event_id): one delivery can
- * record each adjustment at most once, while successive observations of the
- * SAME adjustment from different events (a refund growing, a dispute
- * reopened) persist as their own append-only rows. `provider_reference` is
- * the adjustment's OWN provider identity (refund id / dispute id), never the
- * payment reference.
+ * (provider, provider_reference, kind, <observation>) where <observation>
+ * is EXACTLY ONE of:
+ *   - `provider_event_id` — a genuine webhook delivery (FK → inbox), or
+ *   - `provider_observation_id` — a deterministic recovery observation
+ *     (`recovery:<intent>:<state-hash>`, migration 013), never a fabricated
+ *     event id;
+ * one observation can record each adjustment at most once, while successive
+ * DISTINCT observations of the SAME adjustment (a refund growing, a dispute
+ * reopened, webhook vs recovery re-read) persist as their own append-only
+ * rows. `provider_reference` is the adjustment's OWN provider identity
+ * (refund id / dispute id), never the payment reference.
+ *
+ * values: [id, business, invoice, intent, payment, provider, kind, status,
+ *          amountMinor, reference, providerEventId, providerObservationId]
  */
 export const insertPaymentAdjustment = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (provider,provider_reference,kind,provider_event_id) DO NOTHING",
+    "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id,provider_observation_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (provider,provider_reference,kind,provider_event_id,provider_observation_id) DO NOTHING",
     values,
   );
 
