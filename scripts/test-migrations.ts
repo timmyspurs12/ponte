@@ -439,6 +439,10 @@ async function main() {
     await db.query("BEGIN");
     await db.query(await migration("016_adjustment_observation_ordering"));
     await db.query("COMMIT");
+    // Migration 017 carries SET ROLE ownership-transfer choreography like
+    // migrations 008/009 — exercised by the real runner (the fresh-schema
+    // child below) and by the dedicated anchor-submission provisioning
+    // suite, not raw here.
 
     // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
     // these statements reach the constraints and triggers themselves rather
@@ -1413,6 +1417,7 @@ async function main() {
           "014_planned_intent_expiry",
           "015_webhook_provider_payment_id",
           "016_adjustment_observation_ordering",
+          "017_anchor_submission_recovery",
         ],
       );
 
