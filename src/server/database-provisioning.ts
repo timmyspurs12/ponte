@@ -494,6 +494,9 @@ export const TRIGGER_FUNCTIONS = [
   // helper keeps EXECUTE for `ponte_owner` and `ponte_anchor_transition`
   // (granted by Phase 2) — PUBLIC still never receives it.
   "enforce_evidence_outbox_transition()",
+  // Migration 017: the irreversible-consumption guard on the approval table —
+  // also invoker-mode and owner-owned; its body only compares NEW/OLD.
+  "enforce_anchor_artifact_clearance_immutable()",
 ] as const;
 
 /**

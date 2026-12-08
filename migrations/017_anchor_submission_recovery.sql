@@ -26,9 +26,11 @@
 --     a reverted / inconsistent anchor transaction. An approval row is
 --     created, the artifacts are cleared, and the approval is consumed — all
 --     inside one transaction (`ponte_clear_anchor_artifacts`). Consumed rows
---     are never deleted (no DELETE is granted to any runtime role), and a
+--     are never deleted (no DELETE is granted to any runtime role), a
 --     partial unique index guarantees at most ONE unconsumed approval per
---     (outbox_id, artifact_fingerprint).
+--     (outbox_id, artifact_fingerprint), and a BEFORE UPDATE trigger makes
+--     consumption irreversible: NULL -> timestamp exactly once, never back,
+--     never moved, with every other column immutable.
 --
 --  3. `ponte_anchor_artifact_fingerprint(...)` — the canonical SHA-256
 --     fingerprint over the domain tag + length-prefixed OLD artifact values
@@ -119,9 +121,7 @@ CREATE TABLE anchor_artifact_clearance (
     CHECK (approved_at <= now()),
   consumed_at timestamptz CHECK (
     consumed_at IS NULL OR consumed_at >= approved_at
-  ),
-  CONSTRAINT anchor_artifact_clearance_consumed_once
-    CHECK (consumed_at IS NULL OR consumed_at IS NOT NULL)
+  )
 );
 
 -- Exactly one unconsumed approval per (outbox, fingerprint): a second
@@ -155,6 +155,61 @@ BEGIN
     RAISE EXCEPTION 'anchor_artifact_clearance_history index missing';
   END IF;
 END $$;
+
+-- Irreversible consumption: a BEFORE UPDATE guard (003 house style,
+-- invoker-mode, owner-owned) replacing the tautological
+-- `anchor_artifact_clearance_consumed_once` CHECK (it read `consumed_at IS
+-- NULL OR consumed_at IS NOT NULL` — always true, enforcing nothing). This
+-- trigger is the database-level invariant:
+--   * approval identity and audit metadata are immutable (every column
+--     except consumed_at must be IS NOT DISTINCT FROM unchanged),
+--   * consumption is one-way: NULL may become a timestamp exactly once; a
+--     consumed timestamp can never return to NULL or move to another value.
+-- INSERT is untouched: approvals are born unconsumed (`consumed_at` NULL),
+-- exactly as `ponte_clear_anchor_artifacts` writes them before its consume
+-- UPDATE in the same transaction. Both refusals raise 23514 — the SQLSTATE
+-- the constraint it replaces would have produced.
+CREATE FUNCTION enforce_anchor_artifact_clearance_immutable()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  IF NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.outbox_id IS DISTINCT FROM OLD.outbox_id
+     OR NEW.evidence_public_id IS DISTINCT FROM OLD.evidence_public_id
+     OR NEW.chain_id IS DISTINCT FROM OLD.chain_id
+     OR NEW.registry_address IS DISTINCT FROM OLD.registry_address
+     OR NEW.transaction_hash IS DISTINCT FROM OLD.transaction_hash
+     OR NEW.artifact_fingerprint IS DISTINCT FROM OLD.artifact_fingerprint
+     OR NEW.artifact_path IS DISTINCT FROM OLD.artifact_path
+     OR NEW.git_commit_sha IS DISTINCT FROM OLD.git_commit_sha
+     OR NEW.git_blob_sha IS DISTINCT FROM OLD.git_blob_sha
+     OR NEW.git_remote_ref IS DISTINCT FROM OLD.git_remote_ref
+     OR NEW.remote_verified_at IS DISTINCT FROM OLD.remote_verified_at
+     OR NEW.clearance_note IS DISTINCT FROM OLD.clearance_note
+     OR NEW.approved_by IS DISTINCT FROM OLD.approved_by
+     OR NEW.approved_at IS DISTINCT FROM OLD.approved_at
+  THEN
+    RAISE EXCEPTION 'clearance_approval_immutable'
+      USING ERRCODE = '23514';
+  END IF;
+  IF OLD.consumed_at IS NOT NULL
+     AND NEW.consumed_at IS DISTINCT FROM OLD.consumed_at THEN
+    RAISE EXCEPTION 'clearance_consumption_irreversible'
+      USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER enforce_anchor_artifact_clearance_immutable
+  BEFORE UPDATE ON anchor_artifact_clearance
+  FOR EACH ROW
+  EXECUTE FUNCTION enforce_anchor_artifact_clearance_immutable();
+
+-- Owner-owned invoker trigger: PUBLIC never receives EXECUTE (Phase 2
+-- re-asserts this through TRIGGER_FUNCTIONS).
+REVOKE EXECUTE ON FUNCTION enforce_anchor_artifact_clearance_immutable() FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------
 -- 3. The canonical artifact fingerprint (INVOKER, immutable).
@@ -1667,6 +1722,7 @@ BEGIN
   FOREACH fn IN ARRAY ARRAY[
     'ponte_anchor_artifact_fingerprint(uuid, bytea, numeric, bytea, text, bytea, bytea, bytea)',
     'enforce_evidence_outbox_transition()',
+    'enforce_anchor_artifact_clearance_immutable()',
     'ponte_claim_anchor_attempt(uuid, bytea, text)',
     'ponte_record_anchor_signed(uuid, bytea, uuid, text, numeric, bytea, bytea, bytea)',
     'ponte_mark_anchor_submitted(uuid, bytea, uuid, text, bytea, bytea)',
@@ -1688,9 +1744,11 @@ END $$;
 -- ---------------------------------------------------------------------------
 -- 8. Ownership transfer: eight functions (seven SECURITY DEFINER + the
 --    invoker fingerprint helper) -> ponte_anchor_transition, mirroring
---    migration 008's choreography exactly. The trigger function
---    `enforce_evidence_outbox_transition()` deliberately STAYS owned by
---    `ponte_owner` (003 house style: invoker-mode, owner-owned triggers).
+--    migration 008's choreography exactly. The trigger functions
+--    `enforce_evidence_outbox_transition()` and
+--    `enforce_anchor_artifact_clearance_immutable()` deliberately STAY
+--    owned by `ponte_owner` (003 house style: invoker-mode, owner-owned
+--    triggers).
 -- ---------------------------------------------------------------------------
 
 -- Phase 1 has granted `ponte_owner` membership in `ponte_anchor_transition`

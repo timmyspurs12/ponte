@@ -23,6 +23,12 @@
  * - privilege boundaries: neither the operator nor the application can read
  *   or write the approval table or EXECUTE the destructive function; the
  *   operator cannot UPDATE the outbox at all.
+ * - irreversible consumption: the BEFORE UPDATE guard rejects consumed→NULL,
+ *   a moved consumed timestamp, and any identity/audit-metadata mutation
+ *   (23514 `clearance_approval_immutable` /
+ *   `clearance_consumption_irreversible`), while the legitimate owner
+ *   clearance keeps inserting, clearing and consuming atomically; runtime
+ *   roles hold no UPDATE/DELETE on the approval table at all.
  *
  * Skips when the provisioned test identities are absent.
  */
@@ -42,6 +48,7 @@ import {
   sqlstate,
   withAnchorOperator,
   withAnchorOwner,
+  withAnchorTransition,
   type AnchorRow,
 } from "./helpers/anchor-fixtures";
 import { fixtureScopeAvailable, fixtures, fixturesRead } from "./helpers/fixtures";
@@ -100,6 +107,23 @@ async function callClear(
     return sqlstate(() => withAnchorOwner((db) => run(db)));
   }
   return sqlstate(() => withAnchorOperator((db) => run(db)));
+}
+
+/**
+ * Runs `run` and returns the raised error's SQLSTATE and message; fails the
+ * test if the statement unexpectedly succeeds. Used for the guard's negative
+ * mutation probes, where the exact refusal (not just "some error") matters.
+ */
+async function raised(
+  run: () => Promise<unknown>,
+): Promise<{ code?: string; message: string }> {
+  try {
+    await run();
+  } catch (error) {
+    const e = error as { code?: string; message: string };
+    return { code: e.code, message: e.message };
+  }
+  return assert.fail("expected the statement to be rejected");
 }
 
 /** Seeds an outbox row already in `failed` with the complete artifact set. */
@@ -734,5 +758,280 @@ describe("anchor artifact clearance", { skip: !provisioned }, () => {
     );
     const state = await readOutboxRow(row.outboxId);
     assert.ok(artifactsAreComplete(state), "artifacts must be untouched");
+  });
+
+  test("an approval is consumed exactly once and the transition is irreversible", async () => {
+    const row = await seedFailedRow();
+    const fingerprint = await storedFingerprint(row);
+
+    // Setup: one UNCONSUMED approval, inserted directly (the trigger under
+    // test is a row trigger — INSERTs are unaffected by design).
+    await fixtures(
+      `INSERT INTO anchor_artifact_clearance(
+         outbox_id, evidence_public_id, chain_id, registry_address,
+         transaction_hash, artifact_fingerprint, artifact_path, git_commit_sha,
+         git_blob_sha, git_remote_ref, remote_verified_at, clearance_note,
+         approved_by, approved_at, consumed_at)
+       VALUES($1,$2,421614,$3,$4,$5,$6,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','refs/heads/main',now(),
+              'irreversibility probe','ponte_owner',now(),NULL)`,
+      [
+        row.outboxId,
+        row.publicEvidenceId,
+        row.registryAddress,
+        ANCHOR_ARTIFACTS.transactionHash,
+        fingerprint,
+        `docs/demo/verification/revert-${row.outboxId}.json`,
+      ],
+    );
+
+    // (1) An unconsumed approval CAN be consumed — by the restricted
+    // transition role, the only identity holding UPDATE (consumed_at).
+    const consumed = (await withAnchorTransition((db) =>
+      db.query(
+        `UPDATE anchor_artifact_clearance
+            SET consumed_at = now()
+          WHERE outbox_id = $1 AND consumed_at IS NULL`,
+        [row.outboxId],
+      ),
+    )) as { rowCount: number };
+    assert.equal(consumed.rowCount, 1, "exactly one row consumed once");
+    const afterConsume = await fixturesRead(
+      `SELECT consumed_at FROM anchor_artifact_clearance WHERE outbox_id = $1`,
+      [row.outboxId],
+    );
+    const original = afterConsume.rows[0].consumed_at;
+    assert.ok(original, "the approval must now be consumed");
+
+    // (2) Resetting a consumed approval back to NULL is rejected by the
+    // database guard — the row keeps its exact timestamp.
+    const reset = await raised(() =>
+      withAnchorTransition((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET consumed_at = NULL
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(reset.code, "23514", "the guard refuses with a CHECK-class error");
+    assert.match(
+      reset.message,
+      /clearance_consumption_irreversible/,
+      "the refusal must come from the irreversible-consumption guard",
+    );
+
+    // (3) Moving an already-consumed timestamp is equally rejected.
+    const move = await raised(() =>
+      withAnchorTransition((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET consumed_at = consumed_at + interval '1 microsecond'
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(move.code, "23514");
+    assert.match(move.message, /clearance_consumption_irreversible/);
+
+    // Neither refusal changed anything.
+    const unchanged = await fixturesRead(
+      `SELECT consumed_at FROM anchor_artifact_clearance WHERE outbox_id = $1`,
+      [row.outboxId],
+    );
+    assert.deepEqual(
+      unchanged.rows[0].consumed_at,
+      original,
+      "the consumed timestamp must be exactly what the consumption wrote",
+    );
+  });
+
+  test("approval identity and audit metadata are immutable; runtime roles cannot touch the table", async () => {
+    const row = await seedFailedRow();
+    const fingerprint = await storedFingerprint(row);
+    await fixtures(
+      `INSERT INTO anchor_artifact_clearance(
+         outbox_id, evidence_public_id, chain_id, registry_address,
+         transaction_hash, artifact_fingerprint, artifact_path, git_commit_sha,
+         git_blob_sha, git_remote_ref, remote_verified_at, clearance_note,
+         approved_by, approved_at, consumed_at)
+       VALUES($1,$2,421614,$3,$4,$5,$6,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','refs/heads/main',now(),
+              'immutability probe','ponte_owner',now(),NULL)`,
+      [
+        row.outboxId,
+        row.publicEvidenceId,
+        row.registryAddress,
+        ANCHOR_ARTIFACTS.transactionHash,
+        fingerprint,
+        `docs/demo/verification/revert-${row.outboxId}.json`,
+      ],
+    );
+
+    // The restricted transition role cannot even reach the metadata columns:
+    // its column-level UPDATE grant is consumed_at only (42501 before any
+    // trigger runs).
+    const tNote = await raised(() =>
+      withAnchorTransition((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET clearance_note = 'tampered by the transition role'
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(tNote.code, "42501", "transition may only UPDATE consumed_at");
+
+    // (4) The table owner — a restricted, non-superuser role — hits the
+    // DATABASE GUARD: every identity/audit column is immutable.
+    const note = await raised(() =>
+      withAnchorOwner((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET clearance_note = 'tampered'
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(note.code, "23514");
+    assert.match(
+      note.message,
+      /clearance_approval_immutable/,
+      "the refusal must come from the approval-immutability guard",
+    );
+    const by = await raised(() =>
+      withAnchorOwner((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET approved_by = 'someone-else'
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(by.code, "23514");
+    assert.match(by.message, /clearance_approval_immutable/);
+    const at = await raised(() =>
+      withAnchorOwner((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET approved_at = now() - interval '1 day'
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(at.code, "23514");
+    assert.match(at.message, /clearance_approval_immutable/);
+
+    // (6) The operator cannot directly manipulate the approval table at all
+    // — not UPDATE (even on consumed_at), not DELETE.
+    const opUpdate = await raised(() =>
+      withAnchorOperator((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET consumed_at = now()
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(opUpdate.code, "42501", "operator must not UPDATE approvals");
+    const opDelete = await raised(() =>
+      withAnchorOperator((db) =>
+        db.query(`DELETE FROM anchor_artifact_clearance WHERE outbox_id = $1`, [
+          row.outboxId,
+        ]),
+      ),
+    );
+    assert.equal(opDelete.code, "42501", "operator must not DELETE approvals");
+
+    // DELETE is unavailable to the transition role too (the clear function
+    // only INSERTs and UPDATEs consumed_at).
+    const transitionDelete = await raised(() =>
+      withAnchorTransition((db) =>
+        db.query(`DELETE FROM anchor_artifact_clearance WHERE outbox_id = $1`, [
+          row.outboxId,
+        ]),
+      ),
+    );
+    assert.equal(
+      transitionDelete.code,
+      "42501",
+      "transition must not DELETE approvals",
+    );
+
+    // Nothing moved: the row still carries its original audit metadata.
+    const stored = await fixturesRead(
+      `SELECT clearance_note, approved_by, approved_at, consumed_at
+         FROM anchor_artifact_clearance WHERE outbox_id = $1`,
+      [row.outboxId],
+    );
+    assert.equal(stored.rowCount, 1, "the approval row must survive every probe");
+    assert.equal(
+      stored.rows[0].clearance_note,
+      "immutability probe",
+      "clearance_note must be untouched",
+    );
+    assert.equal(stored.rows[0].approved_by, "ponte_owner");
+    assert.equal(stored.rows[0].consumed_at, null, "still unconsumed");
+  });
+
+  test("the owner clearance still inserts, clears and consumes atomically — and its result is frozen", async () => {
+    const row = await seedFailedRow();
+
+    // (5) The legitimate path is untouched by the guard: approval INSERT,
+    // four-artifact clear, consume — one transaction, as the owner.
+    assert.equal(
+      await callClear(row, "owner"),
+      undefined,
+      "the legitimate clearance must still succeed",
+    );
+    const state = await readOutboxRow(row.outboxId);
+    assert.ok(artifactsAreCleared(state), "the artifacts must be cleared");
+    const approval = await fixturesRead(
+      `SELECT consumed_at FROM anchor_artifact_clearance WHERE outbox_id = $1`,
+      [row.outboxId],
+    );
+    assert.equal(approval.rowCount, 1, "exactly one approval row");
+    assert.ok(approval.rows[0].consumed_at, "the approval must be consumed");
+
+    // The legitimately consumed approval is immediately frozen.
+    const reset = await raised(() =>
+      withAnchorTransition((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET consumed_at = NULL
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(reset.code, "23514");
+    assert.match(reset.message, /clearance_consumption_irreversible/);
+    const meta = await raised(() =>
+      withAnchorOwner((db) =>
+        db.query(
+          `UPDATE anchor_artifact_clearance
+              SET clearance_note = 'tampered after legitimate consumption'
+            WHERE outbox_id = $1`,
+          [row.outboxId],
+        ),
+      ),
+    );
+    assert.equal(meta.code, "23514");
+    assert.match(meta.message, /clearance_approval_immutable/);
+
+    const frozen = await fixturesRead(
+      `SELECT consumed_at, clearance_note FROM anchor_artifact_clearance
+        WHERE outbox_id = $1`,
+      [row.outboxId],
+    );
+    assert.ok(frozen.rows[0].consumed_at, "consumption must survive the probes");
+    assert.notEqual(frozen.rows[0].clearance_note, "tampered after legitimate consumption");
   });
 });
