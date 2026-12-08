@@ -19,9 +19,13 @@
  *   `421614` where the type requires it, validated `accessList` /
  *   `blobVersionedHashes` / `authorizationList` contents, and the type's
  *   signature fields (`v`/`r`/`s` for legacy, `yParity`/`r`/`s` for typed
- *   transactions) — plus coherent block metadata (all-null when pending,
- *   all valid and non-null when included), whose `hash` matches the
- *   requested hash case-insensitively;
+ *   transactions), a required `input` payload (no `data` substitute), an
+ *   optional destination for types `0x0`–`0x2` (`null` or an address when
+ *   present) and a required non-null destination for `0x3`/`0x4` — plus
+ *   coherent block metadata with a required `blockTimestamp`: all four
+ *   fields `null` when pending, all four valid and non-null when
+ *   included — whose `hash` matches the requested hash
+ *   case-insensitively;
  * - malformed or mismatched responses throw: a lookup **failure** is never
  *   reported as `known`, and the orchestrator records it as
  *   `rpc_unavailable` — a lookup failure can never mark a job submitted.
@@ -170,37 +174,40 @@ function isAuthorizationList(value: unknown): boolean {
 }
 
 /**
- * Block metadata must be coherent: a pending transaction reports
- * `blockHash`, `blockNumber` and `transactionIndex` all `null`; an
- * included transaction reports all three valid and non-null. Partial or
- * mixed combinations are malformed.
+ * Block metadata must be coherent, and `blockTimestamp` is required —
+ * both non-null `eth_getTransactionByHash` schemas (`TransactionInfo`
+ * and `PendingTransactionInfo`) carry it:
+ *
+ * - pending: `blockHash`, `blockNumber`, `transactionIndex` and
+ *   `blockTimestamp` are all present and `null`;
+ * - included: all four are present and valid (hash, quantity,
+ *   quantity, quantity).
+ *
+ * Missing timestamps, an included transaction with a null timestamp, a
+ * pending transaction with a non-null timestamp, and any partial or
+ * mixed combination are malformed.
  */
 function hasCoherentBlockMetadata(value: Record<string, unknown>): boolean {
   if (
     !("blockHash" in value) ||
     !("blockNumber" in value) ||
-    !("transactionIndex" in value)
+    !("transactionIndex" in value) ||
+    !("blockTimestamp" in value)
   ) {
     return false;
   }
-  const { blockHash, blockNumber, transactionIndex } = value;
+  const { blockHash, blockNumber, transactionIndex, blockTimestamp } = value;
   const pending =
-    blockHash === null && blockNumber === null && transactionIndex === null;
+    blockHash === null &&
+    blockNumber === null &&
+    transactionIndex === null &&
+    blockTimestamp === null;
   const included =
     isHexHash(blockHash) &&
     isQuantity(blockNumber) &&
-    isQuantity(transactionIndex);
-  if (!pending && !included) return false;
-  // `blockTimestamp` is not required (pending responses omit it), but when
-  // supplied it must be a valid quantity or null.
-  if (
-    "blockTimestamp" in value &&
-    value.blockTimestamp !== null &&
-    !isQuantity(value.blockTimestamp)
-  ) {
-    return false;
-  }
-  return true;
+    isQuantity(transactionIndex) &&
+    isQuantity(blockTimestamp);
+  return pending || included;
 }
 
 /** Legacy signature: `v`, `r` and `s` are all quantities. */
@@ -235,9 +242,11 @@ function hasGasPrice(value: Record<string, unknown>, required: boolean): boolean
 /**
  * Full structural validation of a non-null `eth_getTransactionByHash`
  * result against the published `ethereum/execution-apis` `TransactionInfo`
- * schema: common identity/payload fields, a supported transaction type
- * with that type's required field set (fees, chain ID, access list,
- * blob/authorization payloads, signature), and coherent block metadata.
+ * schema: common identity/payload fields (including the required
+ * `input`), a supported transaction type with that type's required
+ * field set (fees, chain ID, access list, blob/authorization payloads,
+ * signature, destination rules), and coherent block metadata with a
+ * required `blockTimestamp`.
  * Returns false for anything missing, mistyped, unsupported or
  * inconsistent; callers map that to the fixed `RPC_TRANSACTION_MALFORMED`
  * failure (never a value-bearing error).
@@ -250,10 +259,9 @@ function isWellFormedTransaction(value: unknown): boolean {
   if (!isQuantity(value.nonce)) return false;
   if (!isQuantity(value.gas)) return false;
   if (!isQuantity(value.value)) return false;
-  // Input payload: the standard field is `input`; `data` is the legacy
-  // alias. At least one must be present and valid.
-  const input = value.input !== undefined ? value.input : value.data;
-  if (!isByteData(input)) return false;
+  // The official `TransactionSigned` schemas require `input`; a `data`
+  // substitute is not accepted.
+  if (!isByteData(value.input)) return false;
   // The type must be present and supported — an arbitrary quantity such
   // as `0x5` is rejected, not accepted.
   if (typeof value.type !== "string" || !SUPPORTED_TX_TYPES.has(value.type)) {
@@ -263,17 +271,24 @@ function isWellFormedTransaction(value: unknown): boolean {
 
   switch (value.type) {
     case "0x0": {
-      // Legacy: destination may be null (contract creation); gasPrice and
-      // the v/r/s signature are required; chainId is optional but must
-      // pin this chain when supplied.
-      if (value.to !== null && !isAddress(value.to)) return false;
+      // Legacy: the schema does not require `to` — an omitted
+      // destination is valid, and a present one must be `null`
+      // (contract creation) or an address; gasPrice and the v/r/s
+      // signature are required; chainId is optional but must pin this
+      // chain when supplied.
+      if (value.to !== undefined && value.to !== null && !isAddress(value.to)) {
+        return false;
+      }
       if (!hasGasPrice(value, true)) return false;
       if (!hasLegacySignature(value)) return false;
       return value.chainId === undefined || isExpectedChainId(value.chainId);
     }
     case "0x1": {
-      // EIP-2930: gasPrice, chainId, accessList and yParity/r/s.
-      if (value.to !== null && !isAddress(value.to)) return false;
+      // EIP-2930: gasPrice, chainId, accessList and yParity/r/s; `to` is
+      // optional as above.
+      if (value.to !== undefined && value.to !== null && !isAddress(value.to)) {
+        return false;
+      }
       if (!hasGasPrice(value, true)) return false;
       if (!isExpectedChainId(value.chainId)) return false;
       if (!isAccessList(value.accessList)) return false;
@@ -281,8 +296,10 @@ function isWellFormedTransaction(value: unknown): boolean {
     }
     case "0x2": {
       // EIP-1559: the dynamic-fee pair plus gasPrice (effective), chainId,
-      // accessList and yParity/r/s.
-      if (value.to !== null && !isAddress(value.to)) return false;
+      // accessList and yParity/r/s; `to` is optional as above.
+      if (value.to !== undefined && value.to !== null && !isAddress(value.to)) {
+        return false;
+      }
       if (!hasGasPrice(value, true)) return false;
       if (!hasDynamicFeeFields(value)) return false;
       if (!isExpectedChainId(value.chainId)) return false;

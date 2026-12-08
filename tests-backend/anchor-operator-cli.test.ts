@@ -834,6 +834,7 @@ describe("anchor operator — read-only lookup hardening", () => {
       blockHash: `0x${"cd".repeat(32)}`,
       blockNumber: "0x10",
       transactionIndex: "0x1",
+      blockTimestamp: "0x64",
     };
   }
 
@@ -1020,6 +1021,17 @@ describe("anchor operator — read-only lookup hardening", () => {
     assert.equal(await legacyNoChain.getTransaction(REQUESTED), "known");
   });
 
+  it("accepts an omitted destination on types 0x0, 0x1 and 0x2", async () => {
+    for (const build of [legacyTx, accessListTx, dynamicFeeTx]) {
+      const lookup = lookupWith(chainThen(() => without(build(REQUESTED), "to")));
+      assert.equal(
+        await lookup.getTransaction(REQUESTED),
+        "known",
+        `omitted to on ${build.name}`,
+      );
+    }
+  });
+
   it("accepts a well-formed transaction with a matching hash, case-insensitively", async () => {
     const lookup = lookupWith(
       chainThen(() => dynamicFeeTx(`0x${"CD".repeat(32)}`)),
@@ -1035,6 +1047,7 @@ describe("anchor operator — read-only lookup hardening", () => {
             blockHash: null,
             blockNumber: null,
             transactionIndex: null,
+            blockTimestamp: null,
           }),
         ),
       );
@@ -1108,8 +1121,16 @@ describe("anchor operator — read-only lookup hardening", () => {
         "type0x4 without authorizationList",
       ],
       [setcodeTx(REQUESTED, { to: null }), "type0x4 with null destination"],
-      [without(dynamicFeeTx(REQUESTED), "to"), "missing destination"],
+      [without(blobTx(REQUESTED), "to"), "type0x3 without destination"],
+      [without(setcodeTx(REQUESTED), "to"), "type0x4 without destination"],
       [without(legacyTx(REQUESTED), "input"), "missing input"],
+      [
+        without(
+          dynamicFeeTx(REQUESTED, { data: `0x${"ab".repeat(8)}` }),
+          "input",
+        ),
+        "data present but input absent",
+      ],
       [without(dynamicFeeTx(REQUESTED), "from"), "missing sender"],
       [without(dynamicFeeTx(REQUESTED), "hash"), "missing hash"],
     ];
@@ -1225,6 +1246,34 @@ describe("anchor operator — read-only lookup hardening", () => {
       [
         dynamicFeeTx(REQUESTED, { blockHash: null, transactionIndex: null }),
         "partial pending metadata",
+      ],
+      [
+        without(dynamicFeeTx(REQUESTED), "blockTimestamp"),
+        "included transaction without blockTimestamp",
+      ],
+      [
+        without(
+          dynamicFeeTx(REQUESTED, {
+            blockHash: null,
+            blockNumber: null,
+            transactionIndex: null,
+          }),
+          "blockTimestamp",
+        ),
+        "pending transaction without blockTimestamp",
+      ],
+      [
+        dynamicFeeTx(REQUESTED, { blockTimestamp: null }),
+        "included transaction with null blockTimestamp",
+      ],
+      [
+        dynamicFeeTx(REQUESTED, {
+          blockHash: null,
+          blockNumber: null,
+          transactionIndex: null,
+          blockTimestamp: "0x64",
+        }),
+        "pending transaction with non-null blockTimestamp",
       ],
     ];
     for (const [malformed, label] of cases) {
