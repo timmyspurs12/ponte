@@ -515,10 +515,22 @@ describe("anchor operator — production client against the real database", { sk
 
 describe("anchor operator — connection TLS policy", () => {
   const environment: Record<string, string | undefined> = {};
+  /** The approved local-development profile environment. */
+  const localDev: Record<string, string | undefined> = {
+    NODE_ENV: "test",
+    PONTE_DEV_AUTH: "1",
+  };
+  /** The approved CI test profile environment. */
+  const ciTest: Record<string, string | undefined> = {
+    GITHUB_ACTIONS: "true",
+    PONTE_TEST_DATABASE: "1",
+  };
   const remote = (params = "") =>
     `postgres://ponte_anchor_operator:pw@db.example.com:5432/ponte${params}`;
   const local = (params = "") =>
     `postgres://ponte_anchor_operator:pw@localhost:54329/ponte${params}`;
+  const ci = (params = "") =>
+    `postgres://ponte_anchor_operator:pw@localhost:5432/ponte_test${params}`;
 
   function expectCode(fn: () => unknown, code: string): void {
     assert.throws(
@@ -579,20 +591,104 @@ describe("anchor operator — connection TLS policy", () => {
     );
   });
 
-  it("permits the local/CI plaintext profile (non-hosted loopback)", () => {
-    const plain = resolveAnchorOperatorConnectionConfig(local(""), { environment });
+  it("permits the approved local-dev plaintext profile", () => {
+    const plain = resolveAnchorOperatorConnectionConfig(local(""), {
+      environment: localDev,
+    });
     assert.equal(plain.ssl, undefined);
     const disabled = resolveAnchorOperatorConnectionConfig(
       local("?sslmode=disable"),
-      { environment },
+      { environment: localDev },
     );
     assert.equal(disabled.ssl, undefined);
+  });
+
+  it("permits the approved CI test plaintext profile", () => {
+    const plain = resolveAnchorOperatorConnectionConfig(ci(""), {
+      environment: ciTest,
+    });
+    assert.equal(plain.ssl, undefined);
+  });
+
+  it("refuses localhost:54329/ponte without the local-dev environment flags", () => {
+    expectCode(
+      () => resolveAnchorOperatorConnectionConfig(local(""), { environment }),
+      "TLS_REQUIRED",
+    );
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(local(""), {
+          environment: { NODE_ENV: "test" },
+        }),
+      "TLS_REQUIRED",
+    );
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(local(""), {
+          environment: { PONTE_DEV_AUTH: "1" },
+        }),
+      "TLS_REQUIRED",
+    );
+  });
+
+  it("refuses an incorrect local port as plaintext", () => {
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(
+          "postgres://ponte_anchor_operator:pw@localhost:54330/ponte",
+          { environment: localDev },
+        ),
+      "TLS_REQUIRED",
+    );
+  });
+
+  it("refuses an incorrect local database as plaintext", () => {
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(
+          "postgres://ponte_anchor_operator:pw@localhost:54329/ponte_test",
+          { environment: localDev },
+        ),
+      "TLS_REQUIRED",
+    );
+  });
+
+  it("refuses CI endpoints without both required CI flags", () => {
+    for (const incomplete of [
+      environment,
+      { GITHUB_ACTIONS: "true" },
+      { PONTE_TEST_DATABASE: "1" },
+    ]) {
+      expectCode(
+        () => resolveAnchorOperatorConnectionConfig(ci(""), { environment: incomplete }),
+        "TLS_REQUIRED",
+      );
+    }
+  });
+
+  it("does not treat 0.0.0.0 or arbitrary 127.x addresses as local exceptions", () => {
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(
+          "postgres://ponte_anchor_operator:pw@0.0.0.0:54329/ponte",
+          { environment: localDev },
+        ),
+      "TLS_REQUIRED",
+    );
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(
+          "postgres://ponte_anchor_operator:pw@127.5.5.5:54329/ponte",
+          { environment: localDev },
+        ),
+      "TLS_REQUIRED",
+    );
   });
 
   it("still enforces verify-full when a local URL declares it", () => {
     const config = resolveAnchorOperatorConnectionConfig(
       local("?sslmode=verify-full"),
-      { environment },
+      { environment: localDev },
     );
     assert.equal(config.ssl?.rejectUnauthorized, true);
   });
@@ -730,27 +826,73 @@ describe("anchor operator — read-only lookup hardening", () => {
     (method: string, params: unknown[]) =>
       method === "eth_chainId" ? EXPECTED_CHAIN_HEX : next(method, params);
 
+  /** A well-formed `eth_getTransactionByHash` response for `hash`. */
+  function structuredTx(
+    hash: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      hash,
+      from: `0x${"11".repeat(20)}`,
+      to: `0x${"02".repeat(20)}`,
+      nonce: "0x3",
+      gas: "0x7a120",
+      value: "0x0",
+      input: `0x${"ab".repeat(8)}`,
+      type: "0x2",
+      maxFeePerGas: "0x59682f00",
+      maxPriorityFeePerGas: "0x3b9aca00",
+      blockHash: `0x${"cd".repeat(32)}`,
+      blockNumber: "0x10",
+      transactionIndex: "0x1",
+      ...overrides,
+    };
+  }
+
   it("reports unknown for a null result", async () => {
     const lookup = lookupWith(chainThen(() => null));
     assert.equal(await lookup.getTransaction(REQUESTED), "unknown");
   });
 
-  it("accepts a matching transaction hash, case-insensitively", async () => {
+  it("accepts a well-formed transaction with a matching hash, case-insensitively", async () => {
     const lookup = lookupWith(
-      chainThen(() => ({ hash: `0x${"CD".repeat(32)}`, from: "0x1", to: "0x2" })),
+      chainThen(() => structuredTx(`0x${"CD".repeat(32)}`)),
+    );
+    assert.equal(await lookup.getTransaction(REQUESTED), "known");
+  });
+
+  it("accepts a pending transaction whose block metadata is null", async () => {
+    const lookup = lookupWith(
+      chainThen(() =>
+        structuredTx(REQUESTED, {
+          blockHash: null,
+          blockNumber: null,
+          transactionIndex: null,
+        }),
+      ),
     );
     assert.equal(await lookup.getTransaction(REQUESTED), "known");
   });
 
   it("fails on a mismatched transaction hash — never reports known", async () => {
     const lookup = lookupWith(
-      chainThen(() => ({ hash: `0x${"ef".repeat(32)}` })),
+      chainThen(() => structuredTx(`0x${"ef".repeat(32)}`)),
     );
     await assert.rejects(
       lookup.getTransaction(REQUESTED),
       (error: unknown) =>
         error instanceof RpcLookupFailure &&
         error.code === "RPC_TRANSACTION_HASH_MISMATCH",
+    );
+  });
+
+  it("rejects a response carrying only the requested hash", async () => {
+    const lookup = lookupWith(chainThen(() => ({ hash: REQUESTED })));
+    await assert.rejects(
+      lookup.getTransaction(REQUESTED),
+      (error: unknown) =>
+        error instanceof RpcLookupFailure &&
+        error.code === "RPC_TRANSACTION_MALFORMED",
     );
   });
 
@@ -761,6 +903,15 @@ describe("anchor operator — read-only lookup hardening", () => {
       { notHash: true },
       { hash: "0xshort" },
       { hash: 42 },
+      structuredTx(REQUESTED, { from: "0x123" }),
+      structuredTx(REQUESTED, { nonce: "3" }),
+      structuredTx(REQUESTED, { to: "0xnope" }),
+      structuredTx(REQUESTED, { value: "0x00" }),
+      structuredTx(REQUESTED, { input: "0xabc" }),
+      structuredTx(REQUESTED, { blockNumber: "16" }),
+      structuredTx(REQUESTED, { maxFeePerGas: undefined }),
+      structuredTx(REQUESTED, { gasPrice: "not-a-quantity" }),
+      structuredTx(REQUESTED, { blockHash: undefined }),
     ]) {
       const lookup = lookupWith(chainThen(() => malformed));
       await assert.rejects(

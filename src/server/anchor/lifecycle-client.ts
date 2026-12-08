@@ -31,8 +31,14 @@
  * missing `sslmode` are refused. The trusted CA comes from `sslrootcert` or
  * the Aiven convention `PONTE_DATABASE_CA_CERT_PATH`, and is mandatory for
  * `.aivencloud.com` hosts. The only plaintext exception is the repository's
- * existing local/CI profile: a non-hosted (`RENDER !== "true"`) loopback
- * connection — never a remote one.
+ * approved endpoint classification (`classifyAdminEndpoint`, shared with
+ * `scripts/admin-transport.ts`): the exact local-development profile
+ * (localhost/127.0.0.1/::1, port 54329, database `ponte`, `NODE_ENV` in
+ * {development, test}, `PONTE_DEV_AUTH=1`) or the exact CI test profile
+ * (localhost/127.0.0.1, port 5432/5433, database `ponte_test`/
+ * `ponte_isolated`, `GITHUB_ACTIONS=true`, `PONTE_TEST_DATABASE=1`) — and
+ * only in a non-hosted runtime. Everything else, including arbitrary
+ * loopback URLs, is treated as remote and requires verified TLS.
  *
  * Errors from the lifecycle functions keep their SQLSTATE and their fixed
  * `RAISE` text (never parameters, never row data), so they are safe to
@@ -47,6 +53,9 @@ import {
   isValidPemCertificate,
   loadDatabaseCaCertificate,
 } from "../database-config";
+// The approved endpoint classification is shared with the administrative
+// transport gate so the two cannot drift apart.
+import { classifyAdminEndpoint } from "../../../scripts/admin-transport";
 import type {
   AnchorLifecycleClient as AnchorLifecycleClientPort,
   AnchorMarkSubmittedInput,
@@ -138,18 +147,18 @@ const FORBIDDEN_SSLMODES = new Set([
   "no-verify",
 ]);
 
-/** Loopback targets — the narrowly scoped local/CI plaintext exception. */
-const LOCAL_HOSTNAMES = [
-  "localhost",
-  "127.0.0.1",
-  "::1",
-  "[::1]",
-  "0.0.0.0",
-] as const;
-
-function isLocalOperatorHost(hostname: string): boolean {
+/**
+ * Loopback-shaped hosts, used only to refuse loopback targets in a hosted
+ * runtime. This is deliberately NOT the plaintext-exception allowlist:
+ * approved plaintext endpoints come exclusively from
+ * `classifyAdminEndpoint` (exact host/port/database plus environment
+ * flags), so `0.0.0.0` and arbitrary `127.x.x.x` addresses are never
+ * approved local endpoints.
+ */
+function isLoopbackShapedHost(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
-  if ((LOCAL_HOSTNAMES as readonly string[]).includes(normalized)) return true;
+  if (normalized === "localhost") return true;
+  if (normalized === "::1" || normalized === "[::1]") return true;
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalized);
 }
 
@@ -167,11 +176,17 @@ const AIVEN_HOST_SUFFIX = ".aivencloud.com";
  * 3. credentials decoded with the established `pg-connection-string`
  *    parser, with the username required to be exactly
  *    `ponte_anchor_operator` (before any socket is opened);
- * 4. the TLS profile: remote (or hosted) connections require exactly
- *    `sslmode=verify-full` with `rejectUnauthorized: true`; missing TLS,
- *    `require`, `verify-ca` and `disable` are refused. The only plaintext
- *    exception is the repository's existing local/CI profile — a
- *    non-hosted (`RENDER !== "true"`) loopback URL;
+ * 4. the TLS profile: everything that is not an approved local-dev or CI
+ *    test endpoint (per the shared `classifyAdminEndpoint`) is remote and
+ *    requires exactly `sslmode=verify-full` with
+ *    `rejectUnauthorized: true`; missing TLS, `require`, `verify-ca` and
+ *    `disable` are refused there. Plaintext is permitted only for the
+ *    exact local-dev profile (localhost/127.0.0.1/::1 · 54329 · `ponte` ·
+ *    `NODE_ENV` in {development, test} · `PONTE_DEV_AUTH=1`) or the exact
+ *    CI profile (localhost/127.0.0.1 · 5432/5433 · `ponte_test`/
+ *    `ponte_isolated` · `GITHUB_ACTIONS=true` · `PONTE_TEST_DATABASE=1`),
+ *    and only in a non-hosted runtime — `0.0.0.0`, arbitrary `127.x.x.x`
+ *    addresses and every other loopback URL are treated as remote;
  *  5. the trusted CA: `sslrootcert` from the URL, otherwise the Aiven
  *    convention `PONTE_DATABASE_CA_CERT_PATH`; structurally invalid or
  *    unreadable CA files fail closed, and `.aivencloud.com` hosts require
@@ -260,12 +275,15 @@ export function resolveAnchorOperatorConnectionConfig(
     typeof credentials.password === "string" ? credentials.password : undefined;
 
   const hostedRuntime = environment.RENDER === "true";
-  const localHost = isLocalOperatorHost(hostname);
-  if (hostedRuntime && localHost) {
-    // The hosted transport policy never permits the loopback exception.
+  if (hostedRuntime && isLoopbackShapedHost(hostname)) {
+    // The hosted transport policy never permits a loopback target.
     throw new AnchorOperatorError("LOCAL_HOST_IN_HOSTED_RUNTIME");
   }
-  const localProfile = !hostedRuntime && localHost;
+  // The approved plaintext profiles come from the shared endpoint
+  // classification — exact host, port, database and environment flags —
+  // never from "the hostname looks local".
+  const profile = classifyAdminEndpoint(connectionString, environment);
+  const plaintextAllowed = !hostedRuntime && profile !== "remote";
 
   const base = {
     host: hostname,
@@ -280,9 +298,9 @@ export function resolveAnchorOperatorConnectionConfig(
   };
 
   if (rawSslMode === undefined || rawSslMode === "disable") {
-    // Plaintext: permitted only by the local/CI loopback exception — never
-    // for a remote connection, hosted or not.
-    if (!localProfile) throw new AnchorOperatorError("TLS_REQUIRED");
+    // Plaintext: permitted only for an approved local-dev or CI test
+    // endpoint in a non-hosted runtime — never anywhere else.
+    if (!plaintextAllowed) throw new AnchorOperatorError("TLS_REQUIRED");
     if (parsed.searchParams.has("sslrootcert")) {
       throw new AnchorOperatorError("TLS_CONFIG_INVALID");
     }
