@@ -17,9 +17,14 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Wallet, Transaction, keccak256 } from "ethers";
 import {
+  AnchorOperatorError,
   createAnchorOperatorClient,
+  resolveAnchorOperatorConnectionConfig,
   type AnchorOperatorClient,
 } from "../src/server/anchor/lifecycle-client";
 import type { AnchorBroadcaster } from "../src/server/anchor/broadcaster";
@@ -31,6 +36,11 @@ import {
   type PersistedAnchorEvidence,
 } from "../src/server/anchor/registry-call";
 import { runAnchorSubmissionJob } from "../src/server/anchor/submission-orchestrator";
+import { DATABASE_CA_CERT_PATH_VARIABLE } from "../src/server/database-config";
+import {
+  RpcLookupFailure,
+  createRpcTransactionLookup,
+} from "../src/server/anchor/rpc-transaction-lookup";
 import { fixtureScopeAvailable, fixtures } from "./helpers/fixtures";
 import {
   artifactsAreComplete,
@@ -47,10 +57,17 @@ const skip = integrationEnabled
   : "requires PONTE_BOOTSTRAP_DATABASE_URL and PONTE_TEST_ADMIN_DATABASE_URL";
 
 const CLAIMANT = "ponte_anchor_operator";
+/**
+ * The approved attestor for this suite, created at runtime — no key
+ * material exists in source. Every authorized signature (fresh, recovery
+ * and integration) comes from it, mirroring the reviewed-manifest attestor.
+ */
+const ATTESTOR_WALLET = Wallet.createRandom();
 /** Matches `seedAnchorRow`'s registry (0x02…02); injected as trusted config. */
 const TRUSTED_CONFIG = {
   registryAddress: `0x${"02".repeat(20)}`,
   chainId: "421614",
+  authorizedAttestor: ATTESTOR_WALLET.address,
 };
 
 function operatorConnectionString(base: string, password: string): string {
@@ -64,7 +81,7 @@ function operatorConnectionString(base: string, password: string): string {
 
 /** An ephemeral wallet signer: no key material exists outside the process. */
 function walletSigner(): { signer: AnchorSigner; requests: string[] } {
-  const wallet = Wallet.createRandom();
+  const wallet = ATTESTOR_WALLET;
   const requests: string[] = [];
   return {
     requests,
@@ -120,9 +137,12 @@ function lookupDouble(mode: "known" | "unknown"): AnchorTransactionLookup {
  * claim those instead).
  */
 async function scopeEligibleRow(outboxId: string): Promise<void> {
+  // Convert every other eligible row to retryable + tomorrow: `pending`
+  // rows are claimable regardless of schedule (PR-A claim semantics), so
+  // only a state+schedule change actually removes them from selection.
   await fixtures(
     `UPDATE evidence_outbox
-        SET next_attempt_at = now() + interval '1 day'
+        SET submission_state = 'retryable', next_attempt_at = now() + interval '1 day'
       WHERE submission_state IN ('pending', 'retryable') AND id <> $1`,
     [outboxId],
   );
@@ -320,7 +340,7 @@ describe("anchor operator — production client against the real database", { sk
     // persisted, then died before any broadcast.
     const evidence = evidenceFromSeed(row);
     const calldata = buildAnchorCalldata(evidence, TRUSTED_CONFIG);
-    const wallet = Wallet.createRandom();
+    const wallet = ATTESTOR_WALLET;
     const raw = await wallet.signTransaction({
       to: TRUSTED_CONFIG.registryAddress,
       data: calldata,
@@ -351,7 +371,15 @@ describe("anchor operator — production client against the real database", { sk
     // complete artifacts — exactly the recovery shape.
 
     // The next run: no signer call, no rebroadcast of anything else, and
-    // the known transaction is marked submitted.
+    // the known transaction is marked submitted. First prove the recovery
+    // row is the only selectable job — a foreign row here would silently
+    // turn this into a fresh-sign run.
+    const preselected = await client.findEligibleJob(new Date());
+    assert.equal(
+      preselected?.outboxId,
+      row.outboxId,
+      "only the persisted recovery row may be eligible",
+    );
     const signer = walletSigner();
     const broadcaster = acceptedBroadcaster();
     const result = await runAnchorSubmissionJob(
@@ -420,6 +448,361 @@ describe("anchor operator — production client against the real database", { sk
         WHERE id = $1`,
       [row.outboxId],
     );
+  });
+
+  it("selects a pending row with a future schedule but never a not-due retryable one", async () => {
+    const pendingRow = await seedAnchorRow();
+    const retryableRow = await seedAnchorRow();
+
+    // Move every other eligible row out of selection (retryable + tomorrow
+    // is excluded by the due gate), then place the two test rows in the
+    // required shapes: pending + future schedule (claimable without a due
+    // gate) and retryable + future schedule (not claimable yet).
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET submission_state = 'retryable', next_attempt_at = now() + interval '1 day'
+        WHERE submission_state IN ('pending', 'retryable')
+          AND id <> ALL($1::uuid[])`,
+      [[pendingRow.outboxId, retryableRow.outboxId]],
+    );
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET submission_state = 'pending', next_attempt_at = now() + interval '2 hours'
+        WHERE id = $1`,
+      [pendingRow.outboxId],
+    );
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET submission_state = 'retryable', next_attempt_at = now() + interval '1 day'
+        WHERE id = $1`,
+      [retryableRow.outboxId],
+    );
+
+    const selected = await client.findEligibleJob(new Date());
+    assert.equal(
+      selected?.outboxId,
+      pendingRow.outboxId,
+      "a pending row with a future next_attempt_at must be selected",
+    );
+
+    // The database claim function is authoritative and claims pending rows
+    // without a due gate — so the selection is claimable, not a dead end.
+    const claim = await client.claimAttempt({
+      outboxId: pendingRow.outboxId,
+      evidencePublicKey: pendingRow.publicEvidenceId,
+      claimedBy: CLAIMANT,
+    });
+    assert.equal(
+      claim.outcome,
+      "claimed",
+      "pending rows must be claimable regardless of next_attempt_at",
+    );
+
+    const afterClaim = await client.findEligibleJob(new Date());
+    assert.ok(
+      afterClaim === null || afterClaim.outboxId !== retryableRow.outboxId,
+      "a retryable row with a future next_attempt_at must not be selected",
+    );
+
+    await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [
+      pendingRow.outboxId,
+    ]);
+    await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [
+      retryableRow.outboxId,
+    ]);
+  });
+});
+
+describe("anchor operator — connection TLS policy", () => {
+  const environment: Record<string, string | undefined> = {};
+  const remote = (params = "") =>
+    `postgres://ponte_anchor_operator:pw@db.example.com:5432/ponte${params}`;
+  const local = (params = "") =>
+    `postgres://ponte_anchor_operator:pw@localhost:54329/ponte${params}`;
+
+  function expectCode(fn: () => unknown, code: string): void {
+    assert.throws(
+      fn,
+      (error: unknown) =>
+        error instanceof AnchorOperatorError && error.code === code,
+      `expected ${code}`,
+    );
+  }
+
+  it("accepts a remote verify-full connection with explicit TLS", () => {
+    const config = resolveAnchorOperatorConnectionConfig(
+      remote("?sslmode=verify-full"),
+      { environment },
+    );
+    assert.ok(config.ssl, "verify-full must produce an explicit ssl object");
+    assert.equal(config.ssl?.rejectUnauthorized, true);
+    assert.equal(config.user, CLAIMANT);
+    assert.ok(
+      !("connectionString" in config),
+      "the Pool config never carries a raw connectionString",
+    );
+  });
+
+  it("refuses a remote connection without TLS", () => {
+    expectCode(() => resolveAnchorOperatorConnectionConfig(remote(""), { environment }), "TLS_REQUIRED");
+  });
+
+  it("refuses sslmode=require", () => {
+    expectCode(
+      () => resolveAnchorOperatorConnectionConfig(remote("?sslmode=require"), { environment }),
+      "TLS_REQUIRED",
+    );
+  });
+
+  it("refuses sslmode=verify-ca", () => {
+    expectCode(
+      () => resolveAnchorOperatorConnectionConfig(remote("?sslmode=verify-ca"), { environment }),
+      "TLS_REQUIRED",
+    );
+  });
+
+  it("refuses sslmode=disable on a remote connection", () => {
+    expectCode(
+      () => resolveAnchorOperatorConnectionConfig(remote("?sslmode=disable"), { environment }),
+      "TLS_REQUIRED",
+    );
+  });
+
+  it("refuses URL parameters outside the approved transport set", () => {
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(
+          remote("?sslmode=verify-full&statement_timeout=1s"),
+          { environment },
+        ),
+      "OPERATOR_URL_UNSUPPORTED",
+    );
+  });
+
+  it("permits the local/CI plaintext profile (non-hosted loopback)", () => {
+    const plain = resolveAnchorOperatorConnectionConfig(local(""), { environment });
+    assert.equal(plain.ssl, undefined);
+    const disabled = resolveAnchorOperatorConnectionConfig(
+      local("?sslmode=disable"),
+      { environment },
+    );
+    assert.equal(disabled.ssl, undefined);
+  });
+
+  it("still enforces verify-full when a local URL declares it", () => {
+    const config = resolveAnchorOperatorConnectionConfig(
+      local("?sslmode=verify-full"),
+      { environment },
+    );
+    assert.equal(config.ssl?.rejectUnauthorized, true);
+  });
+
+  it("refuses the loopback profile on a hosted runtime", () => {
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(local(""), {
+          environment: { RENDER: "true" },
+        }),
+      "LOCAL_HOST_IN_HOSTED_RUNTIME",
+    );
+  });
+
+  it("refuses a hosted remote connection without verify-full", () => {
+    expectCode(
+      () =>
+        resolveAnchorOperatorConnectionConfig(remote(""), {
+          environment: { RENDER: "true" },
+        }),
+      "TLS_REQUIRED",
+    );
+  });
+
+  describe("trusted CA handling", () => {
+    let dir: string;
+    let validCa: string;
+    let garbageCa: string;
+
+    before(() => {
+      dir = mkdtempSync(join(tmpdir(), "ponte-operator-ca-"));
+      validCa = join(dir, "ca.pem");
+      writeFileSync(
+        validCa,
+        "-----BEGIN CERTIFICATE-----\nMIIBtestca\n-----END CERTIFICATE-----\n",
+      );
+      garbageCa = join(dir, "garbage.pem");
+      writeFileSync(garbageCa, "not a certificate\n");
+    });
+
+    after(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("loads a trusted CA from sslrootcert", () => {
+      const config = resolveAnchorOperatorConnectionConfig(
+        remote(`?sslmode=verify-full&sslrootcert=${validCa}`),
+        { environment },
+      );
+      assert.ok(config.ssl?.ca?.includes("BEGIN CERTIFICATE"));
+      assert.equal(config.ssl?.rejectUnauthorized, true);
+    });
+
+    it("refuses a missing or structurally invalid CA file", () => {
+      expectCode(
+        () =>
+          resolveAnchorOperatorConnectionConfig(
+            remote(`?sslmode=verify-full&sslrootcert=${join(dir, "missing.pem")}`),
+            { environment },
+          ),
+        "CA_INVALID",
+      );
+      expectCode(
+        () =>
+          resolveAnchorOperatorConnectionConfig(
+            remote(`?sslmode=verify-full&sslrootcert=${garbageCa}`),
+            { environment },
+          ),
+        "CA_INVALID",
+      );
+    });
+
+    it("applies the Aiven CA convention and requires a CA for Aiven hosts", () => {
+      const withEnvCa = resolveAnchorOperatorConnectionConfig(
+        remote("?sslmode=verify-full"),
+        { environment: { [DATABASE_CA_CERT_PATH_VARIABLE]: validCa } },
+      );
+      assert.ok(withEnvCa.ssl?.ca?.includes("BEGIN CERTIFICATE"));
+
+      const aivenUrl =
+        "postgres://ponte_anchor_operator:pw@pg-project.aivencloud.com:5432/ponte?sslmode=verify-full";
+      expectCode(
+        () => resolveAnchorOperatorConnectionConfig(aivenUrl, { environment }),
+        "CA_REQUIRED",
+      );
+      const aivenWithCa = resolveAnchorOperatorConnectionConfig(aivenUrl, {
+        environment: { [DATABASE_CA_CERT_PATH_VARIABLE]: validCa },
+      });
+      assert.ok(aivenWithCa.ssl?.ca?.includes("BEGIN CERTIFICATE"));
+
+      expectCode(
+        () =>
+          resolveAnchorOperatorConnectionConfig(remote("?sslmode=verify-full"), {
+            environment: { [DATABASE_CA_CERT_PATH_VARIABLE]: garbageCa },
+          }),
+        "CA_INVALID",
+      );
+    });
+  });
+});
+
+describe("anchor operator — read-only lookup hardening", () => {
+  const REQUESTED = `0x${"cd".repeat(32)}`;
+  const EXPECTED_CHAIN_HEX = "0x66eee"; // 421614
+
+  function fakeFetch(
+    respond: (method: string, params: unknown[]) => unknown,
+  ): typeof fetch {
+    return (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params: unknown[];
+      };
+      // A throw from the responder simulates a network timeout/error.
+      const result = respond(body.method, body.params);
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: body.id, result }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+  }
+
+  function lookupWith(
+    respond: (method: string, params: unknown[]) => unknown,
+  ) {
+    return createRpcTransactionLookup({
+      url: "https://rpc.example.invalid",
+      fetchImpl: fakeFetch(respond),
+    });
+  }
+
+  const chainThen =
+    (next: (method: string, params: unknown[]) => unknown) =>
+    (method: string, params: unknown[]) =>
+      method === "eth_chainId" ? EXPECTED_CHAIN_HEX : next(method, params);
+
+  it("reports unknown for a null result", async () => {
+    const lookup = lookupWith(chainThen(() => null));
+    assert.equal(await lookup.getTransaction(REQUESTED), "unknown");
+  });
+
+  it("accepts a matching transaction hash, case-insensitively", async () => {
+    const lookup = lookupWith(
+      chainThen(() => ({ hash: `0x${"CD".repeat(32)}`, from: "0x1", to: "0x2" })),
+    );
+    assert.equal(await lookup.getTransaction(REQUESTED), "known");
+  });
+
+  it("fails on a mismatched transaction hash — never reports known", async () => {
+    const lookup = lookupWith(
+      chainThen(() => ({ hash: `0x${"ef".repeat(32)}` })),
+    );
+    await assert.rejects(
+      lookup.getTransaction(REQUESTED),
+      (error: unknown) =>
+        error instanceof RpcLookupFailure &&
+        error.code === "RPC_TRANSACTION_HASH_MISMATCH",
+    );
+  });
+
+  it("fails on a malformed transaction response — never reports known", async () => {
+    for (const malformed of [
+      "0x123",
+      42,
+      { notHash: true },
+      { hash: "0xshort" },
+      { hash: 42 },
+    ]) {
+      const lookup = lookupWith(chainThen(() => malformed));
+      await assert.rejects(
+        lookup.getTransaction(REQUESTED),
+        (error: unknown) =>
+          error instanceof RpcLookupFailure &&
+          error.code === "RPC_TRANSACTION_MALFORMED",
+        JSON.stringify(malformed),
+      );
+    }
+  });
+
+  it("fails when the endpoint reports another chain", async () => {
+    const lookup = lookupWith(() => "0x1");
+    await assert.rejects(
+      lookup.getTransaction(REQUESTED),
+      (error: unknown) =>
+        error instanceof RpcLookupFailure &&
+        error.code === "RPC_CHAIN_ID_MISMATCH",
+    );
+  });
+
+  it("fails closed on an RPC timeout or error", async () => {
+    const networkDown = createRpcTransactionLookup({
+      url: "https://rpc.example.invalid",
+      fetchImpl: (async () => {
+        throw new Error("ETIMEDOUT");
+      }) as typeof fetch,
+    });
+    await assert.rejects(
+      networkDown.getTransaction(REQUESTED),
+      (error: unknown) =>
+        error instanceof RpcLookupFailure &&
+        error.code === "RPC_CHAIN_ID_UNAVAILABLE",
+    );
+
+    const txPhaseDown = lookupWith(
+      chainThen(() => {
+        throw new Error("ETIMEDOUT");
+      }),
+    );
+    await assert.rejects(txPhaseDown.getTransaction(REQUESTED));
   });
 });
 

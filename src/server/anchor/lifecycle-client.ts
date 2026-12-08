@@ -21,12 +21,32 @@
  *   `UPDATE`/`DELETE` against lifecycle tables is impossible by
  *   construction — and the grants would refuse it with 42501 anyway.
  *
+ * Transport policy (mirrors `src/server/database-config.ts` and the rewrap
+ * worker's `resolveRewrapWorkerConnectionConfig`): the Pool is always built
+ * from explicit parameters — never a raw `connectionString` — with an
+ * explicit `ssl: { rejectUnauthorized: true }` object, so no URL query
+ * parameter can override the approved TLS configuration. Remote connections
+ * require `sslmode=verify-full` (the only mode that verifies chain and
+ * hostname); `require`, `verify-ca`, `prefer`, `allow`, `no-verify` and a
+ * missing `sslmode` are refused. The trusted CA comes from `sslrootcert` or
+ * the Aiven convention `PONTE_DATABASE_CA_CERT_PATH`, and is mandatory for
+ * `.aivencloud.com` hosts. The only plaintext exception is the repository's
+ * existing local/CI profile: a non-hosted (`RENDER !== "true"`) loopback
+ * connection — never a remote one.
+ *
  * Errors from the lifecycle functions keep their SQLSTATE and their fixed
  * `RAISE` text (never parameters, never row data), so they are safe to
  * surface in structured logs.
  */
 
+import { readFileSync } from "node:fs";
 import { Pool, type PoolClient } from "pg";
+import { parse as parseConnectionString } from "pg-connection-string";
+import type { ConnectionOptions } from "node:tls";
+import {
+  isValidPemCertificate,
+  loadDatabaseCaCertificate,
+} from "../database-config";
 import type {
   AnchorLifecycleClient as AnchorLifecycleClientPort,
   AnchorMarkSubmittedInput,
@@ -46,6 +66,11 @@ export type AnchorOperatorErrorCode =
   | "OPERATOR_URL_INVALID"
   | "OPERATOR_URL_UNSUPPORTED"
   | "OPERATOR_URL_IDENTITY"
+  | "TLS_REQUIRED"
+  | "TLS_CONFIG_INVALID"
+  | "CA_REQUIRED"
+  | "CA_INVALID"
+  | "LOCAL_HOST_IN_HOSTED_RUNTIME"
   | "IDENTITY_MISMATCH"
   | "EVIDENCE_NOT_FOUND";
 
@@ -77,23 +102,89 @@ export function resolveAnchorOperatorDatabaseUrl(
   return url;
 }
 
-type ParsedOperatorUrl = {
+/**
+ * The complete, validated Pool configuration. Individual parameters only —
+ * the Pool is never constructed with a `connectionString` key, so no URL
+ * query parameter can override the approved TLS configuration at the `pg`
+ * layer (the rewrap worker's and database-config's rationale).
+ */
+export type AnchorOperatorConnectionConfig = {
   host: string;
   port: number;
   user: string;
   password: string | undefined;
   database: string;
+  /** Explicit TLS configuration; absent only on the local/CI plaintext profile. */
+  ssl?: ConnectionOptions;
+  max: number;
+  connectionTimeoutMillis: number;
+  statement_timeout: number;
+  idle_in_transaction_session_timeout: number;
 };
 
+/** The only query parameters an operator URL may carry. */
+const ALLOWED_OPERATOR_URL_PARAMETERS = [
+  "sslmode",
+  "sslrootcert",
+  "channel_binding",
+] as const;
+
+/** SSL modes that never verify chain + hostname; refused on every profile. */
+const FORBIDDEN_SSLMODES = new Set([
+  "allow",
+  "prefer",
+  "require",
+  "verify-ca",
+  "no-verify",
+]);
+
+/** Loopback targets — the narrowly scoped local/CI plaintext exception. */
+const LOCAL_HOSTNAMES = [
+  "localhost",
+  "127.0.0.1",
+  "::1",
+  "[::1]",
+  "0.0.0.0",
+] as const;
+
+function isLocalOperatorHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  if ((LOCAL_HOSTNAMES as readonly string[]).includes(normalized)) return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(normalized);
+}
+
+/** Direct PostgreSQL Service hosts whose project CA is mandatory. */
+const AIVEN_HOST_SUFFIX = ".aivencloud.com";
+
 /**
- * Parses and validates the operator URL without opening a connection.
+ * Parses and validates the operator connection string without opening a
+ * connection. Enforces, in order:
  *
- * The username must be exactly `ponte_anchor_operator`; URL query
- * parameters are refused so no `sslmode`-style override can silently alter
- * connection behaviour (the rewrap worker's explicit-parameters rationale).
+ * 1. a `postgres://`/`postgresql://` URL with no fragment;
+ * 2. only the approved query parameters (`sslmode`, `sslrootcert`,
+ *    `channel_binding`) — `ssl`, `statement_timeout`, `options` and every
+ *    other override is refused so transport behaviour is owned here;
+ * 3. credentials decoded with the established `pg-connection-string`
+ *    parser, with the username required to be exactly
+ *    `ponte_anchor_operator` (before any socket is opened);
+ * 4. the TLS profile: remote (or hosted) connections require exactly
+ *    `sslmode=verify-full` with `rejectUnauthorized: true`; missing TLS,
+ *    `require`, `verify-ca` and `disable` are refused. The only plaintext
+ *    exception is the repository's existing local/CI profile — a
+ *    non-hosted (`RENDER !== "true"`) loopback URL;
+ *  5. the trusted CA: `sslrootcert` from the URL, otherwise the Aiven
+ *    convention `PONTE_DATABASE_CA_CERT_PATH`; structurally invalid or
+ *    unreadable CA files fail closed, and `.aivencloud.com` hosts require
+ *    a CA (no system-root fallback).
+ *
  * The URL itself never appears in any error.
  */
-export function parseAnchorOperatorUrl(connectionString: string): ParsedOperatorUrl {
+export function resolveAnchorOperatorConnectionConfig(
+  connectionString: string,
+  options: { environment?: Record<string, string | undefined> } = {},
+): AnchorOperatorConnectionConfig {
+  const environment = options.environment ?? process.env;
+
   let parsed: URL;
   try {
     parsed = new URL(connectionString);
@@ -103,21 +194,121 @@ export function parseAnchorOperatorUrl(connectionString: string): ParsedOperator
   if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
     throw new AnchorOperatorError("OPERATOR_URL_INVALID");
   }
-  if (parsed.search !== "" || parsed.hash !== "") {
+  if (parsed.hash) throw new AnchorOperatorError("OPERATOR_URL_INVALID");
+  const hostname = parsed.hostname;
+  if (!hostname) throw new AnchorOperatorError("OPERATOR_URL_INVALID");
+
+  for (const name of parsed.searchParams.keys()) {
+    if (
+      !(ALLOWED_OPERATOR_URL_PARAMETERS as readonly string[]).includes(name)
+    ) {
+      throw new AnchorOperatorError("OPERATOR_URL_UNSUPPORTED");
+    }
+  }
+  const sslModes = parsed.searchParams.getAll("sslmode");
+  if (sslModes.length > 1) {
     throw new AnchorOperatorError("OPERATOR_URL_UNSUPPORTED");
   }
-  if (decodeURIComponent(parsed.username) !== ANCHOR_OPERATOR_PRINCIPAL) {
+  const rawSslMode = sslModes[0];
+
+  // Conflicting raw parameters that would disable TLS despite a declared
+  // verify-full (rewrap worker convention): the intent is contradictory and
+  // must fail closed.
+  const rawLower = connectionString.toLowerCase();
+  if (/[?&]ssl=0\b/.test(rawLower) || /[?&]ssl=false\b/.test(rawLower)) {
+    throw new AnchorOperatorError("TLS_CONFIG_INVALID");
+  }
+
+  // Pre-load and structurally validate the declared CA before anything else
+  // touches it: `pg-connection-string` reads `sslrootcert` itself during
+  // parsing, so an unreadable or non-PEM file must be classified here or it
+  // would surface as a generic parse failure.
+  const sslrootcert = parsed.searchParams.get("sslrootcert");
+  let preloadedCa: string | undefined;
+  if (sslrootcert !== null && sslrootcert.length > 0) {
+    try {
+      preloadedCa = readFileSync(sslrootcert, "utf8");
+    } catch {
+      throw new AnchorOperatorError("CA_INVALID");
+    }
+    if (!isValidPemCertificate(preloadedCa)) {
+      throw new AnchorOperatorError("CA_INVALID");
+    }
+  }
+
+  let credentials: Record<string, unknown>;
+  try {
+    credentials = parseConnectionString(connectionString) as Record<
+      string,
+      unknown
+    >;
+  } catch {
+    throw new AnchorOperatorError("OPERATOR_URL_INVALID");
+  }
+  const user = typeof credentials.user === "string" ? credentials.user : "";
+  if (user !== ANCHOR_OPERATOR_PRINCIPAL) {
     throw new AnchorOperatorError("OPERATOR_URL_IDENTITY");
   }
-  const database = decodeURIComponent(parsed.pathname.replace(/^\//, ""));
+  const database =
+    typeof credentials.database === "string" ? credentials.database : "";
   if (!database) throw new AnchorOperatorError("OPERATOR_URL_INVALID");
-  return {
-    host: parsed.hostname,
-    port: parsed.port ? Number(parsed.port) : 5432,
-    user: ANCHOR_OPERATOR_PRINCIPAL,
-    password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
+  const port =
+    typeof credentials.port === "string" || typeof credentials.port === "number"
+      ? Number(credentials.port)
+      : 5432;
+  const password =
+    typeof credentials.password === "string" ? credentials.password : undefined;
+
+  const hostedRuntime = environment.RENDER === "true";
+  const localHost = isLocalOperatorHost(hostname);
+  if (hostedRuntime && localHost) {
+    // The hosted transport policy never permits the loopback exception.
+    throw new AnchorOperatorError("LOCAL_HOST_IN_HOSTED_RUNTIME");
+  }
+  const localProfile = !hostedRuntime && localHost;
+
+  const base = {
+    host: hostname,
+    port,
+    user,
+    password,
     database,
+    max: 2,
+    connectionTimeoutMillis: 5_000,
+    statement_timeout: 15_000,
+    idle_in_transaction_session_timeout: 15_000,
   };
+
+  if (rawSslMode === undefined || rawSslMode === "disable") {
+    // Plaintext: permitted only by the local/CI loopback exception — never
+    // for a remote connection, hosted or not.
+    if (!localProfile) throw new AnchorOperatorError("TLS_REQUIRED");
+    if (parsed.searchParams.has("sslrootcert")) {
+      throw new AnchorOperatorError("TLS_CONFIG_INVALID");
+    }
+    return base;
+  }
+  if (FORBIDDEN_SSLMODES.has(rawSslMode) || rawSslMode !== "verify-full") {
+    throw new AnchorOperatorError("TLS_REQUIRED");
+  }
+
+  const ssl: ConnectionOptions = { rejectUnauthorized: true };
+  let ca: string | undefined;
+  if (sslrootcert !== null && sslrootcert.length > 0) {
+    ca = preloadedCa;
+  } else {
+    const caResult = loadDatabaseCaCertificate(environment, false);
+    if (!caResult.ok) throw new AnchorOperatorError("CA_INVALID");
+    ca = caResult.ca;
+  }
+  if (hostname.toLowerCase().endsWith(AIVEN_HOST_SUFFIX) && ca === undefined) {
+    // Aiven direct convention: the project CA is mandatory — no
+    // system-root fallback stands in for it.
+    throw new AnchorOperatorError("CA_REQUIRED");
+  }
+  if (ca !== undefined) ssl.ca = ca;
+
+  return { ...base, ssl };
 }
 
 /**
@@ -136,7 +327,9 @@ export const OPERATOR_STATEMENTS = Object.freeze({
       FROM evidence_outbox o
       JOIN route_decision_evidence e ON e.id = o.evidence_record_id
      WHERE o.submission_state IN ('pending', 'retryable')
-       AND o.next_attempt_at <= $1
+       AND (o.submission_state = 'pending'
+            OR o.next_attempt_at IS NULL
+            OR o.next_attempt_at <= $1)
        AND (o.lease_token IS NULL OR o.lease_expires_at IS NULL OR o.lease_expires_at <= $1)
      ORDER BY o.next_attempt_at, o.id
      LIMIT 1`,
@@ -218,28 +411,31 @@ function asFunctionError(fn: string, error: unknown): AnchorFunctionError {
 export type AnchorOperatorClient = ReturnType<typeof createAnchorOperatorClient>;
 
 /**
- * Builds the operator client from a validated URL. The Pool is constructed
- * from explicit parameters (never `connectionString`), so no URL query
- * parameter can override the connection behaviour.
+ * Builds the operator client from a validated connection string. The Pool
+ * is constructed from explicit parameters plus the resolved `ssl` object —
+ * never a `connectionString` key — so no URL query parameter can override
+ * the TLS configuration.
  */
 export function createAnchorOperatorClient(
   connectionString: string,
+  options: { environment?: Record<string, string | undefined> } = {},
 ): AnchorLifecycleClientPort & {
   pool: Pool;
   assertIdentity(): Promise<void>;
   close(): Promise<void>;
 } {
-  const parsed = parseAnchorOperatorUrl(connectionString);
+  const config = resolveAnchorOperatorConnectionConfig(connectionString, options);
   const pool = new Pool({
-    host: parsed.host,
-    port: parsed.port,
-    user: parsed.user,
-    password: parsed.password,
-    database: parsed.database,
-    max: 2,
-    connectionTimeoutMillis: 5_000,
-    statement_timeout: 15_000,
-    idle_in_transaction_session_timeout: 15_000,
+    host: config.host,
+    port: config.port,
+    user: config.user,
+    password: config.password,
+    database: config.database,
+    ...(config.ssl ? { ssl: config.ssl } : {}),
+    max: config.max,
+    connectionTimeoutMillis: config.connectionTimeoutMillis,
+    statement_timeout: config.statement_timeout,
+    idle_in_transaction_session_timeout: config.idle_in_transaction_session_timeout,
   });
   // Mirror src/server/database.ts: a server-torn-down idle connection must
   // not crash the process; per-query errors are still surfaced to callers.

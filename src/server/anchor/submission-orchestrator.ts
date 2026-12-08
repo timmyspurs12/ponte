@@ -159,9 +159,15 @@ function parseSignedTransaction(options: {
   expectedCalldata: string;
   expectedRegistry: string;
   expectedChainId: string;
+  expectedAttestor: string;
 }): { transactionHash: string; nonce: string; bytes: Buffer } {
-  const { rawTransaction, expectedCalldata, expectedRegistry, expectedChainId } =
-    options;
+  const {
+    rawTransaction,
+    expectedCalldata,
+    expectedRegistry,
+    expectedChainId,
+    expectedAttestor,
+  } = options;
   if (!/^0x[0-9a-fA-F]+$/.test(rawTransaction) || rawTransaction.length % 2 !== 0) {
     throw new SignedTransactionError("RAW_TX_HEX_INVALID");
   }
@@ -186,6 +192,20 @@ function parseSignedTransaction(options: {
   }
   if (parsed.chainId !== BigInt(expectedChainId)) {
     throw new SignedTransactionError("RAW_TX_CHAIN_MISMATCH");
+  }
+  // The sender is recovered from the actual signature over the actual
+  // bytes: only the independently approved attestor may have signed this
+  // transaction.
+  if (
+    parsed.from === null ||
+    lower(parsed.from) !== lower(expectedAttestor)
+  ) {
+    throw new SignedTransactionError("RAW_TX_ATTESTOR_MISMATCH");
+  }
+  // The Registry's `anchor()` is non-payable; a transaction carrying value
+  // is rejected before persistence or broadcast.
+  if (parsed.value !== 0n) {
+    throw new SignedTransactionError("RAW_TX_NON_ZERO_VALUE");
   }
   return {
     transactionHash: lower(parsed.hash),
@@ -325,6 +345,7 @@ export async function runAnchorSubmissionJob(
         expectedCalldata: calldata,
         expectedRegistry: config.registryAddress,
         expectedChainId: config.chainId,
+        expectedAttestor: config.authorizedAttestor,
       });
     } catch {
       return await recordRetryableFailure(
@@ -376,6 +397,7 @@ export async function runAnchorSubmissionJob(
         expectedCalldata: calldata,
         expectedRegistry: config.registryAddress,
         expectedChainId: config.chainId,
+        expectedAttestor: config.authorizedAttestor,
       });
     } catch {
       return await recordRetryableFailure(

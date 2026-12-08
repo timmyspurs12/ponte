@@ -27,6 +27,14 @@ export type AnchorOperatorTrustConfig = {
   readonly registryAddress: string;
   /** Decimal chain id the Registry is deployed on ("421614"). */
   readonly chainId: string;
+  /**
+   * The independently approved authorized attestor — the only address whose
+   * signature the Registry's `anchor()` accepts. Like the Registry address
+   * it must come from the reviewed deployment configuration, never from a
+   * CLI argument, an environment variable or a caller; until that manifest
+   * exists the configuration stays `CONFIG_MISSING`.
+   */
+  readonly authorizedAttestor: string;
 };
 
 export type AnchorOperatorConfigResult =

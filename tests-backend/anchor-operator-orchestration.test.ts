@@ -23,7 +23,7 @@ import type { AnchorBroadcaster, AnchorBroadcastOutcome } from "../src/server/an
 import {
   AnchorOperatorError,
   OPERATOR_STATEMENTS,
-  parseAnchorOperatorUrl,
+  resolveAnchorOperatorConnectionConfig,
 } from "../src/server/anchor/lifecycle-client";
 import { resolveAnchorOperatorConfig } from "../src/server/anchor/operator-config";
 import type {
@@ -50,7 +50,18 @@ import {
 } from "../src/server/anchor/submission-orchestrator";
 
 const TRUSTED_REGISTRY = `0x${"02".repeat(20)}`;
-const TRUSTED_CONFIG = { registryAddress: TRUSTED_REGISTRY, chainId: "421614" };
+/**
+ * The single approved attestor for this suite. Created at runtime — no key
+ * material exists in source — and every "authorized" signature in these
+ * tests comes from it, mirroring the reviewed-manifest attestor of the
+ * production configuration.
+ */
+const ATTESTOR_WALLET = Wallet.createRandom();
+const TRUSTED_CONFIG = {
+  registryAddress: TRUSTED_REGISTRY,
+  chainId: "421614",
+  authorizedAttestor: ATTESTOR_WALLET.address,
+};
 const CLAIMANT = "ponte_anchor_operator";
 const FIXED_NOW = new Date("2026-12-05T12:00:00.000Z");
 
@@ -203,7 +214,7 @@ function walletSigner(): {
   requests: { to: string; data: string; chainId: string }[];
   failWith?: Error;
 } {
-  const wallet = Wallet.createRandom();
+  const wallet = ATTESTOR_WALLET;
   const requests: { to: string; data: string; chainId: string }[] = [];
   const api = {
     requests,
@@ -344,9 +355,12 @@ describe("anchor operator — configuration and capability gates", () => {
     }
   });
 
-  it("the production URL parser requires the operator username", () => {
+  it("the connection resolver requires the operator username", () => {
     const operator = `postgres://ponte_anchor_operator:pw@localhost:54329/ponte`;
-    assert.equal(parseAnchorOperatorUrl(operator).user, "ponte_anchor_operator");
+    assert.equal(
+      resolveAnchorOperatorConnectionConfig(operator).user,
+      "ponte_anchor_operator",
+    );
     for (const bad of [
       "postgres://ponte_owner:pw@localhost:54329/ponte",
       "postgres://avnadmin:pw@localhost:54329/ponte",
@@ -356,7 +370,7 @@ describe("anchor operator — configuration and capability gates", () => {
       "not a url",
     ]) {
       assert.throws(
-        () => parseAnchorOperatorUrl(bad),
+        () => resolveAnchorOperatorConnectionConfig(bad),
         (error: unknown) => error instanceof AnchorOperatorError,
         bad,
       );
@@ -847,6 +861,72 @@ describe("anchor operator — evidence validation and failure classification", (
     assert.equal(db.calls.filter((c) => c.name === "recordSigned").length, 0);
   });
 
+  it("rejects a transaction signed by a wallet other than the authorized attestor", async () => {
+    const db = fakeDb({});
+    const otherWallet = Wallet.createRandom();
+    const signer: AnchorSigner = {
+      async signTransaction(request) {
+        const raw = await otherWallet.signTransaction({
+          to: request.to,
+          data: request.data,
+          chainId: BigInt(request.chainId),
+          nonce: 0,
+          gasLimit: 500_000n,
+          gasPrice: 1_000_000_000n,
+          value: 0,
+        });
+        return { rawTransaction: raw };
+      },
+    };
+    const broadcaster = broadcasterScript();
+    const result = await runAnchorSubmissionJob({
+      db,
+      resolveConfig: trustedConfig(),
+      signer,
+      broadcaster: broadcaster.broadcaster,
+      lookup: lookupDouble("unknown").lookup,
+      claimedBy: CLAIMANT,
+      now: () => FIXED_NOW,
+    });
+    assert.equal(result.status, "failure_recorded");
+    assert.equal(result.failureClass, "signing_invalid");
+    assert.equal(db.calls.filter((c) => c.name === "recordSigned").length, 0);
+    assert.equal(broadcaster.rawTransactions.length, 0);
+  });
+
+  it("rejects a transaction carrying a non-zero value (anchor() is non-payable)", async () => {
+    const db = fakeDb({});
+    const wallet = ATTESTOR_WALLET;
+    const signer: AnchorSigner = {
+      async signTransaction(request) {
+        const raw = await wallet.signTransaction({
+          to: request.to,
+          data: request.data,
+          chainId: BigInt(request.chainId),
+          nonce: 0,
+          gasLimit: 500_000n,
+          gasPrice: 1_000_000_000n,
+          value: 1,
+        });
+        return { rawTransaction: raw };
+      },
+    };
+    const broadcaster = broadcasterScript();
+    const result = await runAnchorSubmissionJob({
+      db,
+      resolveConfig: trustedConfig(),
+      signer,
+      broadcaster: broadcaster.broadcaster,
+      lookup: lookupDouble("unknown").lookup,
+      claimedBy: CLAIMANT,
+      now: () => FIXED_NOW,
+    });
+    assert.equal(result.status, "failure_recorded");
+    assert.equal(result.failureClass, "signing_invalid");
+    assert.equal(db.calls.filter((c) => c.name === "recordSigned").length, 0);
+    assert.equal(broadcaster.rawTransactions.length, 0);
+  });
+
   it("records rpc_unavailable without broadcasting when the lookup fails", async () => {
     const db = fakeDb({});
     const broadcaster = broadcasterScript();
@@ -862,6 +942,11 @@ describe("anchor operator — evidence validation and failure classification", (
     assert.equal(result.status, "failure_recorded");
     assert.equal(result.failureClass, "rpc_unavailable");
     assert.equal(broadcaster.rawTransactions.length, 0);
+    assert.equal(
+      db.calls.filter((c) => c.name === "markSubmitted").length,
+      0,
+      "a lookup failure must never mark a job submitted",
+    );
   });
 });
 
