@@ -1871,23 +1871,36 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- The trigger function stays owner-owned, invoker-mode, pinned, PUBLIC
-  -- revoked.
-  SELECT p.proowner::regrole::text, p.prosecdef, p.proconfig
-    INTO v_owner, v_definer, v_config
-    FROM pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-   WHERE n.nspname = current_schema()
-     AND p.proname = 'enforce_evidence_outbox_transition';
-  IF v_owner IS NULL OR v_owner <> 'ponte_owner' THEN
-    RAISE EXCEPTION 'migration 017: trigger function must stay owned by ponte_owner (owner=%)',
-      COALESCE(v_owner, 'missing');
-  END IF;
-  IF v_definer THEN
-    RAISE EXCEPTION 'migration 017: trigger function must be invoker mode';
-  END IF;
-  IF v_config IS NULL
-     OR NOT ('search_path=pg_catalog, public, pg_temp' = ANY(v_config)) THEN
-    RAISE EXCEPTION 'migration 017: trigger function must pin search_path';
-  END IF;
+  -- Both trigger functions stay owner-owned, invoker-mode, pinned to
+  -- exactly the approved search_path, and unreachable from PUBLIC —
+  -- verified from the catalogue here, alongside the eight-function
+  -- transfer check above.
+  FOREACH fn IN ARRAY ARRAY[
+    'enforce_evidence_outbox_transition',
+    'enforce_anchor_artifact_clearance_immutable'
+  ] LOOP
+    SELECT p.proowner::regrole::text, p.prosecdef, p.proconfig
+      INTO v_owner, v_definer, v_config
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = current_schema()
+       AND p.proname = fn
+     LIMIT 1;
+    IF v_owner IS NULL OR v_owner <> 'ponte_owner' THEN
+      RAISE EXCEPTION 'migration 017: trigger function % must stay owned by ponte_owner (owner=%)',
+        fn, COALESCE(v_owner, 'missing');
+    END IF;
+    IF v_definer THEN
+      RAISE EXCEPTION 'migration 017: trigger function % must be invoker mode', fn;
+    END IF;
+    IF v_config IS NULL
+       OR v_config <> ARRAY['search_path=pg_catalog, public, pg_temp']::text[] THEN
+      RAISE EXCEPTION 'migration 017: trigger function % must pin exactly the approved search_path (proconfig=%)',
+        fn, COALESCE(v_config::text, 'NULL');
+    END IF;
+    IF has_function_privilege('public',
+         quote_ident(current_schema()) || '.' || fn || '()', 'EXECUTE') THEN
+      RAISE EXCEPTION 'migration 017: PUBLIC EXECUTE must be revoked on %', fn;
+    END IF;
+  END LOOP;
 END $$;

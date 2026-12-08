@@ -7,7 +7,7 @@
  * - **Migration 017 through the real runner** — `applyMigrations()` against a
  *   fresh database applies `017_anchor_submission_recovery.sql` and the
  *   resulting catalogue state is asserted field by field (column + format
- *   CHECK, approval table + both indexes, nine functions with exact
+ *   CHECK, approval table + both indexes, ten functions with exact
  *   signatures/owners/SECURITY DEFINER/search_path, PUBLIC EXECUTE revoked,
  *   the pre-Phase-2 grant surface).
  * - **Rollback after a forced failure** — a conflicting approval table makes
@@ -149,6 +149,7 @@ async function anchorFunctionRows(pool: Pool): Promise<AnchorFunctionRow[]> {
       [
         ...ANCHOR_FUNCTIONS.map((fn) => fn.name),
         "enforce_evidence_outbox_transition",
+        "enforce_anchor_artifact_clearance_immutable",
       ],
     ],
   );
@@ -234,13 +235,17 @@ describe("anchor submission provisioning", { skip: !provisioned }, () => {
         "the uniqueness index must be partial on consumed_at IS NULL",
       );
 
-      // Nine functions: exact signatures, post-transfer owners, pinned
+      // Ten functions: exact signatures, post-transfer owners, pinned
       // search_path, PUBLIC revoked, and the pre-Phase-2 EXECUTE surface
-      // (Phase 2 has NOT run: the operator must hold nothing yet).
+      // (Phase 2 has NOT run: the operator must hold nothing yet). Both
+      // trigger functions stay ponte_owner-owned and invoker-mode.
       const rows = await anchorFunctionRows(pool);
-      assert.equal(rows.length, 9, "nine migration-017 functions must exist");
+      assert.equal(rows.length, 10, "ten migration-017 functions must exist");
       for (const row of rows) {
-        if (row.proname === "enforce_evidence_outbox_transition") {
+        if (
+          row.proname === "enforce_evidence_outbox_transition" ||
+          row.proname === "enforce_anchor_artifact_clearance_immutable"
+        ) {
           assert.equal(row.owner, OWNER_ROLE, "trigger fn owner");
           assert.equal(row.secdef, false, "trigger fn must be invoker mode");
         } else {
@@ -323,6 +328,47 @@ describe("anchor submission provisioning", { skip: !provisioned }, () => {
         (trigger.rows[0] as { owner: string }).owner,
         OWNER_ROLE,
         "trigger function must stay owned by ponte_owner",
+      );
+
+      // The irreversible-consumption guard is attached to the approval
+      // table as a non-internal, row-level BEFORE UPDATE trigger whose
+      // function stays owned by ponte_owner with PUBLIC EXECUTE revoked.
+      const guard = await superuser(
+        pool,
+        `SELECT t.tgtype, p.proowner::regrole::text AS owner,
+                has_function_privilege('public', p.oid, 'EXECUTE') AS "publicExec"
+           FROM pg_trigger t
+           JOIN pg_proc p ON p.oid = t.tgfoid
+           JOIN pg_class c ON c.oid = t.tgrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1
+            AND c.relname = 'anchor_artifact_clearance'
+            AND t.tgname = 'enforce_anchor_artifact_clearance_immutable'
+            AND NOT t.tgisinternal`,
+        [PONTE_SCHEMA],
+      );
+      assert.equal(guard.rowCount, 1, "clearance guard trigger must exist");
+      const guardRow = guard.rows[0] as {
+        tgtype: number;
+        owner: string;
+        publicExec: boolean;
+      };
+      // pg_trigger.tgtype bits: ROW=1, BEFORE=2, INSERT=4, DELETE=8,
+      // UPDATE=16 — a row-level BEFORE UPDATE trigger is exactly 19.
+      assert.equal(guardRow.tgtype & 1, 1, "guard trigger must be row-level");
+      assert.equal(guardRow.tgtype & 2, 2, "guard trigger must fire BEFORE");
+      assert.equal(guardRow.tgtype & 16, 16, "guard trigger must fire on UPDATE");
+      assert.equal(guardRow.tgtype & 4, 0, "guard trigger must not fire on INSERT");
+      assert.equal(guardRow.tgtype & 8, 0, "guard trigger must not fire on DELETE");
+      assert.equal(
+        guardRow.owner,
+        OWNER_ROLE,
+        "guard trigger function must stay owned by ponte_owner",
+      );
+      assert.equal(
+        guardRow.publicExec,
+        false,
+        "guard trigger PUBLIC EXECUTE must be revoked",
       );
 
       // The migration's own table grants to the transition role.
@@ -512,7 +558,7 @@ describe("anchor submission provisioning", { skip: !provisioned }, () => {
 
       const assertMatrix = async () => {
         const rows = await anchorFunctionRows(pool);
-        assert.equal(rows.length, 9);
+        assert.equal(rows.length, 10);
         for (const row of rows) {
           assert.equal(row.publicExec, false, `${row.proname} PUBLIC EXECUTE`);
           assert.equal(row.appExec, false, `${row.proname} app EXECUTE`);
@@ -740,10 +786,15 @@ describe("anchor submission provisioning", { skip: !provisioned }, () => {
       });
       assert.deepEqual(again.stepsApplied, report.stepsApplied);
 
-      // The trigger function is in the revoked-PUBLIC trigger list.
+      // Both migration-017 trigger functions are in the revoked-PUBLIC
+      // trigger list, and PUBLIC EXECUTE stays revoked after Phase 2.
       assert.ok(
         TRIGGER_FUNCTIONS.includes("enforce_evidence_outbox_transition()"),
         "the transition trigger must be covered by TRIGGER_FUNCTIONS",
+      );
+      assert.ok(
+        TRIGGER_FUNCTIONS.includes("enforce_anchor_artifact_clearance_immutable()"),
+        "the clearance guard trigger must be covered by TRIGGER_FUNCTIONS",
       );
       const triggerPublic = await superuser(
         pool,
@@ -754,6 +805,16 @@ describe("anchor submission provisioning", { skip: !provisioned }, () => {
         (triggerPublic.rows[0] as { ok: boolean }).ok,
         false,
         "trigger function PUBLIC EXECUTE must be revoked",
+      );
+      const guardPublic = await superuser(
+        pool,
+        `SELECT has_function_privilege('public', $1, 'EXECUTE') AS ok`,
+        [`${PONTE_SCHEMA}.enforce_anchor_artifact_clearance_immutable()`],
+      );
+      assert.equal(
+        (guardPublic.rows[0] as { ok: boolean }).ok,
+        false,
+        "clearance guard PUBLIC EXECUTE must stay revoked after Phase 2",
       );
     } finally {
       await pool.end().catch(() => {});
