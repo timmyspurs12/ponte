@@ -22,10 +22,11 @@
  *   transactions), a required `input` payload (no `data` substitute), an
  *   optional destination for types `0x0`–`0x2` (`null` or an address when
  *   present) and a required non-null destination for `0x3`/`0x4` — plus
- *   coherent block metadata with a required `blockTimestamp`: all four
- *   fields `null` when pending, all four valid and non-null when
- *   included — whose `hash` matches the requested hash
- *   case-insensitively;
+ *   block metadata matching the result union: all four fields
+ *   (`blockHash`, `blockNumber`, `transactionIndex`, `blockTimestamp`)
+ *   required and valid for an included transaction (`TransactionInfo`),
+ *   and omitted-or-null for a pending one (`PendingTransactionInfo`) —
+ *   whose `hash` matches the requested hash case-insensitively;
  * - malformed or mismatched responses throw: a lookup **failure** is never
  *   reported as `known`, and the orchestrator records it as
  *   `rpc_unavailable` — a lookup failure can never mark a job submitted.
@@ -174,40 +175,50 @@ function isAuthorizationList(value: unknown): boolean {
 }
 
 /**
- * Block metadata must be coherent, and `blockTimestamp` is required —
- * both non-null `eth_getTransactionByHash` schemas (`TransactionInfo`
- * and `PendingTransactionInfo`) carry it:
+ * Block metadata follows the official `eth_getTransactionByHash` result
+ * union (`TransactionInfo` | `PendingTransactionInfo`):
  *
- * - pending: `blockHash`, `blockNumber`, `transactionIndex` and
- *   `blockTimestamp` are all present and `null`;
- * - included: all four are present and valid (hash, quantity,
- *   quantity, quantity).
+ * - included (`TransactionInfo`): `blockHash`, `blockNumber`,
+ *   `transactionIndex` and `blockTimestamp` are all required and must be
+ *   valid non-null values (hash, quantity, quantity, quantity);
+ * - pending (`PendingTransactionInfo`): only `from` and `hash` are
+ *   contextually required — each of the four metadata fields may be
+ *   omitted or, when supplied, must be `null`.
  *
- * Missing timestamps, an included transaction with a null timestamp, a
- * pending transaction with a non-null timestamp, and any partial or
- * mixed combination are malformed.
+ * Any pending response that supplies a non-null value for one of those
+ * fields, and any partially populated included shape (a mix of non-null
+ * fields with missing or null fields), is rejected. A present but
+ * malformed non-null value fails outright in either shape.
  */
 function hasCoherentBlockMetadata(value: Record<string, unknown>): boolean {
-  if (
-    !("blockHash" in value) ||
-    !("blockNumber" in value) ||
-    !("transactionIndex" in value) ||
-    !("blockTimestamp" in value)
-  ) {
-    return false;
+  const fields: Array<[string, (candidate: unknown) => boolean]> = [
+    ["blockHash", isHexHash],
+    ["blockNumber", isQuantity],
+    ["transactionIndex", isQuantity],
+    ["blockTimestamp", isQuantity],
+  ];
+  let included = true;
+  let pending = true;
+  for (const [key, isValid] of fields) {
+    if (!Object.hasOwn(value, key)) {
+      // Absent: pending-eligible, never included.
+      included = false;
+      continue;
+    }
+    const raw = value[key];
+    if (raw === null) {
+      // Null: pending-eligible, never included.
+      included = false;
+      continue;
+    }
+    if (!isValid(raw)) {
+      // Present, non-null and malformed: neither schema shape.
+      return false;
+    }
+    // Valid non-null: included-eligible, never pending.
+    pending = false;
   }
-  const { blockHash, blockNumber, transactionIndex, blockTimestamp } = value;
-  const pending =
-    blockHash === null &&
-    blockNumber === null &&
-    transactionIndex === null &&
-    blockTimestamp === null;
-  const included =
-    isHexHash(blockHash) &&
-    isQuantity(blockNumber) &&
-    isQuantity(transactionIndex) &&
-    isQuantity(blockTimestamp);
-  return pending || included;
+  return included || pending;
 }
 
 /** Legacy signature: `v`, `r` and `s` are all quantities. */
@@ -241,12 +252,13 @@ function hasGasPrice(value: Record<string, unknown>, required: boolean): boolean
 
 /**
  * Full structural validation of a non-null `eth_getTransactionByHash`
- * result against the published `ethereum/execution-apis` `TransactionInfo`
- * schema: common identity/payload fields (including the required
- * `input`), a supported transaction type with that type's required
- * field set (fees, chain ID, access list, blob/authorization payloads,
- * signature, destination rules), and coherent block metadata with a
- * required `blockTimestamp`.
+ * result against the published `ethereum/execution-apis` schemas
+ * (`TransactionInfo` / `PendingTransactionInfo`): common identity/payload
+ * fields (including the required `input`), a supported transaction type
+ * with that type's required field set (fees, chain ID, access list,
+ * blob/authorization payloads, signature, destination rules), and block
+ * metadata matching `TransactionInfo` (all four fields required and
+ * valid) or `PendingTransactionInfo` (each field omitted or null).
  * Returns false for anything missing, mistyped, unsupported or
  * inconsistent; callers map that to the fixed `RPC_TRANSACTION_MALFORMED`
  * failure (never a value-bearing error).

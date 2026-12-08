@@ -1059,6 +1059,56 @@ describe("anchor operator — read-only lookup hardening", () => {
     }
   });
 
+  it("accepts pending transactions that omit or null only block metadata", async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [
+        without(dynamicFeeTx(REQUESTED), "blockHash", "blockNumber", "transactionIndex", "blockTimestamp"),
+        "all four metadata fields omitted",
+      ],
+      [
+        without(
+          dynamicFeeTx(REQUESTED, { blockHash: null, blockNumber: null }),
+          "transactionIndex",
+          "blockTimestamp",
+        ),
+        "two fields null, two omitted",
+      ],
+      [
+        without(
+          dynamicFeeTx(REQUESTED, { transactionIndex: null }),
+          "blockHash",
+          "blockNumber",
+          "blockTimestamp",
+        ),
+        "one field null, three omitted",
+      ],
+      [
+        without(
+          dynamicFeeTx(REQUESTED, {
+            blockHash: null,
+            blockNumber: null,
+            transactionIndex: null,
+          }),
+          "blockTimestamp",
+        ),
+        "three fields null, timestamp omitted",
+      ],
+      [
+        without(
+          legacyTx(REQUESTED, { blockTimestamp: null }),
+          "blockHash",
+          "blockNumber",
+          "transactionIndex",
+        ),
+        "legacy pending with only a null timestamp",
+      ],
+    ];
+    for (const [pendingTx, label] of cases) {
+      const lookup = lookupWith(chainThen(() => pendingTx));
+      assert.equal(await lookup.getTransaction(REQUESTED), "known", label);
+    }
+  });
+
   it("fails on a mismatched transaction hash — never reports known", async () => {
     const lookup = lookupWith(
       chainThen(() => dynamicFeeTx(`0x${"ef".repeat(32)}`)),
@@ -1250,17 +1300,6 @@ describe("anchor operator — read-only lookup hardening", () => {
       [
         without(dynamicFeeTx(REQUESTED), "blockTimestamp"),
         "included transaction without blockTimestamp",
-      ],
-      [
-        without(
-          dynamicFeeTx(REQUESTED, {
-            blockHash: null,
-            blockNumber: null,
-            transactionIndex: null,
-          }),
-          "blockTimestamp",
-        ),
-        "pending transaction without blockTimestamp",
       ],
       [
         dynamicFeeTx(REQUESTED, { blockTimestamp: null }),
