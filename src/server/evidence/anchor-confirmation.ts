@@ -19,6 +19,10 @@ import {
   rebindTrustedResult,
   type TrustedAnchorVerification,
 } from "./trusted-authorization";
+import {
+  AnchorConfirmationError,
+  type AnchorConfirmationStore,
+} from "./confirmation-store";
 
 /**
  * The confirmed-state boundary for `evidence_outbox`.
@@ -28,13 +32,24 @@ import {
  *
  * 1. This module offers exactly one confirmation entry point, and it takes a
  *    verification *result* that the caller obtained from a chain reader — not a
- *    transaction hash, and not a caller-supplied receipt.
- * 2. The SQL update carries `submission_state = 'submitted'` in its own WHERE
- *    clause, so a row can only transition submitted -> confirmed, never
- *    pending -> confirmed, and a repeated attempt matches zero rows.
- * 3. The update also requires the persisted commitment to still equal the
- *    commitment that was verified, so an evidence row cannot be confirmed
- *    against a receipt that proves something else.
+ *    transaction hash, and not a caller-supplied receipt. All trusted-result,
+ *    provenance, binding, commitment and state checks run here, on the
+ *    application side, before the database write is attempted at all.
+ * 2. The write itself is no longer a direct `UPDATE`: it is
+ *    `ponte_anchor_confirm(...)`, invoked through the confirmation store on
+ *    the `ponte_anchor_confirmer` connection (PR-C). The function carries
+ *    `submission_state = 'submitted'` in its own WHERE clause, so a row can
+ *    only transition submitted -> confirmed, never pending -> confirmed, and
+ *    a repeated attempt is refused with a fixed classification.
+ * 3. The function independently re-reads the persisted evidence binding
+ *    (chain exactly 421614, public evidence id equal to the supplied one)
+ *    and the persisted transaction hash inside the write, so an evidence row
+ *    cannot be confirmed against a receipt that proves something else — even
+ *    if the in-memory row this module compared against were stale.
+ *
+ * The application identity never writes: `readConfirmableOutboxRow` stays on
+ * the existing app read identity, and the confirmation store holds the only
+ * credential that can invoke the function.
  */
 
 export type AnchorConfirmationFailure =
@@ -198,14 +213,21 @@ export async function verifyOutboxAgainstChain(
  * JSON round-trip, or a prototype imitation. Only `evaluateAnchorObservation` can
  * mint a proof.
  *
- * The commitment comparisons are also pushed into the authoritative `UPDATE`, so
- * the write itself is bound to the exact transaction hash, chain, registry,
- * evidence id, payload hash, evidence kind, sequence and previous payload hash.
- * A proof obtained for a different evidence record therefore cannot confirm this
- * row, even if an earlier in-memory read were stale or wrong.
+ * Every trusted-result, provenance, binding, commitment and state check below
+ * runs before the store is touched — the database write is only ever attempted
+ * after all application-side gates pass. The write itself is the
+ * `ponte_anchor_confirm(...)` call through the supplied store (PR-C): the
+ * function locks the row, re-reads the persisted evidence binding and the
+ * transaction hash inside the write, and refuses any mismatch with a fixed
+ * classification, so a proof obtained for a different evidence record cannot
+ * confirm this row even if an earlier in-memory read were stale or wrong.
+ * An expected rejection maps to `OUTBOX_NOT_CONFIRMABLE` — the same outcome
+ * the previous zero-row `UPDATE` produced; configuration, transport and other
+ * database failures propagate as typed store errors, exactly as a failed
+ * query propagated before.
  */
 export async function confirmVerifiedAnchor(
-  db: PoolClient,
+  store: AnchorConfirmationStore,
   row: ConfirmableOutboxRow,
   trusted: TrustedAnchorVerification,
   now: Date,
@@ -284,50 +306,39 @@ export async function confirmVerifiedAnchor(
   if (!now || !Number.isFinite(now.getTime()))
     return { confirmed: false, failure: "CONFIRMATION_METADATA_INCONSISTENT" };
 
-  // Every commitment field is compared against the persisted evidence row inside
-  // the write itself. The `WHERE` cannot succeed unless the proof's transaction,
-  // chain and registry, and the committed evidence id, payload hash, kind,
-  // sequence and previous hash all agree with what is stored.
-  const result = await db.query(
-    `UPDATE evidence_outbox o
-        SET submission_state = 'confirmed',
-            transaction_hash = $2,
-            confirmed_at = $3,
-            confirmed_block_number = $4,
-            confirmed_block_hash = $5,
-            attestor_address = $6,
-            last_failure_class = NULL,
-            last_failure_at = NULL
-       FROM route_decision_evidence e
-      WHERE o.id = $1
-        AND e.id = o.evidence_record_id
-        AND o.submission_state = 'submitted'
-        AND o.transaction_hash = $2
-        AND e.chain_id = $7
-        AND e.registry_address = $8
-        AND e.public_evidence_id = $9
-        AND e.payload_hash = $10
-        AND e.evidence_kind = $11
-        AND e.sequence = $12
-        AND e.previous_payload_hash = $13`,
-    [
-      row.outboxId,
-      Buffer.from(facts.transactionHash.slice(2), "hex"),
-      now,
-      facts.blockNumber,
-      Buffer.from(facts.blockHash.slice(2), "hex"),
-      Buffer.from(facts.attestor.slice(2), "hex"),
-      committed.chainId,
-      Buffer.from(committed.registryAddress.slice(2), "hex"),
-      Buffer.from(committed.evidenceId.slice(2), "hex"),
-      Buffer.from(committed.payloadHash.slice(2), "hex"),
-      committed.evidenceKind,
-      committed.sequence,
-      Buffer.from(committed.previousPayloadHash.slice(2), "hex"),
-    ],
-  );
-  if (result.rowCount !== 1)
-    return { confirmed: false, failure: "OUTBOX_NOT_CONFIRMABLE" };
+  // Every commitment field was compared against the persisted evidence row
+  // above, on the application side, and the proof's own commitment was
+  // captured inside the verification pipeline. The store call below is the
+  // write: `ponte_anchor_confirm(...)` independently locks the row,
+  // re-reads the persisted evidence binding (chain, public evidence id) and
+  // the persisted transaction hash, and refuses any mismatch with a fixed
+  // `confirm_*` classification — so a stale in-memory row cannot marry a
+  // proof to the wrong persisted state.
+  try {
+    await store.confirm({
+      outboxId: row.outboxId,
+      evidencePublicId: Buffer.from(committed.evidenceId.slice(2), "hex"),
+      transactionHash: Buffer.from(facts.transactionHash.slice(2), "hex"),
+      confirmedAt: now,
+      confirmedBlockNumber: facts.blockNumber.toString(),
+      confirmedBlockHash: Buffer.from(facts.blockHash.slice(2), "hex"),
+      attestorAddress: Buffer.from(facts.attestor.slice(2), "hex"),
+    });
+  } catch (error) {
+    // An expected fixed-text rejection from the function (wrong state, wrong
+    // transaction hash, evidence-id mismatch, concurrent confirmation, ...)
+    // is the exact zero-match outcome the previous `UPDATE ... WHERE` row
+    // count expressed: this row is not confirmable. Everything else —
+    // configuration, TLS, identity or unexpected database failures —
+    // propagates, as the failed query did before.
+    if (
+      error instanceof AnchorConfirmationError &&
+      error.code === "CONFIRMATION_FUNCTION_REJECTED"
+    ) {
+      return { confirmed: false, failure: "OUTBOX_NOT_CONFIRMABLE" };
+    }
+    throw error;
+  }
   const digest = commitmentDigest(facts);
   return {
     confirmed: true,

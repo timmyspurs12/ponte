@@ -34,14 +34,16 @@ import { Pool } from "pg";
 
 /** Marks the provisioning contract; bump only alongside a design change. */
 /**
- * Identifies the provisioning contract this code implements. Phase 2D.2.3
- * added the `ponte_dek_rewrap` / `ponte_rewrap_operator` roles, the
- * SECURITY DEFINER DEK-wrapping function grants/verification and the
- * exact seven-entry ACL comparison, so the marker is the Phase 2D.2.3
- * identifier — the Phase 2C.3 label it replaced described the earlier base
- * contract only and no longer describes the provisioned surface.
+ * Identifies the provisioning contract this code implements. Phase 2C.4
+ * (PR-C) added the trusted confirmation persistence boundary: the
+ * `ponte_anchor_confirm` / `ponte_anchor_confirmer` roles, their exact
+ * membership and attribute contract, the column-level confirmation
+ * privileges, and the EXECUTE matrix on `ponte_anchor_confirm(...)`, so the
+ * marker is the Phase 2C.4 identifier — the Phase 2D.2.3 label it replaced
+ * described the surface before the confirmation boundary existed and no
+ * longer describes the provisioned state.
  */
-export const PROVISIONING_VERSION = "phase2d23-aiven-compatible-phase1";
+export const PROVISIONING_VERSION = "phase2c4-aiven-compatible-phase1";
 
 /** The only schema this design touches. */
 export const PONTE_SCHEMA = "public";
@@ -125,6 +127,52 @@ export const REWRAP_OPERATOR_ROLE = "ponte_rewrap_operator";
  */
 export const ANCHOR_TRANSITION_ROLE = "ponte_anchor_transition";
 export const ANCHOR_OPERATOR_ROLE = "ponte_anchor_operator";
+
+/**
+ * The two PR-C trusted-confirmation roles (migration 018, Phase 2C.4).
+ *
+ * - `ponte_anchor_confirm` is the NOLOGIN, NOINHERIT, hardened SECURITY
+ *   DEFINER function-owner role. It owns exactly one function,
+ *   `ponte_anchor_confirm(...)`, and holds exactly the column-level
+ *   privileges that function's body reads and writes: four-column SELECT
+ *   plus seven-column UPDATE on `evidence_outbox`, three-column SELECT on
+ *   `route_decision_evidence`. Nothing else — no INSERT/DELETE on any
+ *   table, no privilege on the four artifact columns, no EXECUTE on any
+ *   other function. `ponte_owner` is a member WITH INHERIT FALSE, SET
+ *   TRUE — the migration-008/017 ownership-transfer prerequisite — so the
+ *   administrative relationship is limited to owner <-> function owner.
+ *   It is a leaf with no parent memberships.
+ *
+ * - `ponte_anchor_confirmer` is the LOGIN, NOINHERIT, hardened execution
+ *   identity for the future dedicated confirmation worker. Its ENTIRE
+ *   privilege surface is EXECUTE on `ponte_anchor_confirm(...)` — no table
+ *   SELECT/INSERT/UPDATE/DELETE, no direct privilege on any confirmation
+ *   column, no membership in any role (so no SET ROLE reachability to a
+ *   privileged identity in either direction). The confirmer URL
+ *   (`PONTE_ANCHOR_CONFIRMATION_DATABASE_URL`) belongs exclusively to that
+ *   worker: never the web application, Render, or the operator CLI.
+ *
+ * Neither role is part of `SQL_MANAGED_GROUP_ROLES` (which is the
+ * four-role test-harness fixture list), and neither is granted to the
+ * application identities.
+ */
+export const ANCHOR_CONFIRM_ROLE = "ponte_anchor_confirm";
+export const ANCHOR_CONFIRMER_ROLE = "ponte_anchor_confirmer";
+
+/**
+ * The single SECURITY DEFINER confirmation function (migration 018), with
+ * its exact identity arguments. The block number is an UNCONSTRAINED
+ * `numeric` on purpose: `numeric(78,0)` would round a fractional or
+ * out-of-range value before the body's validation could reject it.
+ * Phase 2 matches it by exact signature, grants EXECUTE to exactly
+ * `ponte_anchor_confirmer`, and verifies owner / SECURITY DEFINER /
+ * pinned search_path from the catalogue.
+ */
+export const ANCHOR_CONFIRM_FUNCTION = {
+  name: "ponte_anchor_confirm",
+  args: "p_outbox_id uuid, p_evidence_public_id bytea, p_transaction_hash bytea, p_confirmed_at timestamp with time zone, p_confirmed_block_number numeric, p_confirmed_block_hash bytea, p_attestor_address bytea",
+  result: "void",
+} as const;
 
 /** The pinned search_path every migration-017 function carries. */
 export const ANCHOR_SEARCH_PATH = "search_path=pg_catalog, public, pg_temp";
@@ -1232,6 +1280,26 @@ END $$;`,
       `LOGIN NOINHERIT ${ROLE_HARDENING_ATTRIBUTES}`,
     ),
   );
+  // PR-C: the two trusted-confirmation roles (Phase 2C.4, migration 018).
+  // The function owner mirrors the transition NOLOGIN template but carries
+  // NOINHERIT at creation as well — it must never inherit privileges from
+  // any membership, present or future. The confirmer is the second
+  // SQL-created LOGIN identity and, like the operator, carries NOINHERIT
+  // at creation for the same load-bearing reason: without it the
+  // EXECUTE-only identity would inherit the privileges of any parent role
+  // it was (incorrectly) granted membership in.
+  steps.push(
+    createRoleStatement(
+      ANCHOR_CONFIRM_ROLE,
+      `NOLOGIN NOINHERIT ${ROLE_HARDENING_ATTRIBUTES}`,
+    ),
+  );
+  steps.push(
+    createRoleStatement(
+      ANCHOR_CONFIRMER_ROLE,
+      `LOGIN NOINHERIT ${ROLE_HARDENING_ATTRIBUTES}`,
+    ),
+  );
 
   // (3b) Correct existing SQL-managed group-role attributes. The ALTER ROLE
   //      includes the attributes the Aiven-like CREATEROLE+CREATEDB+REPLICATION
@@ -1261,6 +1329,19 @@ END $$;`,
   steps.push({
     id: "alter-role:anchor-operator",
     sql: `ALTER ROLE ${ANCHOR_OPERATOR_ROLE} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION;`,
+  });
+  // PR-C: the confirmation boundary roles get the same attribute
+  // correction. `LOGIN` on the confirmer is part of the approved identity
+  // (it is the future confirmation worker's login), so it is restated here
+  // rather than stripped; `NOLOGIN` on the function owner is restated for
+  // the same reason the owner/app rows are.
+  steps.push({
+    id: "alter-role:anchor-confirm",
+    sql: `ALTER ROLE ${ANCHOR_CONFIRM_ROLE} NOLOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION;`,
+  });
+  steps.push({
+    id: "alter-role:anchor-confirmer",
+    sql: `ALTER ROLE ${ANCHOR_CONFIRMER_ROLE} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION;`,
   });
 
   // (3c) Read-only verification of NOSUPERUSER and NOBYPASSRLS for the two
@@ -1453,6 +1534,117 @@ DO $$ BEGIN
     ) THEN
       RAISE EXCEPTION
         'ponte_anchor_operator must be a leaf role with no parent memberships; reconcile the role manually';
+    END IF;
+  END IF;
+END $$;`,
+  });
+
+  // (3e4) PR-C: existing-role reconciliation for `ponte_anchor_confirm`
+  //       (the migration-018 SECURITY DEFINER function owner). An existing
+  //       role is never silently altered, dropped, or recreated. Dangerous
+  //       attributes, LOGIN (the owner must stay NOLOGIN), INHERIT
+  //       enabled, an unexpected member, or a parent membership fail
+  //       explicitly. The expected members are `ponte_owner` (permanent,
+  //       INHERIT FALSE SET TRUE — the transfer membership) and
+  //       `current_user` (the CREATEROLE administrator's automatic ADMIN
+  //       OPTION membership); the `ponte_owner` membership options are
+  //       re-stated by the membership step below.
+  steps.push({
+    id: "reconcile-role:anchor-confirm",
+    sql: `
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ANCHOR_CONFIRM_ROLE}') THEN
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_CONFIRM_ROLE}'
+        AND (r.rolcanlogin OR r.rolsuper OR r.rolcreatedb
+             OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirm exists with dangerous attributes (LOGIN/superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_CONFIRM_ROLE}'
+        AND r.rolinherit
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirm exists with INHERIT enabled; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.roleid = '${ANCHOR_CONFIRM_ROLE}'::regrole
+        AND am.member <> '${OWNER_ROLE}'::regrole
+        AND am.member <> current_user::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirm has unexpected members; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.member = '${ANCHOR_CONFIRM_ROLE}'::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirm must be a leaf role with no parent memberships; reconcile the role manually';
+    END IF;
+  END IF;
+END $$;`,
+  });
+
+  // (3e5) PR-C: existing-role reconciliation for `ponte_anchor_confirmer`,
+  //       the EXECUTE-only LOGIN identity. NOINHERIT and LOGIN are
+  //       load-bearing: without NOINHERIT the confirmer would inherit the
+  //       privileges of any parent role it is (incorrectly) granted
+  //       membership in, which would break the EXECUTE-only boundary.
+  //       Membership policy: only `ponte_owner` (permanent, SET-only) and
+  //       the creating administrator's automatic ADMIN OPTION; leaf in both
+  //       directions — the confirmer must never hold or receive any other
+  //       membership, so it can never SET ROLE to a privileged identity.
+  steps.push({
+    id: "reconcile-role:anchor-confirmer",
+    sql: `
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ANCHOR_CONFIRMER_ROLE}') THEN
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_CONFIRMER_ROLE}'
+        AND (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
+             OR r.rolreplication OR r.rolbypassrls)
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirmer exists with dangerous attributes (superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile the role manually';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_CONFIRMER_ROLE}'
+        AND r.rolcanlogin
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirmer must be a LOGIN role; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_CONFIRMER_ROLE}'
+        AND r.rolinherit
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirmer exists with INHERIT enabled; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.roleid = '${ANCHOR_CONFIRMER_ROLE}'::regrole
+        AND am.member <> '${OWNER_ROLE}'::regrole
+        AND am.member <> current_user::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirmer has unexpected members; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.member = '${ANCHOR_CONFIRMER_ROLE}'::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_confirmer must be a leaf role with no parent memberships; reconcile the role manually';
     END IF;
   END IF;
 END $$;`,
@@ -1682,6 +1874,17 @@ END $$;`,
     id: "membership:anchor-operator",
     sql: `GRANT ${ANCHOR_OPERATOR_ROLE} TO ${OWNER_ROLE} WITH INHERIT FALSE, SET TRUE;`,
   });
+  // PR-C: the migration-018 ownership-transfer membership — `ponte_owner`
+  // in `ponte_anchor_confirm` WITH INHERIT FALSE, SET TRUE, exactly the
+  // migration-008/017 prerequisite, and the ONLY administrative
+  // relationship the confirmation boundary adds. `SET TRUE` on every hop is
+  // what makes the transfer (and a future re-transfer) reachable as
+  // `ponte_owner`. The confirmer deliberately gets NO membership here: its
+  // contract is a leaf with zero memberships in either direction.
+  steps.push({
+    id: "membership:anchor-confirm",
+    sql: `GRANT ${ANCHOR_CONFIRM_ROLE} TO ${OWNER_ROLE} WITH INHERIT FALSE, SET TRUE;`,
+  });
 
   // (5b) Read-only verification of provider-login membership relationships.
   //      After the grants above, verify the exact membership options for each
@@ -1776,6 +1979,15 @@ END $$;`,
     id: "database:grant-anchor-operator",
     sql: `GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${ANCHOR_OPERATOR_ROLE};`,
   });
+  // PR-C: the confirmation worker's login needs CONNECT to reach the
+  // database at all (Phase 1 revoked PUBLIC's CONNECT above), exactly like
+  // the operator login. This is a transport-level grant only — the
+  // confirmer's entire object-privilege surface remains EXECUTE on
+  // `ponte_anchor_confirm(...)` (migration 018 + Phase 2).
+  steps.push({
+    id: "database:grant-anchor-confirmer",
+    sql: `GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${ANCHOR_CONFIRMER_ROLE};`,
+  });
 
   // (7) Owner schema privileges. `ponte_owner` owns the objects; it is NOLOGIN
   //     and reaches the database only through `ponte_migrator`.
@@ -1790,6 +2002,15 @@ END $$;`,
   steps.push({
     id: "schema:anchor-operator",
     sql: `GRANT USAGE ON SCHEMA ${PONTE_SCHEMA} TO ${ANCHOR_OPERATOR_ROLE};`,
+  });
+  // (7d) PR-C: the confirmer's schema reachability — USAGE only, never
+  //      CREATE, so referencing `public.ponte_anchor_confirm(...)` does not
+  //      depend on the default PUBLIC USAGE surviving a future hardening
+  //      of the schema (the operator precedent). The function-owner role
+  //      receives its own USAGE grant in migration 018.
+  steps.push({
+    id: "schema:anchor-confirmer",
+    sql: `GRANT USAGE ON SCHEMA ${PONTE_SCHEMA} TO ${ANCHOR_CONFIRMER_ROLE};`,
   });
 
   // (7b) Verify the schema grant is effective. A successful SQL response alone
@@ -2283,6 +2504,47 @@ END $$;`,
       ANCHOR_TRANSITION_ROLE,
       "anchor-transition-context:function-grants",
       anchorInner.join("\n"),
+    ),
+  );
+
+  // (2e) PR-C `ponte_anchor_confirm` block: drift repair and the approved
+  //      EXECUTE matrix on the migration-018 confirmation function. The
+  //      confirm role owns the function (migration 018's transfer), so both
+  //      the drift revokes and the grant run here:
+  //        * PUBLIC is revoked first (drift clear — a restored PUBLIC
+  //          EXECUTE would open the confirmation write to every identity),
+  //        * every application / provider / operator / transition / owner
+  //          identity is revoked (drift clear — none of them may invoke
+  //          the confirmation write; the owner's revoke also clears any
+  //          stale pre-transfer ACL entry PostgreSQL materialized before
+  //          the ownership change),
+  //        * EXECUTE is granted to exactly `ponte_anchor_confirmer` — the
+  //          single approved grantee besides the owner itself, and the
+  //          only role with any privilege on the function.
+  const confirmInner: string[] = [];
+  const confirmFn = `${PONTE_SCHEMA}.${ANCHOR_CONFIRM_FUNCTION.name}(${ANCHOR_CONFIRM_FUNCTION.args})`;
+  confirmInner.push(`REVOKE ALL ON FUNCTION ${confirmFn} FROM PUBLIC;`);
+  for (const role of [
+    app,
+    APP_LOGIN_ROLE,
+    MIGRATOR_ROLE,
+    OWNER_ROLE,
+    ROUTING_LOCK_ROLE,
+    DEK_REWRAP_ROLE,
+    REWRAP_OPERATOR_ROLE,
+    ANCHOR_OPERATOR_ROLE,
+    ANCHOR_TRANSITION_ROLE,
+  ]) {
+    confirmInner.push(`REVOKE ALL ON FUNCTION ${confirmFn} FROM ${role};`);
+  }
+  confirmInner.push(
+    `GRANT EXECUTE ON FUNCTION ${confirmFn} TO ${ANCHOR_CONFIRMER_ROLE};`,
+  );
+  steps.push(
+    ownerBlock(
+      ANCHOR_CONFIRM_ROLE,
+      "anchor-confirm-context:function-grants",
+      confirmInner.join("\n"),
     ),
   );
 
@@ -3223,6 +3485,402 @@ BEGIN
 END $$;`,
   });
 
+  // (14) PR-C Phase 2C.4: exact-signature, ownership, SECURITY DEFINER,
+  //      EXECUTE-matrix, role-attribute, membership and reachability
+  //      verification for the trusted confirmation persistence boundary
+  //      (migration 018). Every grant above assumes migration 018 created
+  //      the surface with the approved shape; this step proves it from the
+  //      catalogue and fails explicitly on any deviation — including a
+  //      PUBLIC or application EXECUTE on `ponte_anchor_confirm(...)`, a
+  //      non-owner ACL entry, a column grant outside the exact
+  //      confirmation matrix, any table privilege for the confirmer, a
+  //      membership on the confirmer in either direction, a missing
+  //      SET-enabled transfer hop, or a reachable path from either
+  //      application identity to a confirmation role.
+  const confirmDenyRoles = [
+    APP_ROLE,
+    APP_LOGIN_ROLE,
+    MIGRATOR_ROLE,
+    OWNER_ROLE,
+    ROUTING_LOCK_ROLE,
+    DEK_REWRAP_ROLE,
+    REWRAP_OPERATOR_ROLE,
+    ANCHOR_OPERATOR_ROLE,
+    ANCHOR_TRANSITION_ROLE,
+  ];
+  const confirmReachabilityWalls = [
+    OWNER_ROLE,
+    APP_ROLE,
+    APP_LOGIN_ROLE,
+    ANCHOR_OPERATOR_ROLE,
+    ANCHOR_TRANSITION_ROLE,
+    ANCHOR_CONFIRM_ROLE,
+  ];
+  steps.push({
+    id: "verify:anchor-confirmation-acl-and-roles",
+    sql: `
+DO $$
+DECLARE
+  v_fn oid;
+  v_owner text;
+  v_definer boolean;
+  v_config text[];
+  v_args text;
+  v_result text;
+  v_count int;
+  v_sel text[];
+  v_upd text[];
+  v_evi text[];
+  rec record;
+  v_role text;
+BEGIN
+  -- (A) Resolve the function by its EXACT signature (signature-qualified
+  --     to_regprocedure; a name-only lookup would mask a drifted overload).
+  SELECT to_regprocedure('${PONTE_SCHEMA}.${ANCHOR_CONFIRM_FUNCTION.name}(${identityTypesOnly(ANCHOR_CONFIRM_FUNCTION.args)})')::oid
+    INTO v_fn;
+  IF v_fn IS NULL THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_FUNCTION.name}(${identityTypesOnly(ANCHOR_CONFIRM_FUNCTION.args)}) is missing or has drifted identity arguments; run db:migrate before Phase 2';
+  END IF;
+  IF to_regrole('${ANCHOR_CONFIRM_ROLE}') IS NULL
+     OR to_regrole('${ANCHOR_CONFIRMER_ROLE}') IS NULL THEN
+    RAISE EXCEPTION 'one or both confirmation roles are missing; Phase 1 must run before Phase 2';
+  END IF;
+  IF (SELECT COUNT(*) FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = '${PONTE_SCHEMA}'
+         AND p.proname = '${ANCHOR_CONFIRM_FUNCTION.name}') <> 1 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_FUNCTION.name} has an unexpected number of overloads';
+  END IF;
+
+  -- (B) Shape: owner, SECURITY DEFINER, exactly the approved search_path
+  --     pin (not merely containing it), the exact identity arguments and
+  --     the void result.
+  SELECT p.proowner::regrole::text,
+         p.prosecdef,
+         p.proconfig,
+         pg_get_function_identity_arguments(p.oid),
+         pg_get_function_result(p.oid)
+    INTO v_owner, v_definer, v_config, v_args, v_result
+    FROM pg_proc p WHERE p.oid = v_fn;
+  IF v_owner <> '${ANCHOR_CONFIRM_ROLE}' THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_FUNCTION.name} must be owned by ${ANCHOR_CONFIRM_ROLE} (owner=%)', v_owner;
+  END IF;
+  IF v_definer <> true THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_FUNCTION.name} must be SECURITY DEFINER';
+  END IF;
+  IF v_config IS DISTINCT FROM ARRAY['${ANCHOR_SEARCH_PATH}']::text[] THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_FUNCTION.name} proconfig must equal exactly [''${ANCHOR_SEARCH_PATH}''] (found %)',
+      COALESCE(v_config::text, '<NULL>');
+  END IF;
+  IF v_args IS DISTINCT FROM '${ANCHOR_CONFIRM_FUNCTION.args}' THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_FUNCTION.name} has drifted identity arguments (%)', v_args;
+  END IF;
+  IF v_result <> '${ANCHOR_CONFIRM_FUNCTION.result}' THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_FUNCTION.name} must return ${ANCHOR_CONFIRM_FUNCTION.result} (result=%)', v_result;
+  END IF;
+
+  -- (C) The expanded function ACL, entry by entry: EXECUTE only, never
+  --     grantable, never PUBLIC, only the owner itself or the confirmer as
+  --     grantee, and every grantor rewritten to the owner by the
+  --     migration-018 ownership transfer (aclnewowner) — the matrix was
+  --     granted post-transfer by the owner itself.
+  FOR rec IN
+    SELECT acl.grantor,
+           acl.grantee,
+           acl.privilege_type,
+           acl.is_grantable
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace,
+      LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+     WHERE n.nspname = '${PONTE_SCHEMA}'
+       AND p.oid = v_fn
+  LOOP
+    IF rec.privilege_type <> 'EXECUTE' THEN
+      RAISE EXCEPTION 'unexpected privilege % on ${ANCHOR_CONFIRM_FUNCTION.name}', rec.privilege_type;
+    END IF;
+    IF rec.is_grantable THEN
+      RAISE EXCEPTION 'unexpected grant option on ${ANCHOR_CONFIRM_FUNCTION.name}';
+    END IF;
+    IF rec.grantee = 0 THEN
+      RAISE EXCEPTION 'PUBLIC still holds EXECUTE on ${ANCHOR_CONFIRM_FUNCTION.name}';
+    END IF;
+    IF rec.grantee NOT IN (to_regrole('${ANCHOR_CONFIRM_ROLE}'), to_regrole('${ANCHOR_CONFIRMER_ROLE}')) THEN
+      RAISE EXCEPTION 'unexpected EXECUTE grantee % on ${ANCHOR_CONFIRM_FUNCTION.name}', rec.grantee::regrole::text;
+    END IF;
+    IF rec.grantor <> to_regrole('${ANCHOR_CONFIRM_ROLE}') THEN
+      RAISE EXCEPTION 'unexpected grantor % on ${ANCHOR_CONFIRM_FUNCTION.name}', rec.grantor::regrole::text;
+    END IF;
+  END LOOP;
+
+  -- (D) EXECUTE matrix across identities: exactly the confirmer may call
+  --     the function; PUBLIC and every application / provider / operator /
+  --     transition / owner identity are denied.
+  IF NOT has_function_privilege('${ANCHOR_CONFIRMER_ROLE}', v_fn, 'EXECUTE') THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} must hold EXECUTE on ${ANCHOR_CONFIRM_FUNCTION.name}';
+  END IF;
+  FOREACH v_role IN ARRAY ${arrayLiteral([...confirmDenyRoles])} LOOP
+    IF has_function_privilege(v_role, v_fn, 'EXECUTE') THEN
+      RAISE EXCEPTION '% must not hold EXECUTE on ${ANCHOR_CONFIRM_FUNCTION.name}', v_role;
+    END IF;
+  END LOOP;
+  IF has_function_privilege('public', v_fn, 'EXECUTE') THEN
+    RAISE EXCEPTION 'PUBLIC must not hold EXECUTE on ${ANCHOR_CONFIRM_FUNCTION.name}';
+  END IF;
+
+  -- (E) Role attributes: the function owner is NOLOGIN / NOINHERIT /
+  --     hardened; the confirmer is LOGIN / NOINHERIT / hardened. LOGIN and
+  --     NOINHERIT are load-bearing on both (an inherited privilege or a
+  --     login on the wrong role breaks the boundary).
+  IF EXISTS (
+    SELECT 1 FROM pg_roles
+     WHERE rolname = '${ANCHOR_CONFIRM_ROLE}'
+       AND (rolcanlogin OR rolinherit OR rolsuper OR rolcreatedb
+            OR rolcreaterole OR rolreplication OR rolbypassrls)
+  ) THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} must be NOLOGIN, NOINHERIT and hardened';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_roles
+     WHERE rolname = '${ANCHOR_CONFIRMER_ROLE}'
+       AND (NOT rolcanlogin OR rolinherit OR rolsuper OR rolcreatedb
+            OR rolcreaterole OR rolreplication OR rolbypassrls)
+  ) THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} must be LOGIN, NOINHERIT and hardened';
+  END IF;
+
+  -- (F) Membership graph, asserted in both directions with exact options:
+  --     the single transfer membership (owner IN confirm, INHERIT FALSE,
+  --     SET TRUE, ADMIN FALSE), optionally the provisioner's automatic
+  --     ADMIN OPTION row, and nothing else — plus the confirmer as a leaf
+  --     with zero memberships either way.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE roleid = '${ANCHOR_CONFIRM_ROLE}'::regrole
+       AND member = '${OWNER_ROLE}'::regrole
+       AND inherit_option = FALSE
+       AND set_option = TRUE
+       AND admin_option = FALSE
+  ) THEN
+    RAISE EXCEPTION '${OWNER_ROLE} membership of ${ANCHOR_CONFIRM_ROLE} must be exactly INHERIT FALSE, SET TRUE, ADMIN FALSE';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE roleid = '${ANCHOR_CONFIRM_ROLE}'::regrole
+       AND member <> '${OWNER_ROLE}'::regrole
+       AND member <> current_user::regrole
+  ) THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} has unexpected members';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE roleid = '${ANCHOR_CONFIRM_ROLE}'::regrole
+       AND member = current_user::regrole
+       AND NOT (admin_option = TRUE AND inherit_option = FALSE AND set_option = FALSE)
+  ) THEN
+    RAISE EXCEPTION 'a non-ADMIN-OPTION membership for current_user survived Phase 2 on ${ANCHOR_CONFIRM_ROLE}';
+  END IF;
+  -- The confirmer never holds a membership (no path to any privileged
+  -- role), and receives none beyond provisioner ADMIN OPTION-only rows —
+  -- the fixture administrators the provisioning suites run Phase 1 as,
+  -- which confer no capability (INHERIT FALSE, SET FALSE, ADMIN TRUE).
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE member = '${ANCHOR_CONFIRMER_ROLE}'::regrole
+        OR (roleid = '${ANCHOR_CONFIRMER_ROLE}'::regrole
+            AND NOT (admin_option = TRUE
+                     AND inherit_option = FALSE
+                     AND set_option = FALSE))
+  ) THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} must be a leaf role with no memberships in either direction (provisioner ADMIN OPTION rows excepted)';
+  END IF;
+
+  -- (G) Reachability. Positive: the transfer hop is SET-enabled from
+  --     ponte_owner, and the transitive path ponte_migrator ->
+  --     ponte_owner -> ponte_anchor_confirm resolves (SET TRUE on
+  --     every hop - pg_has_role SET mode walks the membership closure).
+  --     Walls: neither application identity may inherit from or SET ROLE
+  --     into either confirmation role; the confirmer may reach no
+  --     privileged identity at all; neither anchor-submission role may
+  --     reach a confirmation role.
+  IF NOT pg_has_role('${OWNER_ROLE}', '${ANCHOR_CONFIRM_ROLE}', 'SET') THEN
+    RAISE EXCEPTION '${OWNER_ROLE} must be able to SET ROLE to ${ANCHOR_CONFIRM_ROLE} (ownership-transfer hop)';
+  END IF;
+  IF NOT pg_has_role('${MIGRATOR_ROLE}', '${ANCHOR_CONFIRM_ROLE}', 'SET') THEN
+    RAISE EXCEPTION 'transitive SET ROLE reachability ${MIGRATOR_ROLE} -> ${OWNER_ROLE} -> ${ANCHOR_CONFIRM_ROLE} must hold (SET TRUE on every hop)';
+  END IF;
+  FOREACH v_role IN ARRAY ${arrayLiteral([APP_ROLE, APP_LOGIN_ROLE])} LOOP
+    IF pg_has_role(v_role, '${ANCHOR_CONFIRM_ROLE}', 'SET')
+       OR pg_has_role(v_role, '${ANCHOR_CONFIRM_ROLE}', 'USAGE')
+       OR pg_has_role(v_role, '${ANCHOR_CONFIRMER_ROLE}', 'SET')
+       OR pg_has_role(v_role, '${ANCHOR_CONFIRMER_ROLE}', 'USAGE') THEN
+      RAISE EXCEPTION 'a confirmation role is reachable from the application identity %', v_role;
+    END IF;
+  END LOOP;
+  FOREACH v_role IN ARRAY ${arrayLiteral([...confirmReachabilityWalls])} LOOP
+    IF pg_has_role('${ANCHOR_CONFIRMER_ROLE}', v_role, 'SET')
+       OR pg_has_role('${ANCHOR_CONFIRMER_ROLE}', v_role, 'USAGE') THEN
+      RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} can reach %; the EXECUTE-only identity must be isolated', v_role;
+    END IF;
+  END LOOP;
+  IF pg_has_role('${ANCHOR_OPERATOR_ROLE}', '${ANCHOR_CONFIRM_ROLE}', 'SET')
+     OR pg_has_role('${ANCHOR_OPERATOR_ROLE}', '${ANCHOR_CONFIRM_ROLE}', 'USAGE')
+     OR pg_has_role('${ANCHOR_OPERATOR_ROLE}', '${ANCHOR_CONFIRMER_ROLE}', 'USAGE')
+     OR pg_has_role('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CONFIRM_ROLE}', 'SET')
+     OR pg_has_role('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CONFIRM_ROLE}', 'USAGE')
+     OR pg_has_role('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CONFIRMER_ROLE}', 'USAGE') THEN
+    RAISE EXCEPTION 'an anchor-submission role can reach a confirmation role';
+  END IF;
+
+  -- (H) Column-level privilege matrix for the function owner, compared as
+  --     exact sorted sets: four SELECT + seven UPDATE columns on
+  --     evidence_outbox, three SELECT columns on route_decision_evidence,
+  --     nothing on any other relation, and no table-level entry anywhere.
+  SELECT array_agg(DISTINCT att.attname ORDER BY att.attname)
+    INTO v_sel
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND c.relname = 'evidence_outbox'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}')
+     AND acl.privilege_type = 'SELECT';
+  IF v_sel IS DISTINCT FROM ${arrayLiteral([
+    "evidence_record_id",
+    "id",
+    "submission_state",
+    "transaction_hash",
+  ])} THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} evidence_outbox SELECT columns must be exactly the four approved columns (found %)',
+      COALESCE(v_sel::text, '<NULL>');
+  END IF;
+  SELECT array_agg(DISTINCT att.attname ORDER BY att.attname)
+    INTO v_upd
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND c.relname = 'evidence_outbox'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}')
+     AND acl.privilege_type = 'UPDATE';
+  IF v_upd IS DISTINCT FROM ${arrayLiteral([
+    "attestor_address",
+    "confirmed_at",
+    "confirmed_block_hash",
+    "confirmed_block_number",
+    "last_failure_at",
+    "last_failure_class",
+    "submission_state",
+  ])} THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} evidence_outbox UPDATE columns must be exactly the seven approved columns (found %)',
+      COALESCE(v_upd::text, '<NULL>');
+  END IF;
+  SELECT array_agg(DISTINCT att.attname ORDER BY att.attname)
+    INTO v_evi
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND c.relname = 'route_decision_evidence'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}')
+     AND acl.privilege_type = 'SELECT';
+  IF v_evi IS DISTINCT FROM ${arrayLiteral(["chain_id", "id", "public_evidence_id"])} THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} route_decision_evidence SELECT columns must be exactly the three approved columns (found %)',
+      COALESCE(v_evi::text, '<NULL>');
+  END IF;
+  -- Exactly thirteen column ACL entries in total for the function owner on
+  -- these two tables, and zero column entries on every other relation.
+  SELECT COUNT(*) INTO v_count
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND c.relname IN ('evidence_outbox', 'route_decision_evidence')
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}');
+  -- 4 SELECT + 7 UPDATE on evidence_outbox, plus 3 SELECT on
+  -- route_decision_evidence = 14 column-level entries.
+  IF v_count <> 14 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} must hold exactly 14 column privilege entries on the two confirmation tables (found %)', v_count;
+  END IF;
+  SELECT COUNT(*) INTO v_count
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND c.relname NOT IN ('evidence_outbox', 'route_decision_evidence')
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}');
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} holds column privileges outside the two confirmation tables (% entries)', v_count;
+  END IF;
+  -- No table-level (or sequence-level) ACL entry for the function owner
+  -- anywhere: its access is column-scoped by construction.
+  SELECT COUNT(*) INTO v_count
+    FROM pg_class c
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(c.relacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}');
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} holds table-level privileges (% entries); only column-level grants are approved', v_count;
+  END IF;
+  -- The confirmer holds NO relation privilege of any kind — its entire
+  -- object surface is the single function EXECUTE asserted in (C)/(D).
+  SELECT COUNT(*) INTO v_count
+    FROM pg_class c
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(c.relacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRMER_ROLE}');
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} holds table-level privileges (% entries); it must be EXECUTE-only', v_count;
+  END IF;
+  SELECT COUNT(*) INTO v_count
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRMER_ROLE}');
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} holds column privileges (% entries); it must be EXECUTE-only', v_count;
+  END IF;
+  -- The confirmer's function surface is exactly one EXECUTE entry, on the
+  -- confirmation function itself.
+  SELECT COUNT(*) INTO v_count
+    FROM pg_proc p
+    JOIN pg_namespace ns ON ns.oid = p.pronamespace,
+    LATERAL aclexplode(p.proacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRMER_ROLE}')
+     AND acl.privilege_type = 'EXECUTE';
+  IF v_count <> 1 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} must hold EXECUTE on exactly one function (found %)', v_count;
+  END IF;
+  SELECT COUNT(*) INTO v_count
+    FROM pg_proc p
+    JOIN pg_namespace ns ON ns.oid = p.pronamespace,
+    LATERAL aclexplode(p.proacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRMER_ROLE}')
+     AND p.oid <> v_fn;
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} holds EXECUTE on functions other than ${ANCHOR_CONFIRM_FUNCTION.name} (% entries)', v_count;
+  END IF;
+
+  -- (I) Schema reachability for the confirmer: USAGE only, never CREATE.
+  IF NOT has_schema_privilege('${ANCHOR_CONFIRMER_ROLE}', '${PONTE_SCHEMA}', 'USAGE') THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} must have USAGE on schema ${PONTE_SCHEMA}';
+  END IF;
+  IF has_schema_privilege('${ANCHOR_CONFIRMER_ROLE}', '${PONTE_SCHEMA}', 'CREATE') THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} must not have CREATE on schema ${PONTE_SCHEMA}';
+  END IF;
+END $$;`,
+  });
+
   // `database` is unused in Phase 2 but kept in the signature so both phases
   // share one options type.
   void database;
@@ -3355,6 +4013,37 @@ export async function verifyExpectedObjects(client: {
   ).rows;
   for (const expected of ANCHOR_FUNCTIONS) {
     const found = anchorFunctions.find((row) => row.proname === expected.name);
+    if (
+      !found ||
+      found.args !== expected.args ||
+      found.result !== expected.result
+    ) {
+      missingFunctions.push(
+        `${expected.name}(${expected.args}) returns ${expected.result}`,
+      );
+    }
+  }
+
+  // PR-C: the migration-018 confirmation function is matched by exact
+  // signature (identity arguments and return type), on the same principle
+  // as the lock, DEK and anchor functions above. Phase 2 grants EXECUTE on
+  // exactly this signature, so a name-only presence check would let a
+  // drifted signature pass the preflight and then fail the grant.
+  const confirmFunctions = (
+    (await client.query(
+      `SELECT p.proname,
+              pg_get_function_identity_arguments(p.oid) AS args,
+              pg_get_function_result(p.oid) AS result
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = '${PONTE_SCHEMA}'
+          AND p.proname = '${ANCHOR_CONFIRM_FUNCTION.name}'`,
+    )) as { rows: { proname: string; args: string; result: string }[] }
+  ).rows;
+  for (const expected of [ANCHOR_CONFIRM_FUNCTION]) {
+    const found = confirmFunctions.find(
+      (row) => row.proname === expected.name,
+    );
     if (
       !found ||
       found.args !== expected.args ||

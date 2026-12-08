@@ -650,36 +650,61 @@ can `TRUNCATE` the table. The confirmation boundary is an application-level prop
 only. Nothing in the database prevents a second writer, a migration, or an operator
 with these credentials from doing the same.
 
-### What a fix would require (design recommendation for 2C.2B, not implemented)
+### What a fix would require — and what Phase 2C.4 (PR-C) implemented
 
-Two mechanisms are plausible, and they address different parts of the gap:
+Two mechanisms were identified, addressing different parts of the gap:
 
-1. **Role separation.** Create a `ponte_app` role with `SELECT`/`INSERT` only on
-   `evidence_outbox`, and a `ponte_confirmer` role holding `UPDATE (submission_state,
-transaction_hash, confirmed_at, confirmed_block_number, confirmed_block_hash,
-attestor_address, last_failure_class, last_failure_at)` — column-level grants so a
-   confirmer cannot rewrite evidence pointers. The application's ordinary request path
-   would use `ponte_app`; only the confirmation code path would hold `ponte_confirmer`
-   credentials.
+1. **Role separation.** A dedicated confirmation path that cannot be reached by the
+   application's ordinary request identity, with column-level grants so a confirmer
+   cannot rewrite evidence pointers.
 2. **A narrowing `UPDATE` policy plus a write-audit table.** A trigger that records
    `current_user`, the statement and the row state at each transition would at least
    make a divergent write _detectable_, which the current schema cannot do at all.
 
-Even together these do not establish provenance of the _verification_, only of the
-_write_. Combined with the seal from §2 they would close the loop: the database would
-know that _some_ confirmer wrote the row, and the application would know the write came
-from the trusted pipeline.
+**Mechanism 1 is implemented by Phase 2C.4 (PR-C), migration
+`018_anchor_confirmation_boundary.sql`.** The measurements above remain the accurate
+description of the pre-2C.4 environment; the consequence they state — "the application
+role can directly set `submission_state = 'confirmed'`" — is closed for the
+confirmation path by:
 
-**Explicitly not done in this phase**, because none of it can be validated here:
+- `ponte_anchor_confirm(...)`, a `SECURITY DEFINER` function owned by the hardened
+  NOLOGIN role `ponte_anchor_confirm`, with an exact pinned `search_path`, which
+  performs the submitted → confirmed transition as the only write of that state. Its
+  WHERE clause requires `submission_state = 'submitted'` and the persisted transaction
+  hash, re-reads the persisted evidence binding (chain exactly 421614, public evidence
+  id) inside the write, and refuses every deviation with a fixed `confirm_*` text and
+  SQLSTATE `22023`. It never writes artifacts, `transaction_hash` or `updated_at`.
+- `ponte_anchor_confirmer`, the only non-owner grantee of `EXECUTE`, holding **no**
+  table privileges at all — no direct `UPDATE`, no `SELECT` on any column (protected
+  or plain), no `SET ROLE` into any privileged role. The function owner's own
+  privileges are exactly the column matrix the write needs:
+  `evidence_outbox SELECT (id, evidence_record_id, submission_state,
+  transaction_hash)` and `UPDATE (submission_state, confirmed_at,
+  confirmed_block_number, confirmed_block_hash, attestor_address, last_failure_class,
+  last_failure_at)`, plus `route_decision_evidence SELECT (id, public_evidence_id,
+  chain_id)`. Note `transaction_hash` is deliberately **read-only** for the
+  confirmation path — it is matched against the persisted value, never written.
+- The application identity never invokes the write: the confirmation store resolves
+  `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL` (fail-closed; no `DATABASE_URL` fallback)
+  with the confirmer principal pinned in the URL, and the ordinary path performs no
+  confirmation at all.
 
-- No role separation, no `SECURITY DEFINER` function, no migration was introduced.
-- The production privilege model is **unknown**. Establishing it requires a real hosted
-  database (Neon production branch or equivalent) where the actual role, ownership and
-  grants can be inspected. A local embedded Postgres created by
-  `scripts/local-postgres.ts` makes its user a superuser and owner by construction, so
-  it tells us nothing about production.
-- Therefore the provenance gap **remains open**, and this phase does not claim
-  otherwise.
+**Mechanism 2 (write-audit table) was not implemented** and remains a possible
+follow-up; the function's fixed classification vocabulary plus the catalogue
+verification in Phase 2 provisioning make divergent confirmation attempts fail closed,
+but there is still no audit trail of *attempted* writes by other identities.
+
+**The measurements above were taken in this phase against the local development
+database.** The production privilege model was **unknown** then and is not changed by
+this documentation section: establishing it still requires inspecting the actual hosted
+role, ownership and grants. A local embedded Postgres created by
+`scripts/local-postgres.ts` makes its user a superuser and owner by construction, so
+the table above describes the local environment, not production. What Phase 2C.4 adds
+is an enforced *write path* for confirmation itself: the credential designated for
+confirmation work holds no table privileges at all and can reach the transition solely
+through the bound function, and the application identity cannot invoke that function.
+It does **not** make a direct table `UPDATE` impossible for an over-privileged
+identity — that residual remains §11.3.
 
 ---
 
@@ -702,7 +727,9 @@ from the trusted pipeline.
 1. **The endpoint is trusted.** Not a light client; no inclusion or commitment proofs.
 2. **No reorg monitoring after confirmation.** A deep finalized reorganisation would
    invalidate a confirmation silently.
-3. **The database provenance gap is open** (§9). A direct writer can forge `confirmed`.
+3. **The database provenance gap is open** (§9). A direct writer with table
+   privileges can still forge `confirmed` outside the confirmation function; Phase
+   2C.4 binds and constrains the trusted write path but does not stop such a writer.
 4. **The runtime re-implements manifest assertions** rather than importing the canonical
    validator (§4), kept honest by a 25-case cross-check matrix but still a second
    implementation that must be maintained in step.
@@ -719,4 +746,7 @@ from the trusted pipeline.
    `issueTrustedVerification()`, the successful `rebindTrustedResult()` and successful
    `confirmVerifiedAnchor()` have no executed coverage — 8 evidence skips
    (`SEAL_BLOCKED`) and 8 backend skips (`NEEDS_OPERATOR_READER`). Passing tests do not
-   demonstrate that these paths work.
+   demonstrate that these paths work. The `ponte_anchor_confirm` SQL function itself
+   now has executed coverage (`anchor-confirmation-boundary.test.ts`), but that is a
+   different subject: it proves the database boundary, not the application-side success
+   path of `confirmVerifiedAnchor()`.
