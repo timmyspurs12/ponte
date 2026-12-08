@@ -826,27 +826,181 @@ describe("anchor operator — read-only lookup hardening", () => {
     (method: string, params: unknown[]) =>
       method === "eth_chainId" ? EXPECTED_CHAIN_HEX : next(method, params);
 
-  /** A well-formed `eth_getTransactionByHash` response for `hash`. */
-  function structuredTx(
+  /** Contextual fields every transaction response carries. */
+  function txContext(hash: string): Record<string, unknown> {
+    return {
+      hash,
+      from: `0x${"11".repeat(20)}`,
+      blockHash: `0x${"cd".repeat(32)}`,
+      blockNumber: "0x10",
+      transactionIndex: "0x1",
+    };
+  }
+
+  const TX_TO = `0x${"02".repeat(20)}`;
+  const TX_STORAGE_KEY = `0x${"ab".repeat(32)}`;
+  const TX_SIG_R = `0x${"11".repeat(32)}`;
+  const TX_SIG_S = `0x${"22".repeat(32)}`;
+  const TX_ACCESS_LIST = [
+    { address: `0x${"33".repeat(20)}`, storageKeys: [TX_STORAGE_KEY] },
+  ];
+  const CHAIN_ID_HEX = "0x66eee"; // 421614
+  const DYNAMIC_FEE = {
+    gasPrice: "0x59682f00",
+    maxFeePerGas: "0x59682f00",
+    maxPriorityFeePerGas: "0x3b9aca00",
+  };
+
+  /** Type 0x0 — legacy: gasPrice + v/r/s; chainId optional. */
+  function legacyTx(
     hash: string,
     overrides: Record<string, unknown> = {},
   ): Record<string, unknown> {
     return {
-      hash,
-      from: `0x${"11".repeat(20)}`,
-      to: `0x${"02".repeat(20)}`,
+      ...txContext(hash),
+      type: "0x0",
       nonce: "0x3",
+      to: TX_TO,
       gas: "0x7a120",
       value: "0x0",
       input: `0x${"ab".repeat(8)}`,
-      type: "0x2",
-      maxFeePerGas: "0x59682f00",
-      maxPriorityFeePerGas: "0x3b9aca00",
-      blockHash: `0x${"cd".repeat(32)}`,
-      blockNumber: "0x10",
-      transactionIndex: "0x1",
+      gasPrice: "0x59682f00",
+      chainId: CHAIN_ID_HEX,
+      v: "0x1b",
+      r: TX_SIG_R,
+      s: TX_SIG_S,
       ...overrides,
     };
+  }
+
+  /** Type 0x1 — EIP-2930: chainId, accessList, gasPrice, yParity/r/s. */
+  function accessListTx(
+    hash: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      ...txContext(hash),
+      type: "0x1",
+      nonce: "0x3",
+      to: TX_TO,
+      gas: "0x7a120",
+      value: "0x0",
+      input: `0x${"ab".repeat(8)}`,
+      gasPrice: "0x59682f00",
+      chainId: CHAIN_ID_HEX,
+      accessList: TX_ACCESS_LIST,
+      yParity: "0x1",
+      r: TX_SIG_R,
+      s: TX_SIG_S,
+      ...overrides,
+    };
+  }
+
+  /** Type 0x2 — EIP-1559: dynamic fees, chainId, accessList, yParity/r/s. */
+  function dynamicFeeTx(
+    hash: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      ...txContext(hash),
+      type: "0x2",
+      nonce: "0x3",
+      to: TX_TO,
+      gas: "0x7a120",
+      value: "0x0",
+      input: `0x${"ab".repeat(8)}`,
+      ...DYNAMIC_FEE,
+      chainId: CHAIN_ID_HEX,
+      accessList: TX_ACCESS_LIST,
+      yParity: "0x1",
+      r: TX_SIG_R,
+      s: TX_SIG_S,
+      ...overrides,
+    };
+  }
+
+  /** Type 0x3 — EIP-4844: blob fee, versioned hashes, required to. */
+  function blobTx(
+    hash: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      ...txContext(hash),
+      type: "0x3",
+      nonce: "0x3",
+      to: TX_TO,
+      gas: "0x7a120",
+      value: "0x0",
+      input: `0x${"ab".repeat(8)}`,
+      ...DYNAMIC_FEE,
+      maxFeePerBlobGas: "0x3b9aca00",
+      chainId: CHAIN_ID_HEX,
+      accessList: TX_ACCESS_LIST,
+      blobVersionedHashes: [TX_STORAGE_KEY],
+      yParity: "0x1",
+      r: TX_SIG_R,
+      s: TX_SIG_S,
+      ...overrides,
+    };
+  }
+
+  /** Type 0x4 — EIP-7702: validated authorizationList, required to. */
+  function setcodeTx(
+    hash: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      ...txContext(hash),
+      type: "0x4",
+      nonce: "0x3",
+      to: TX_TO,
+      gas: "0x7a120",
+      value: "0x0",
+      input: `0x${"ab".repeat(8)}`,
+      ...DYNAMIC_FEE,
+      chainId: CHAIN_ID_HEX,
+      accessList: TX_ACCESS_LIST,
+      authorizationList: [
+        {
+          chainId: "0x0",
+          nonce: "0x1",
+          address: TX_TO,
+          yParity: "0x0",
+          r: TX_SIG_R,
+          s: TX_SIG_S,
+        },
+      ],
+      yParity: "0x1",
+      r: TX_SIG_R,
+      s: TX_SIG_S,
+      ...overrides,
+    };
+  }
+
+  const ALL_TYPE_FIXTURES = [legacyTx, accessListTx, dynamicFeeTx, blobTx, setcodeTx];
+
+  /** A copy of `base` with the named keys entirely absent. */
+  function without(
+    base: Record<string, unknown>,
+    ...keys: string[]
+  ): Record<string, unknown> {
+    const copy = { ...base };
+    for (const key of keys) delete copy[key];
+    return copy;
+  }
+
+  async function assertMalformed(
+    responder: () => unknown,
+    label: string,
+  ): Promise<void> {
+    const lookup = lookupWith(chainThen(responder));
+    await assert.rejects(
+      lookup.getTransaction(REQUESTED),
+      (error: unknown) =>
+        error instanceof RpcLookupFailure &&
+        error.code === "RPC_TRANSACTION_MALFORMED",
+      label,
+    );
   }
 
   it("reports unknown for a null result", async () => {
@@ -854,29 +1008,47 @@ describe("anchor operator — read-only lookup hardening", () => {
     assert.equal(await lookup.getTransaction(REQUESTED), "unknown");
   });
 
+  it("accepts schema-valid fixtures for every supported transaction type", async () => {
+    for (const build of ALL_TYPE_FIXTURES) {
+      const lookup = lookupWith(chainThen(() => build(REQUESTED)));
+      assert.equal(await lookup.getTransaction(REQUESTED), "known", build.name);
+    }
+    // A legacy response may omit chainId entirely.
+    const legacyNoChain = lookupWith(
+      chainThen(() => without(legacyTx(REQUESTED), "chainId")),
+    );
+    assert.equal(await legacyNoChain.getTransaction(REQUESTED), "known");
+  });
+
   it("accepts a well-formed transaction with a matching hash, case-insensitively", async () => {
     const lookup = lookupWith(
-      chainThen(() => structuredTx(`0x${"CD".repeat(32)}`)),
+      chainThen(() => dynamicFeeTx(`0x${"CD".repeat(32)}`)),
     );
     assert.equal(await lookup.getTransaction(REQUESTED), "known");
   });
 
-  it("accepts a pending transaction whose block metadata is null", async () => {
-    const lookup = lookupWith(
-      chainThen(() =>
-        structuredTx(REQUESTED, {
-          blockHash: null,
-          blockNumber: null,
-          transactionIndex: null,
-        }),
-      ),
-    );
-    assert.equal(await lookup.getTransaction(REQUESTED), "known");
+  it("accepts pending transactions whose block metadata is all null", async () => {
+    for (const build of ALL_TYPE_FIXTURES) {
+      const lookup = lookupWith(
+        chainThen(() =>
+          build(REQUESTED, {
+            blockHash: null,
+            blockNumber: null,
+            transactionIndex: null,
+          }),
+        ),
+      );
+      assert.equal(
+        await lookup.getTransaction(REQUESTED),
+        "known",
+        `pending ${build.name}`,
+      );
+    }
   });
 
   it("fails on a mismatched transaction hash — never reports known", async () => {
     const lookup = lookupWith(
-      chainThen(() => structuredTx(`0x${"ef".repeat(32)}`)),
+      chainThen(() => dynamicFeeTx(`0x${"ef".repeat(32)}`)),
     );
     await assert.rejects(
       lookup.getTransaction(REQUESTED),
@@ -887,40 +1059,213 @@ describe("anchor operator — read-only lookup hardening", () => {
   });
 
   it("rejects a response carrying only the requested hash", async () => {
-    const lookup = lookupWith(chainThen(() => ({ hash: REQUESTED })));
-    await assert.rejects(
-      lookup.getTransaction(REQUESTED),
-      (error: unknown) =>
-        error instanceof RpcLookupFailure &&
-        error.code === "RPC_TRANSACTION_MALFORMED",
-    );
+    await assertMalformed(() => ({ hash: REQUESTED }), "hash-only");
+  });
+
+  it("rejects missing and unsupported transaction types", async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [without(dynamicFeeTx(REQUESTED), "type"), "missing type"],
+      [dynamicFeeTx(REQUESTED, { type: "0x5" }), "unsupported type 0x5"],
+      [dynamicFeeTx(REQUESTED, { type: "0x9" }), "unsupported type 0x9"],
+      [dynamicFeeTx(REQUESTED, { type: "0x20" }), "valid quantity, unsupported"],
+      [dynamicFeeTx(REQUESTED, { type: "0x00" }), "non-canonical type literal"],
+      [dynamicFeeTx(REQUESTED, { type: 42 }), "type not a string"],
+    ];
+    for (const [malformed, label] of cases) {
+      await assertMalformed(() => malformed, label);
+    }
+  });
+
+  it("rejects type-specific fields that are missing or invalid", async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [without(legacyTx(REQUESTED), "gasPrice"), "legacy without gasPrice"],
+      [without(legacyTx(REQUESTED), "v"), "legacy without v"],
+      [without(legacyTx(REQUESTED), "r"), "legacy without r"],
+      [without(accessListTx(REQUESTED), "chainId"), "type0x1 without chainId"],
+      [without(accessListTx(REQUESTED), "accessList"), "type0x1 without accessList"],
+      [without(accessListTx(REQUESTED), "gasPrice"), "type0x1 without gasPrice"],
+      [
+        without(dynamicFeeTx(REQUESTED), "maxFeePerGas"),
+        "type0x2 without maxFeePerGas",
+      ],
+      [
+        without(dynamicFeeTx(REQUESTED), "maxPriorityFeePerGas"),
+        "type0x2 without maxPriorityFeePerGas",
+      ],
+      [without(dynamicFeeTx(REQUESTED), "gasPrice"), "type0x2 without gasPrice"],
+      [without(dynamicFeeTx(REQUESTED), "accessList"), "type0x2 without accessList"],
+      [
+        without(blobTx(REQUESTED), "maxFeePerBlobGas"),
+        "type0x3 without maxFeePerBlobGas",
+      ],
+      [
+        without(blobTx(REQUESTED), "blobVersionedHashes"),
+        "type0x3 without blobVersionedHashes",
+      ],
+      [blobTx(REQUESTED, { to: null }), "type0x3 with null destination"],
+      [
+        without(setcodeTx(REQUESTED), "authorizationList"),
+        "type0x4 without authorizationList",
+      ],
+      [setcodeTx(REQUESTED, { to: null }), "type0x4 with null destination"],
+      [without(dynamicFeeTx(REQUESTED), "to"), "missing destination"],
+      [without(legacyTx(REQUESTED), "input"), "missing input"],
+      [without(dynamicFeeTx(REQUESTED), "from"), "missing sender"],
+      [without(dynamicFeeTx(REQUESTED), "hash"), "missing hash"],
+    ];
+    for (const [malformed, label] of cases) {
+      await assertMalformed(() => malformed, label);
+    }
+  });
+
+  it("rejects invalid access-list, blob-hash and authorization-list contents", async () => {
+    const badAuth = setcodeTx(REQUESTED).authorizationList as Array<
+      Record<string, unknown>
+    >;
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [dynamicFeeTx(REQUESTED, { accessList: "not-an-array" }), "accessList not array"],
+      [dynamicFeeTx(REQUESTED, { accessList: [{}] }), "empty access-list entry"],
+      [
+        dynamicFeeTx(REQUESTED, {
+          accessList: [{ address: "0x123", storageKeys: [] }],
+        }),
+        "malformed access-list address",
+      ],
+      [
+        dynamicFeeTx(REQUESTED, {
+          accessList: [{ address: TX_TO, storageKeys: ["0xshort"] }],
+        }),
+        "malformed storage key",
+      ],
+      [
+        dynamicFeeTx(REQUESTED, {
+          accessList: [{ address: TX_TO, storageKeys: [TX_STORAGE_KEY], extra:1 }],
+        }),
+        "unexpected access-list entry property",
+      ],
+      [
+        dynamicFeeTx(REQUESTED, {
+          accessList: [{ address: TX_TO }],
+        }),
+        "access-list entry without storageKeys",
+      ],
+      [
+        blobTx(REQUESTED, { blobVersionedHashes: "not-an-array" }),
+        "blobVersionedHashes not array",
+      ],
+      [
+        blobTx(REQUESTED, { blobVersionedHashes: ["0xshort"] }),
+        "malformed blob versioned hash",
+      ],
+      [
+        setcodeTx(REQUESTED, { authorizationList: "not-an-array" }),
+        "authorizationList not array",
+      ],
+      [
+        setcodeTx(REQUESTED, { authorizationList: [without(badAuth[0], "s")] }),
+        "authorization entry without s",
+      ],
+      [
+        setcodeTx(REQUESTED, {
+          authorizationList: [{ ...badAuth[0], address: "0x123" }],
+        }),
+        "authorization entry malformed address",
+      ],
+      [
+        setcodeTx(REQUESTED, {
+          authorizationList: [{ ...badAuth[0], r: "not-a-quantity" }],
+        }),
+        "authorization entry malformed r",
+      ],
+      [
+        setcodeTx(REQUESTED, {
+          authorizationList: [{ ...badAuth[0], nonce: "0x00" }],
+        }),
+        "authorization entry non-canonical nonce",
+      ],
+    ];
+    for (const [malformed, label] of cases) {
+      await assertMalformed(() => malformed, label);
+    }
+  });
+
+  it("rejects wrong or missing chain IDs", async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [dynamicFeeTx(REQUESTED, { chainId: "0x1" }), "type0x2 wrong chain"],
+      [accessListTx(REQUESTED, { chainId: "0x1" }), "type0x1 wrong chain"],
+      [blobTx(REQUESTED, { chainId: "0x66eff" }), "type0x3 off-by-one chain"],
+      [setcodeTx(REQUESTED, { chainId: "0x0" }), "type0x4 zero chain"],
+      [without(setcodeTx(REQUESTED), "chainId"), "type0x4 missing chain"],
+      [legacyTx(REQUESTED, { chainId: "0x1" }), "legacy supplied wrong chain"],
+      [legacyTx(REQUESTED, { chainId: "not-a-quantity" }), "legacy malformed chain"],
+    ];
+    for (const [malformed, label] of cases) {
+      await assertMalformed(() => malformed, label);
+    }
+  });
+
+  it("rejects partial or inconsistent block metadata", async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [dynamicFeeTx(REQUESTED, { blockHash: null }), "only blockHash null"],
+      [
+        dynamicFeeTx(REQUESTED, { blockHash: null, blockNumber: null }),
+        "two nulls, one set",
+      ],
+      [
+        dynamicFeeTx(REQUESTED, { blockNumber: null, transactionIndex: null }),
+        "blockNumber/index null but blockHash set",
+      ],
+      [without(dynamicFeeTx(REQUESTED), "blockNumber"), "missing blockNumber"],
+      [dynamicFeeTx(REQUESTED, { blockNumber: "16" }), "non-hex blockNumber"],
+      [dynamicFeeTx(REQUESTED, { blockHash: "0xbad" }), "malformed blockHash"],
+      [
+        dynamicFeeTx(REQUESTED, { transactionIndex: null }),
+        "included tx with null index",
+      ],
+      [
+        dynamicFeeTx(REQUESTED, { blockHash: null, transactionIndex: null }),
+        "partial pending metadata",
+      ],
+    ];
+    for (const [malformed, label] of cases) {
+      await assertMalformed(() => malformed, label);
+    }
+  });
+
+  it("rejects malformed signature fields", async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [without(dynamicFeeTx(REQUESTED), "yParity"), "typed without yParity"],
+      [without(dynamicFeeTx(REQUESTED), "r"), "typed without r"],
+      [dynamicFeeTx(REQUESTED, { r: "not-a-quantity" }), "typed malformed r"],
+      [dynamicFeeTx(REQUESTED, { s: "0x" }), "typed empty s quantity"],
+      [dynamicFeeTx(REQUESTED, { yParity: "0x2g" }), "typed malformed yParity"],
+      [dynamicFeeTx(REQUESTED, { v: "not-a-byte" }), "invalid optional v"],
+      [without(legacyTx(REQUESTED), "v"), "legacy without v"],
+      [legacyTx(REQUESTED, { v: "0xzz" }), "legacy malformed v"],
+      [legacyTx(REQUESTED, { r: undefined }), "legacy null-ish r"],
+    ];
+    for (const [malformed, label] of cases) {
+      await assertMalformed(() => malformed, label);
+    }
   });
 
   it("fails on a malformed transaction response — never reports known", async () => {
-    for (const malformed of [
-      "0x123",
-      42,
-      { notHash: true },
-      { hash: "0xshort" },
-      { hash: 42 },
-      structuredTx(REQUESTED, { from: "0x123" }),
-      structuredTx(REQUESTED, { nonce: "3" }),
-      structuredTx(REQUESTED, { to: "0xnope" }),
-      structuredTx(REQUESTED, { value: "0x00" }),
-      structuredTx(REQUESTED, { input: "0xabc" }),
-      structuredTx(REQUESTED, { blockNumber: "16" }),
-      structuredTx(REQUESTED, { maxFeePerGas: undefined }),
-      structuredTx(REQUESTED, { gasPrice: "not-a-quantity" }),
-      structuredTx(REQUESTED, { blockHash: undefined }),
-    ]) {
-      const lookup = lookupWith(chainThen(() => malformed));
-      await assert.rejects(
-        lookup.getTransaction(REQUESTED),
-        (error: unknown) =>
-          error instanceof RpcLookupFailure &&
-          error.code === "RPC_TRANSACTION_MALFORMED",
-        JSON.stringify(malformed),
-      );
+    const cases: Array<[unknown, string]> = [
+      ["0x123", "string result"],
+      [42, "number result"],
+      [{ notHash: true }, "unrelated object"],
+      [{ hash: "0xshort" }, "short hash"],
+      [{ hash: 42 }, "non-string hash"],
+      [dynamicFeeTx(REQUESTED, { from: "0x123" }), "malformed sender"],
+      [dynamicFeeTx(REQUESTED, { nonce: "3" }), "decimal nonce"],
+      [dynamicFeeTx(REQUESTED, { to: "0xnope" }), "malformed destination"],
+      [dynamicFeeTx(REQUESTED, { value: "0x00" }), "leading-zero value"],
+      [dynamicFeeTx(REQUESTED, { input: "0xabc" }), "odd-length input"],
+      [dynamicFeeTx(REQUESTED, { gas: "0x" }), "empty gas quantity"],
+      [dynamicFeeTx(REQUESTED, { blockTimestamp: "x" }), "malformed optional timestamp"],
+    ];
+    for (const [malformed, label] of cases) {
+      await assertMalformed(() => malformed, label);
     }
   });
 

@@ -13,10 +13,15 @@
  *   `421614` (the persisted evidence's chain) — an endpoint on any other
  *   chain can vouch for nothing here;
  * - a non-null `eth_getTransactionByHash` result must be a well-formed
- *   transaction object — required fields present with valid Ethereum
- *   JSON-RPC formats (addresses, quantities, byte data, type/fee fields,
- *   nullable pending block metadata) — whose `hash` matches the requested
- *   hash case-insensitively;
+ *   signed transaction object per the published `ethereum/execution-apis`
+ *   `TransactionInfo` schema: a supported transaction type (`0x0`–`0x4`)
+ *   with that type's required field set — fee fields, `chainId` pinned to
+ *   `421614` where the type requires it, validated `accessList` /
+ *   `blobVersionedHashes` / `authorizationList` contents, and the type's
+ *   signature fields (`v`/`r`/`s` for legacy, `yParity`/`r`/`s` for typed
+ *   transactions) — plus coherent block metadata (all-null when pending,
+ *   all valid and non-null when included), whose `hash` matches the
+ *   requested hash case-insensitively;
  * - malformed or mismatched responses throw: a lookup **failure** is never
  *   reported as `known`, and the orchestrator records it as
  *   `rpc_unavailable` — a lookup failure can never mark a job submitted.
@@ -44,13 +49,22 @@ export const ANCHOR_LOOKUP_CHAIN_ID = 421614n;
 
 const TRANSACTION_HASH_PATTERN = /^0x[0-9a-f]{64}$/;
 
-/** Ethereum JSON-RPC formats (RFC-style strictness, no shorthand). */
+/** Ethereum JSON-RPC formats (execution-apis base types, case-tolerant). */
 const HEX_HASH = /^0x[0-9a-fA-F]{64}$/;
 const HEX_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 /** Quantities are `0x`-prefixed with no leading zeros (`0x0` is valid). */
 const HEX_QUANTITY = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/;
 /** Byte data is `0x` plus an even number of hex digits. */
 const HEX_DATA = /^0x(?:[0-9a-fA-F]{2})*$/;
+/** `byte` — one or two hex digits (signature parity values). */
+const HEX_BYTE = /^0x[0-9a-fA-F]{1,2}$/;
+
+/**
+ * The transaction types this validator supports. Any other `type` value
+ * — including a syntactically valid quantity like `0x5` — is rejected
+ * rather than accepted as an arbitrary quantity.
+ */
+const SUPPORTED_TX_TYPES = new Set(["0x0", "0x1", "0x2", "0x3", "0x4"]);
 
 /** Fixed, endpoint-independent failure codes — never carry endpoint data. */
 export type RpcLookupFailureCode =
@@ -68,51 +82,171 @@ export class RpcLookupFailure extends Error {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isHexHash(value: unknown): boolean {
   return typeof value === "string" && HEX_HASH.test(value);
 }
 
-function isHexAddressOrNull(value: unknown): boolean {
-  return value === null || (typeof value === "string" && HEX_ADDRESS.test(value));
+function isAddress(value: unknown): value is string {
+  return typeof value === "string" && HEX_ADDRESS.test(value);
 }
 
-function isQuantity(value: unknown): boolean {
+function isQuantity(value: unknown): value is string {
   return typeof value === "string" && HEX_QUANTITY.test(value);
-}
-
-function isQuantityOrNull(value: unknown): boolean {
-  return value === null || isQuantity(value);
-}
-
-function isHashOrNull(value: unknown): boolean {
-  return value === null || (typeof value === "string" && HEX_HASH.test(value));
 }
 
 function isByteData(value: unknown): boolean {
   return typeof value === "string" && HEX_DATA.test(value);
 }
 
+function isHexByte(value: unknown): boolean {
+  return typeof value === "string" && HEX_BYTE.test(value);
+}
+
+/** `uint256`: a quantity of at most 64 hex digits. */
+function isUint256(value: unknown): boolean {
+  return isQuantity(value) && value.length - 2 <= 64;
+}
+
+/** `uint64`: a quantity of at most 16 hex digits. */
+function isUint64(value: unknown): boolean {
+  return isQuantity(value) && value.length - 2 <= 16;
+}
+
 /**
- * Structural validation of a non-null `eth_getTransactionByHash` result as
- * a well-formed Ethereum transaction object. Returns false for anything
- * missing, mistyped or malformed; callers map that to the fixed
- * `RPC_TRANSACTION_MALFORMED` failure (never a value-bearing error).
- *
- * Nullable block metadata (`blockHash`, `blockNumber`, `transactionIndex`)
- * is accepted as `null` — that is the pending-transaction shape. The fee
- * basis must be coherent: either `gasPrice`, or both EIP-1559 fields.
+ * The transaction's chain ID must pin the evidence chain (`421614`).
+ * Types 0x1–0x4 require the field; a legacy response may omit it but may
+ * never contradict it.
+ */
+function isExpectedChainId(value: unknown): boolean {
+  return isQuantity(value) && BigInt(value) === ANCHOR_LOOKUP_CHAIN_ID;
+}
+
+/**
+ * `AccessList`: an array of `{ address, storageKeys }` entries with no
+ * other keys (`additionalProperties: false` in the schema), every storage
+ * key a valid 32-byte hash — array contents are validated, not just the
+ * presence of the property.
+ */
+function isAccessList(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  return value.every((entry) => {
+    if (!isPlainObject(entry)) return false;
+    const keys = Object.keys(entry);
+    if (keys.length !== 2 || !("address" in entry) || !("storageKeys" in entry)) {
+      return false;
+    }
+    if (!isAddress(entry.address)) return false;
+    return Array.isArray(entry.storageKeys) && entry.storageKeys.every(isHexHash);
+  });
+}
+
+/** `blobVersionedHashes`: an array of 32-byte hashes. */
+function isBlobVersionedHashes(value: unknown): boolean {
+  return Array.isArray(value) && value.every(isHexHash);
+}
+
+/**
+ * `AuthorizationList` (EIP-7702): every entry carries `chainId`, `nonce`,
+ * `address`, `yParity`, `r` and `s` in valid formats. The per-entry
+ * `chainId` is format-checked only — EIP-7702 permits `0x0` there for
+ * chain-agnostic delegations; the transaction-level chain check still
+ * applies to the top-level `chainId`.
+ */
+function isAuthorizationList(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  return value.every(
+    (entry) =>
+      isPlainObject(entry) &&
+      isUint256(entry.chainId) &&
+      isUint64(entry.nonce) &&
+      isAddress(entry.address) &&
+      isHexByte(entry.yParity) &&
+      isUint256(entry.r) &&
+      isUint256(entry.s),
+  );
+}
+
+/**
+ * Block metadata must be coherent: a pending transaction reports
+ * `blockHash`, `blockNumber` and `transactionIndex` all `null`; an
+ * included transaction reports all three valid and non-null. Partial or
+ * mixed combinations are malformed.
+ */
+function hasCoherentBlockMetadata(value: Record<string, unknown>): boolean {
+  if (
+    !("blockHash" in value) ||
+    !("blockNumber" in value) ||
+    !("transactionIndex" in value)
+  ) {
+    return false;
+  }
+  const { blockHash, blockNumber, transactionIndex } = value;
+  const pending =
+    blockHash === null && blockNumber === null && transactionIndex === null;
+  const included =
+    isHexHash(blockHash) &&
+    isQuantity(blockNumber) &&
+    isQuantity(transactionIndex);
+  if (!pending && !included) return false;
+  // `blockTimestamp` is not required (pending responses omit it), but when
+  // supplied it must be a valid quantity or null.
+  if (
+    "blockTimestamp" in value &&
+    value.blockTimestamp !== null &&
+    !isQuantity(value.blockTimestamp)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Legacy signature: `v`, `r` and `s` are all quantities. */
+function hasLegacySignature(value: Record<string, unknown>): boolean {
+  return isQuantity(value.v) && isQuantity(value.r) && isQuantity(value.s);
+}
+
+/**
+ * Typed-transaction signature: `yParity`, `r` and `s` are required; the
+ * deprecated `v` alternative is optional but must be a byte when present.
+ */
+function hasTypedSignature(value: Record<string, unknown>): boolean {
+  if (!isHexByte(value.yParity) || !isQuantity(value.r) || !isQuantity(value.s)) {
+    return false;
+  }
+  return value.v === undefined || isHexByte(value.v);
+}
+
+/** EIP-1559/4844/7702 fee pair. */
+function hasDynamicFeeFields(value: Record<string, unknown>): boolean {
+  return (
+    isQuantity(value.maxFeePerGas) && isQuantity(value.maxPriorityFeePerGas)
+  );
+}
+
+/** `gasPrice` is required for types 0x0–0x2; optional (but valid) for 0x3/0x4. */
+function hasGasPrice(value: Record<string, unknown>, required: boolean): boolean {
+  if (value.gasPrice === undefined) return !required;
+  return isQuantity(value.gasPrice);
+}
+
+/**
+ * Full structural validation of a non-null `eth_getTransactionByHash`
+ * result against the published `ethereum/execution-apis` `TransactionInfo`
+ * schema: common identity/payload fields, a supported transaction type
+ * with that type's required field set (fees, chain ID, access list,
+ * blob/authorization payloads, signature), and coherent block metadata.
+ * Returns false for anything missing, mistyped, unsupported or
+ * inconsistent; callers map that to the fixed `RPC_TRANSACTION_MALFORMED`
+ * failure (never a value-bearing error).
  */
 function isWellFormedTransaction(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
-  // Identity and core fields.
+  // Common identity and payload fields.
   if (!isHexHash(value.hash)) return false;
-  if (typeof value.from !== "string" || !HEX_ADDRESS.test(value.from)) {
-    return false;
-  }
-  if (!isHexAddressOrNull(value.to)) return false;
+  if (!isAddress(value.from)) return false;
   if (!isQuantity(value.nonce)) return false;
   if (!isQuantity(value.gas)) return false;
   if (!isQuantity(value.value)) return false;
@@ -120,30 +254,70 @@ function isWellFormedTransaction(value: unknown): boolean {
   // alias. At least one must be present and valid.
   const input = value.input !== undefined ? value.input : value.data;
   if (!isByteData(input)) return false;
-  // Transaction type: optional in older responses, strict when present.
-  if (value.type !== undefined && !isQuantity(value.type)) return false;
-  // Fee basis: legacy `gasPrice` or the EIP-1559 pair — at least one
-  // coherent basis, each field a valid quantity when present.
-  const hasLegacyFee = value.gasPrice !== undefined;
-  const has1559 =
-    value.maxFeePerGas !== undefined || value.maxPriorityFeePerGas !== undefined;
-  if (has1559) {
-    if (!isQuantity(value.maxFeePerGas) || !isQuantity(value.maxPriorityFeePerGas)) {
-      return false;
+  // The type must be present and supported — an arbitrary quantity such
+  // as `0x5` is rejected, not accepted.
+  if (typeof value.type !== "string" || !SUPPORTED_TX_TYPES.has(value.type)) {
+    return false;
+  }
+  if (!hasCoherentBlockMetadata(value)) return false;
+
+  switch (value.type) {
+    case "0x0": {
+      // Legacy: destination may be null (contract creation); gasPrice and
+      // the v/r/s signature are required; chainId is optional but must
+      // pin this chain when supplied.
+      if (value.to !== null && !isAddress(value.to)) return false;
+      if (!hasGasPrice(value, true)) return false;
+      if (!hasLegacySignature(value)) return false;
+      return value.chainId === undefined || isExpectedChainId(value.chainId);
     }
+    case "0x1": {
+      // EIP-2930: gasPrice, chainId, accessList and yParity/r/s.
+      if (value.to !== null && !isAddress(value.to)) return false;
+      if (!hasGasPrice(value, true)) return false;
+      if (!isExpectedChainId(value.chainId)) return false;
+      if (!isAccessList(value.accessList)) return false;
+      return hasTypedSignature(value);
+    }
+    case "0x2": {
+      // EIP-1559: the dynamic-fee pair plus gasPrice (effective), chainId,
+      // accessList and yParity/r/s.
+      if (value.to !== null && !isAddress(value.to)) return false;
+      if (!hasGasPrice(value, true)) return false;
+      if (!hasDynamicFeeFields(value)) return false;
+      if (!isExpectedChainId(value.chainId)) return false;
+      if (!isAccessList(value.accessList)) return false;
+      return hasTypedSignature(value);
+    }
+    case "0x3": {
+      // EIP-4844: destination required (non-null), blob fee and versioned
+      // hashes, dynamic fees, chainId, accessList and signature.
+      if (!isAddress(value.to)) return false;
+      if (!hasDynamicFeeFields(value)) return false;
+      if (!isQuantity(value.maxFeePerBlobGas)) return false;
+      if (!hasGasPrice(value, false)) return false;
+      if (!isExpectedChainId(value.chainId)) return false;
+      if (!isAccessList(value.accessList)) return false;
+      if (!isBlobVersionedHashes(value.blobVersionedHashes)) return false;
+      return hasTypedSignature(value);
+    }
+    case "0x4": {
+      // EIP-7702: delegation target required (non-null), authorization
+      // list validated entry by entry, dynamic fees, chainId, accessList
+      // and signature.
+      if (!isAddress(value.to)) return false;
+      if (!hasDynamicFeeFields(value)) return false;
+      if (!hasGasPrice(value, false)) return false;
+      if (!isExpectedChainId(value.chainId)) return false;
+      if (!isAccessList(value.accessList)) return false;
+      if (!isAuthorizationList(value.authorizationList)) return false;
+      return hasTypedSignature(value);
+    }
+    default:
+      // Unreachable — SUPPORTED_TX_TYPES gates the switch — but fail
+      // closed rather than ever reporting an unknown type as known.
+      return false;
   }
-  if (!hasLegacyFee && !has1559) return false;
-  if (hasLegacyFee && !isQuantity(value.gasPrice)) return false;
-  // Pending transactions report null block metadata; included transactions
-  // report valid values. The keys must be present either way.
-  if (!("blockHash" in value) || !isHashOrNull(value.blockHash)) return false;
-  if (!("blockNumber" in value) || !isQuantityOrNull(value.blockNumber)) {
-    return false;
-  }
-  if (!("transactionIndex" in value) || !isQuantityOrNull(value.transactionIndex)) {
-    return false;
-  }
-  return true;
 }
 
 /** Builds the read-only chain-id + `eth_getTransactionByHash` lookup. */
