@@ -6,8 +6,12 @@
  * Coverage (the mandatory PR-A test list, function/trigger half):
  * - all six operator-function transitions end to end;
  * - claim budgets: fresh 5 / recovery 15, reaping BEFORE the due gate,
- *   `not_due`, force bypassing only the due predicate, active-lease refusal,
+ *   `not_due` for retryable rows that are not yet due, active-lease refusal,
  *   expired-lease reclaim;
+ * - claim timing + force semantics: pending rows claim regardless of
+ *   `next_attempt_at` (the signing claim has no force parameter),
+ *   retryable rows only when due; reconcile `p_force` NULL → 22023,
+ *   FALSE → due enforced, TRUE bypasses due only;
  * - four-artifact atomicity: `record_anchor_signed` persists all four and
  *   resets the counter in one statement; partial shapes are refused by the
  *   trigger and reaped by claim;
@@ -88,17 +92,20 @@ function recordSigned(row: AnchorRow, lease: { token: string; owner: string }) {
   ]);
 }
 
-/** Claims an attempt and returns the lease from the claim result. */
+/**
+ * Claims an attempt and returns the lease from the claim result.
+ *
+ * The signing claim has no force parameter: pending rows claim
+ * immediately, retryable rows only when due.
+ */
 async function claimAttempt(
   row: AnchorRow,
-  force: boolean | null,
   claimedBy = "anchor-suite",
 ): Promise<{ token: string; owner: string }> {
   const result = await callOperator("ponte_claim_anchor_attempt", [
     row.outboxId,
     row.publicEvidenceId,
     claimedBy,
-    force,
   ]);
   const lease = result.rows[0];
   assert.ok(lease, "claim must return a row");
@@ -112,7 +119,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
   test("claim → record_signed persists four artifacts atomically and resets the counter", async () => {
     const row = await seedAnchorRow();
 
-    const lease = await claimAttempt(row, null);
+    const lease = await claimAttempt(row);
     let state = await readOutboxRow(row.outboxId);
     assert.equal(state.submission_state, "retryable");
     assert.equal(state.attempt_count, 1);
@@ -125,7 +132,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
 
     // A second claim while the lease is active is refused.
     assert.equal(
-      await sqlstate(() => claimAttempt(row, null)),
+      await sqlstate(() => claimAttempt(row)),
       "55006",
       "active lease must refuse a second claim",
     );
@@ -153,7 +160,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
     );
 
     // A second signing attempt is refused: artifacts are already present.
-    const lease2 = await claimAttempt(row, null);
+    const lease2 = await claimAttempt(row);
     assert.equal(
       await sqlstate(() => recordSigned(row, lease2)),
       "22023",
@@ -162,7 +169,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
 
     // A wrong lease is refused.
     const fresh = await seedAnchorRow();
-    const goodLease = await claimAttempt(fresh, null);
+    const goodLease = await claimAttempt(fresh);
     assert.equal(
       await sqlstate(() =>
         recordSigned(fresh, { token: goodLease.token, owner: "someone-else" }),
@@ -172,7 +179,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
     );
   });
 
-  test("claim budgets: fresh 5 with reaping before the due gate; force bypasses only due", async () => {
+  test("claim budgets: fresh 5 with reaping before the due gate", async () => {
     const row = await seedAnchorRow();
 
     // Burn four fresh failures: claim → failure → retryable, next in the
@@ -180,7 +187,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
     // gate (covered in the record_failure test), so the fifth claim itself
     // is what reaches the reap threshold.
     for (let i = 0; i < 4; i++) {
-      const lease = await claimAttempt(row, null);
+      const lease = await claimAttempt(row);
       await callOperator("ponte_record_anchor_failure", [
         row.outboxId,
         row.publicEvidenceId,
@@ -205,7 +212,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
       [row.outboxId],
     );
     assert.equal(
-      await sqlstate(() => claimAttempt(row, null)),
+      await sqlstate(() => claimAttempt(row)),
       "55000",
       "a not-due claim must fail with not_due",
     );
@@ -215,7 +222,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
       `UPDATE evidence_outbox SET next_attempt_at = now() - interval '1 second' WHERE id = $1`,
       [row.outboxId],
     );
-    const fifth = await claimAttempt(row, null);
+    const fifth = await claimAttempt(row);
     assert.ok(fifth.token, "the fifth claim must succeed");
     const atFive = await readOutboxRow(row.outboxId);
     assert.equal(atFive.attempt_count, 5);
@@ -236,7 +243,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
       `UPDATE evidence_outbox SET next_attempt_at = now() + interval '30 minutes' WHERE id = $1`,
       [row.outboxId],
     );
-    const reaped = await claimAttempt(row, null);
+    const reaped = await claimAttempt(row);
     assert.equal(reaped.token, null, "a reaped row grants no lease");
     let state = await readOutboxRow(row.outboxId);
     assert.equal(state.submission_state, "failed");
@@ -245,23 +252,228 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
 
     // Terminal state: no further claims.
     assert.equal(
-      await sqlstate(() => claimAttempt(row, true)),
+      await sqlstate(() => claimAttempt(row)),
       "22023",
       "failed rows are not claimable",
     );
+  });
 
-    // A fresh row with a future schedule: not-due fails, force succeeds.
-    const fresh = await seedAnchorRow();
+  test("claim timing: pending claims regardless of schedule; retryable must be due", async () => {
+    // 1. A pending row with a future next_attempt_at claims immediately —
+    //    the signing claim has no force parameter and needs none.
+    const pending = await seedAnchorRow();
     await fixtures(
       `UPDATE evidence_outbox SET next_attempt_at = now() + interval '30 minutes' WHERE id = $1`,
-      [fresh.outboxId],
+      [pending.outboxId],
     );
-    assert.equal(await sqlstate(() => claimAttempt(fresh, null)), "55000");
-    const forced = await claimAttempt(fresh, true);
-    assert.ok(forced.token, "force must bypass only the due predicate");
-    state = await readOutboxRow(fresh.outboxId);
-    assert.equal(state.submission_state, "retryable");
-    assert.equal(state.attempt_count, 1);
+    const pendingLease = await claimAttempt(pending);
+    assert.ok(
+      pendingLease.token,
+      "a pending row claims regardless of its schedule",
+    );
+    const pendingState = await readOutboxRow(pending.outboxId);
+    assert.equal(pendingState.submission_state, "retryable");
+    assert.equal(pendingState.attempt_count, 1);
+
+    // 2. A retryable row with a future next_attempt_at is refused with
+    //    not_due and gains no lease.
+    const retryable = await seedAnchorRow();
+    await fixtures(
+      `UPDATE evidence_outbox SET submission_state = 'retryable', next_attempt_at = now() + interval '30 minutes' WHERE id = $1`,
+      [retryable.outboxId],
+    );
+    assert.equal(
+      await sqlstate(() => claimAttempt(retryable)),
+      "55000",
+      "a retryable row that is not due must raise not_due",
+    );
+    const refused = await readOutboxRow(retryable.outboxId);
+    assert.equal(refused.lease_token, null, "a refused claim grants no lease");
+    assert.equal(
+      refused.attempt_count,
+      0,
+      "a refused claim does not increment the budget",
+    );
+
+    // 3. The signing claim's signature has no force parameter: the
+    //    four-argument call does not resolve at all (42883).
+    assert.equal(
+      await sqlstate(() =>
+        callOperator("ponte_claim_anchor_attempt", [
+          retryable.outboxId,
+          retryable.publicEvidenceId,
+          "anchor-suite",
+          true,
+        ]),
+      ),
+      "42883",
+      "the signing claim has no force parameter",
+    );
+  });
+
+  test("reconcile force semantics: NULL refuses, FALSE enforces due, TRUE bypasses only due", async () => {
+    // A submitted row with complete artifacts.
+    const row = await seedAnchorRow();
+    const lease = await claimAttempt(row);
+    await recordSigned(row, lease);
+    const submitLease = await claimAttempt(row);
+    await callOperator("ponte_mark_anchor_submitted", [
+      row.outboxId,
+      row.publicEvidenceId,
+      submitLease.token,
+      submitLease.owner,
+      ANCHOR_ARTIFACTS.transactionHash,
+      null,
+    ]);
+
+    const reconcileCall = (force: boolean | null) =>
+      sqlstate(() =>
+        withAnchorOperator(async (db) => {
+          await db.query(
+            `SELECT * FROM ponte_claim_anchor_reconcile($1, $2, 'anchor-suite', $3)`,
+            [row.outboxId, row.publicEvidenceId, force],
+          );
+        }),
+      );
+
+    // A foreign, unexpired lease blocks every claim — forced or not.
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET lease_token = $2, lease_owner = 'someone-else',
+              lease_acquired_at = now(),
+              lease_expires_at = now() + interval '4 minutes'
+        WHERE id = $1`,
+      [row.outboxId, randomUUID()],
+    );
+    assert.equal(
+      await reconcileCall(true),
+      "55000",
+      "force cannot bypass an active foreign lease",
+    );
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET lease_token = NULL, lease_owner = NULL,
+              lease_acquired_at = NULL, lease_expires_at = NULL
+        WHERE id = $1`,
+      [row.outboxId],
+    );
+
+    // The submitted row is not yet due.
+    await fixtures(
+      `UPDATE evidence_outbox SET next_attempt_at = now() + interval '30 minutes' WHERE id = $1`,
+      [row.outboxId],
+    );
+    const beforeForced = await readOutboxRow(row.outboxId);
+
+    // NULL force is rejected outright — never read as "unforced".
+    assert.equal(
+      await reconcileCall(null),
+      "22023",
+      "p_force = NULL must be rejected",
+    );
+    // FALSE enforces the due restriction.
+    assert.equal(
+      await reconcileCall(false),
+      "55000",
+      "p_force = FALSE enforces not_due",
+    );
+    // Neither refusal writes anything.
+    let state = await readOutboxRow(row.outboxId);
+    assert.equal(state.submission_state, "submitted");
+    assert.equal(state.lease_token, null);
+    assert.equal(state.attempt_count, beforeForced.attempt_count);
+
+    // TRUE bypasses ONLY the due restriction.
+    const forcedClaim = await withAnchorOperator(async (db) => {
+      const result = await db.query(
+        `SELECT * FROM ponte_claim_anchor_reconcile($1, $2, 'anchor-suite', true)`,
+        [row.outboxId, row.publicEvidenceId],
+      );
+      return result.rows[0] as {
+        submission_state: string;
+        lease_token: string | null;
+        attempt_count: number;
+      };
+    });
+    assert.equal(forcedClaim.submission_state, "retryable");
+    assert.ok(forcedClaim.lease_token, "TRUE bypasses the due restriction");
+    state = await readOutboxRow(row.outboxId);
+    assert.equal(
+      state.attempt_count,
+      beforeForced.attempt_count + 1,
+      "the forced claim spends exactly one attempt",
+    );
+
+    // Force cannot bypass STATE eligibility: a pending row is refused.
+    const pending = await seedAnchorRow();
+    assert.equal(
+      await sqlstate(() =>
+        withAnchorOperator(async (db) => {
+          await db.query(
+            `SELECT * FROM ponte_claim_anchor_reconcile($1, $2, 'anchor-suite', true)`,
+            [pending.outboxId, pending.publicEvidenceId],
+          );
+        }),
+      ),
+      "22023",
+      "force cannot bypass state eligibility",
+    );
+
+    // Force cannot bypass ARTIFACT integrity: a submitted row without
+    // artifacts reaps to reconciliation_required instead of leasing.
+    const missing = await seedAnchorRow();
+    await fixtures(
+      `UPDATE evidence_outbox SET submission_state = 'submitted', submitted_at = now() WHERE id = $1`,
+      [missing.outboxId],
+    );
+    const missingClaim = await withAnchorOperator(async (db) => {
+      const result = await db.query(
+        `SELECT * FROM ponte_claim_anchor_reconcile($1, $2, 'anchor-suite', true)`,
+        [missing.outboxId, missing.publicEvidenceId],
+      );
+      return result.rows[0] as {
+        submission_state: string;
+        lease_token: string | null;
+      };
+    });
+    assert.equal(missingClaim.submission_state, "reconciliation_required");
+    assert.equal(
+      missingClaim.lease_token,
+      null,
+      "the artifact-missing reap grants no lease",
+    );
+    const missingState = await readOutboxRow(missing.outboxId);
+    assert.equal(missingState.last_failure_class, "artifact_missing");
+
+    // Force cannot bypass the RECOVERY budget: attempt_count 15 reaps.
+    const exhausted = await seedAnchorRow();
+    const exhaustedLease = await claimAttempt(exhausted);
+    await recordSigned(exhausted, exhaustedLease);
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET attempt_count = 15, submission_state = 'submitted',
+              submitted_at = now()
+        WHERE id = $1`,
+      [exhausted.outboxId],
+    );
+    const exhaustedClaim = await withAnchorOperator(async (db) => {
+      const result = await db.query(
+        `SELECT * FROM ponte_claim_anchor_reconcile($1, $2, 'anchor-suite', true)`,
+        [exhausted.outboxId, exhausted.publicEvidenceId],
+      );
+      return result.rows[0] as {
+        submission_state: string;
+        lease_token: string | null;
+      };
+    });
+    assert.equal(exhaustedClaim.submission_state, "reconciliation_required");
+    assert.equal(
+      exhaustedClaim.lease_token,
+      null,
+      "the recovery reap grants no lease",
+    );
+    const exhaustedState = await readOutboxRow(exhausted.outboxId);
+    assert.equal(exhaustedState.last_failure_class, "recovery_exhausted");
   });
 
   test("partial artifact rows are reaped to reconciliation_required/artifact_missing before any signing", async () => {
@@ -300,7 +512,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
     );
     const reap = await withAnchorOperator(async (db) => {
       const result = await db.query(
-        `SELECT * FROM ponte_claim_anchor_attempt($1, $2, 'partial-reap', NULL)`,
+        `SELECT * FROM ponte_claim_anchor_attempt($1, $2, 'partial-reap')`,
         [partialId, row.publicEvidenceId],
       );
       return result.rows[0] as {
@@ -342,7 +554,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
       `UPDATE evidence_outbox SET attempt_count = 15 WHERE id = $1`,
       [recovery.outboxId],
     );
-    const recoveryReap = await claimAttempt(recovery, null);
+    const recoveryReap = await claimAttempt(recovery);
     assert.equal(
       recoveryReap.token,
       null,
@@ -355,7 +567,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
 
   test("mark_submitted requires complete artifacts and commitment equality", async () => {
     const row = await seedAnchorRow();
-    const lease = await claimAttempt(row, null);
+    const lease = await claimAttempt(row);
 
     // Incomplete artifacts: refused.
     assert.equal(
@@ -375,7 +587,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
 
     await recordSigned(row, lease);
     // Signing releases the lease; submission needs its own claim.
-    const submitLease = await claimAttempt(row, null);
+    const submitLease = await claimAttempt(row);
 
     // Wrong commitment hash: refused.
     assert.equal(
@@ -410,7 +622,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
 
     // The submitted row is outside the claim lifecycle.
     assert.equal(
-      await sqlstate(() => claimAttempt(row, true)),
+      await sqlstate(() => claimAttempt(row)),
       "22023",
       "submitted rows leave the signing lifecycle",
     );
@@ -467,7 +679,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
     );
     // The claim itself reaps at 5: it returns the reaped row (state
     // failed/max_fresh_attempts, no lease) instead of raising.
-    const reaped = await claimAttempt(freshGate, null);
+    const reaped = await claimAttempt(freshGate);
     assert.equal(reaped.token, null, "the reap grants no lease");
     const reapState = await readOutboxRow(freshGate.outboxId);
     assert.equal(reapState.submission_state, "failed");
@@ -580,9 +792,9 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
 
   test("submitted/confirmed rows refuse attempt-time writes and non-submitted confirmed transitions", async () => {
     const row = await seedAnchorRow();
-    const lease = await claimAttempt(row, null);
+    const lease = await claimAttempt(row);
     await recordSigned(row, lease);
-    const submitLease = await claimAttempt(row, null);
+    const submitLease = await claimAttempt(row);
     await callOperator("ponte_mark_anchor_submitted", [
       row.outboxId,
       row.publicEvidenceId,
@@ -650,9 +862,9 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
 
   test("reopen requires cleared artifacts, attempt_count 0 and cleared submitted_at", async () => {
     const row = await seedAnchorRow();
-    const lease = await claimAttempt(row, null);
+    const lease = await claimAttempt(row);
     await recordSigned(row, lease);
-    const submitLease = await claimAttempt(row, null);
+    const submitLease = await claimAttempt(row);
     await callOperator("ponte_mark_anchor_submitted", [
       row.outboxId,
       row.publicEvidenceId,
@@ -754,7 +966,7 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
     assert.equal(state.submitted_at, null);
 
     // After reopen the row is claimable again (fresh lifecycle).
-    const lease2 = await claimAttempt(row, null);
+    const lease2 = await claimAttempt(row);
     assert.ok(lease2.token);
   });
 });

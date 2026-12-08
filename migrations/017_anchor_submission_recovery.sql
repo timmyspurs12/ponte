@@ -444,11 +444,13 @@ REVOKE EXECUTE ON FUNCTION enforce_evidence_outbox_transition() FROM PUBLIC;
 -- ---------------------------------------------------------------------------
 -- 5.1 ponte_claim_anchor_attempt — budgeted claim for a signing attempt.
 -- ---------------------------------------------------------------------------
+-- Timing semantics (approved): `pending` rows claim immediately regardless
+-- of `next_attempt_at`; `retryable` rows claim only once due. There is no
+-- force parameter and therefore no way around the due-time restriction.
 CREATE FUNCTION ponte_claim_anchor_attempt(
   p_outbox_id uuid,
   p_evidence_public_id bytea,
-  p_claimed_by text,
-  p_force boolean
+  p_claimed_by text
 ) RETURNS TABLE (
   submission_state text,
   attempt_count int,
@@ -468,7 +470,6 @@ DECLARE
   v_row evidence_outbox%ROWTYPE;
   v_evidence route_decision_evidence%ROWTYPE;
   v_has_artifacts boolean;
-  v_due boolean := false;
   v_next timestamptz;
 BEGIN
   SELECT * INTO v_evidence
@@ -573,16 +574,17 @@ BEGIN
         v_row.signed_transaction;
       RETURN;
     END IF;
-    -- A recovery claim with next_attempt_at set and not yet due fails.
-    IF p_force IS NULL AND v_next IS NOT NULL AND v_next > now() THEN
+    -- A recovery claim (retryable with artifacts) with next_attempt_at set
+    -- and not yet due fails; there is no force bypass.
+    IF v_next IS NOT NULL AND v_next > now() THEN
       RAISE EXCEPTION 'not_due'
         USING ERRCODE = '55000';
     END IF;
   ELSE
     -- Fresh budget: exhausted retryable rows reaped to failed BEFORE the due
-    -- gate, so a due row whose budget is gone still reaps.
+    -- gate, so a not-due row whose budget is gone still reaps.
     IF v_row.submission_state = 'retryable' AND v_row.attempt_count >= 5 THEN
-      -- Reap BEFORE the due/force gate, persisting (see the partial reap):
+      -- Reap BEFORE the due gate, persisting (see the partial reap):
       -- the returned row carries submission_state = 'failed' and no lease.
       UPDATE evidence_outbox
          SET submission_state = 'failed',
@@ -607,9 +609,12 @@ BEGIN
         v_row.signed_transaction;
       RETURN;
     END IF;
-    v_due := (v_next IS NULL OR v_next <= now());
-    -- Force bypasses ONLY this due predicate.
-    IF NOT v_due AND p_force IS NULL THEN
+    -- Due gate: `pending` claims immediately (a fresh lifecycle has nothing
+    -- to wait for), `retryable` claims only when due. No parameter can
+    -- bypass this restriction.
+    IF v_row.submission_state = 'retryable'
+       AND v_next IS NOT NULL
+       AND v_next > now() THEN
       RAISE EXCEPTION 'not_due'
         USING ERRCODE = '55000';
     END IF;
@@ -992,6 +997,14 @@ DECLARE
   v_status text;
   v_next timestamptz;
 BEGIN
+  -- Force is an explicit choice: NULL is rejected outright so that an
+  -- ordinary claim is always the FALSE branch (due enforced), never an
+  -- accidental NULL-as-unforced comparison.
+  IF p_force IS NULL THEN
+    RAISE EXCEPTION 'anchor_reconcile_force_requires_explicit_boolean'
+      USING ERRCODE = '22023';
+  END IF;
+
   SELECT * INTO v_evidence
     FROM route_decision_evidence
    WHERE id = (
@@ -1089,8 +1102,10 @@ BEGIN
   END IF;
 
   v_next := v_row.next_attempt_at;
-  -- Force bypasses ONLY the due predicate.
-  IF p_force IS NULL AND v_next IS NOT NULL AND v_next > now() THEN
+  -- FALSE enforces the due predicate; TRUE bypasses ONLY the due
+  -- predicate — state eligibility, the lease check, the artifact-integrity
+  -- reaps and the recovery-budget reap above all run regardless of force.
+  IF p_force IS FALSE AND v_next IS NOT NULL AND v_next > now() THEN
     RAISE EXCEPTION 'not_due'
       USING ERRCODE = '55000';
   END IF;
@@ -1609,7 +1624,7 @@ GRANT UPDATE (consumed_at) ON anchor_artifact_clearance
 --    operator/owner EXECUTE matrix are completed by Phase 2 of
 --    database-provisioning.ts after this migration commits.
 -- ---------------------------------------------------------------------------
-REVOKE EXECUTE ON FUNCTION ponte_claim_anchor_attempt(uuid, bytea, text, boolean) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION ponte_claim_anchor_attempt(uuid, bytea, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION ponte_record_anchor_signed(uuid, bytea, uuid, text, numeric, bytea, bytea, bytea) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION ponte_mark_anchor_submitted(uuid, bytea, uuid, text, bytea, bytea) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION ponte_record_anchor_failure(uuid, bytea, uuid, text, text, text, text, timestamptz) FROM PUBLIC;
@@ -1624,7 +1639,7 @@ BEGIN
   FOREACH fn IN ARRAY ARRAY[
     'ponte_anchor_artifact_fingerprint(uuid, bytea, numeric, bytea, text, bytea, bytea, bytea)',
     'enforce_evidence_outbox_transition()',
-    'ponte_claim_anchor_attempt(uuid, bytea, text, boolean)',
+    'ponte_claim_anchor_attempt(uuid, bytea, text)',
     'ponte_record_anchor_signed(uuid, bytea, uuid, text, numeric, bytea, bytea, bytea)',
     'ponte_mark_anchor_submitted(uuid, bytea, uuid, text, bytea, bytea)',
     'ponte_record_anchor_failure(uuid, bytea, uuid, text, text, text, text, timestamptz)',
@@ -1693,7 +1708,7 @@ DO $$
 BEGIN
   ALTER FUNCTION ponte_anchor_artifact_fingerprint(uuid, bytea, numeric, bytea, text, bytea, bytea, bytea)
     OWNER TO ponte_anchor_transition;
-  ALTER FUNCTION ponte_claim_anchor_attempt(uuid, bytea, text, boolean)
+  ALTER FUNCTION ponte_claim_anchor_attempt(uuid, bytea, text)
     OWNER TO ponte_anchor_transition;
   ALTER FUNCTION ponte_record_anchor_signed(uuid, bytea, uuid, text, numeric, bytea, bytea, bytea)
     OWNER TO ponte_anchor_transition;

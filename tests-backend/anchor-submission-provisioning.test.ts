@@ -285,6 +285,25 @@ describe("anchor submission provisioning", { skip: !provisioned }, () => {
         }
       }
 
+      // The signing claim carries NO force parameter: its constant-driven
+      // identity args (above) are the three-argument form, and no boolean
+      // overload of the function may exist in the catalogue.
+      const claimOverloads = await superuser(
+        pool,
+        `SELECT count(*) AS overloads
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = $1
+            AND p.proname = 'ponte_claim_anchor_attempt'
+            AND pg_get_function_identity_arguments(p.oid) LIKE '%boolean%'`,
+        [PONTE_SCHEMA],
+      );
+      assert.equal(
+        Number((claimOverloads.rows[0] as { overloads: string }).overloads),
+        0,
+        "the signing claim must have no force (boolean) parameter",
+      );
+
       // The trigger itself exists on the outbox and is owned by ponte_owner.
       const trigger = await superuser(
         pool,

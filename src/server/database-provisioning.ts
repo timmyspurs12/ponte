@@ -144,7 +144,9 @@ export const ANCHOR_CLEARANCE_TABLE = "anchor_artifact_clearance";
 export const ANCHOR_OPERATOR_FUNCTIONS = [
   {
     name: "ponte_claim_anchor_attempt",
-    args: "p_outbox_id uuid, p_evidence_public_id bytea, p_claimed_by text, p_force boolean",
+    // No force parameter: pending rows claim immediately, retryable rows
+    // claim only when due — the due-time restriction has no bypass.
+    args: "p_outbox_id uuid, p_evidence_public_id bytea, p_claimed_by text",
     result:
       "TABLE(submission_state text, attempt_count integer, lease_token uuid, lease_owner text, lease_expires_at timestamp with time zone, transaction_nonce numeric, calldata_hash bytea, transaction_hash bytea, signed_transaction bytea)",
   },
