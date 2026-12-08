@@ -243,7 +243,7 @@ DECLARE
   v_fingerprint bytea;
   v_state text;
   v_reopening boolean := false;
-  v_evidence route_decision_evidence%ROWTYPE;
+  v_evidence record;
 BEGIN
   -- The submission state machine.
   --   * Every transition to `confirmed` except `submitted → confirmed` is
@@ -467,8 +467,8 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  v_row evidence_outbox%ROWTYPE;
-  v_evidence route_decision_evidence%ROWTYPE;
+  v_row record;
+  v_evidence record;
   v_has_artifacts boolean;
   v_next timestamptz;
 BEGIN
@@ -662,8 +662,8 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  v_row evidence_outbox%ROWTYPE;
-  v_evidence route_decision_evidence%ROWTYPE;
+  v_row record;
+  v_evidence record;
 BEGIN
   IF p_transaction_nonce IS NULL
      OR p_calldata_hash IS NULL
@@ -751,8 +751,8 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  v_row evidence_outbox%ROWTYPE;
-  v_evidence route_decision_evidence%ROWTYPE;
+  v_row record;
+  v_evidence record;
   v_effective bytea;
 BEGIN
   SELECT * INTO v_evidence
@@ -839,8 +839,8 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  v_row evidence_outbox%ROWTYPE;
-  v_evidence route_decision_evidence%ROWTYPE;
+  v_row record;
+  v_evidence record;
   v_has_artifacts boolean;
   v_partial boolean;
   v_lease_held boolean;
@@ -990,8 +990,8 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  v_row evidence_outbox%ROWTYPE;
-  v_evidence route_decision_evidence%ROWTYPE;
+  v_row record;
+  v_evidence record;
   v_has_artifacts boolean;
   v_partial boolean;
   v_status text;
@@ -1153,8 +1153,8 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  v_row evidence_outbox%ROWTYPE;
-  v_evidence route_decision_evidence%ROWTYPE;
+  v_row record;
+  v_evidence record;
   v_observed_match boolean;
   v_count int;
 BEGIN
@@ -1438,8 +1438,8 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
-  v_row evidence_outbox%ROWTYPE;
-  v_evidence route_decision_evidence%ROWTYPE;
+  v_row record;
+  v_evidence record;
   v_fingerprint bytea;
   v_consumed int;
   v_note text := COALESCE(btrim(p_clearance_note), '');
