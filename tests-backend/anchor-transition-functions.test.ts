@@ -12,6 +12,11 @@
  *   `next_attempt_at` (the signing claim has no force parameter),
  *   retryable rows only when due; reconcile `p_force` NULL → 22023,
  *   FALSE → due enforced, TRUE bypasses due only;
+ * - partial artifact classification precedes BOTH budgets and the due
+ *   gate in both claim functions: any partial set (pending or retryable,
+ *   any attempt count, forced or not) reaps to
+ *   reconciliation_required/artifact_missing with no lease and no attempt
+ *   increment; complete-artifact recovery budgets unchanged;
  * - four-artifact atomicity: `record_anchor_signed` persists all four and
  *   resets the counter in one statement; partial shapes are refused by the
  *   trigger and reaped by claim;
@@ -563,6 +568,184 @@ describe("anchor transition functions", { skip: !provisioned }, () => {
     const recoveryState = await readOutboxRow(recovery.outboxId);
     assert.equal(recoveryState.submission_state, "reconciliation_required");
     assert.equal(recoveryState.last_failure_class, "recovery_exhausted");
+  });
+
+  test("claim reaps partial artifact sets before the fresh and recovery budgets", async () => {
+    // The trigger rejects partial UPDATEs, so corrupted shapes are
+    // INSERTed directly (the trigger is UPDATE-only by design).
+    // (1) A partial RETRYABLE signing row is reaped to artifact_missing —
+    // the future schedule proves classification precedes the due gate, and
+    // the attempt count proves it precedes the budgets.
+    const host = await seedAnchorRow();
+    const partialId = randomUUID();
+    await fixtures(`DELETE FROM evidence_outbox WHERE id = $1`, [
+      host.outboxId,
+    ]);
+    await fixtures(
+      `INSERT INTO evidence_outbox(id, evidence_record_id, submission_state, next_attempt_at, transaction_hash)
+       SELECT $1, id, 'retryable', now() + interval '30 minutes', $2
+         FROM route_decision_evidence WHERE id = $3`,
+      [partialId, Buffer.alloc(32, 9), host.evidenceId],
+    );
+    const reap = await withAnchorOperator(async (db) => {
+      const result = await db.query(
+        `SELECT * FROM ponte_claim_anchor_attempt($1, $2, 'partial-retryable')`,
+        [partialId, host.publicEvidenceId],
+      );
+      return result.rows[0] as {
+        submission_state: string;
+        lease_token: string | null;
+      };
+    });
+    assert.equal(
+      reap.submission_state,
+      "reconciliation_required",
+      "a partial retryable row must reap, never claim",
+    );
+    assert.equal(reap.lease_token, null, "a reaped row grants no lease");
+    let state = await readOutboxRow(partialId);
+    assert.equal(state.last_failure_class, "artifact_missing");
+    assert.equal(
+      state.attempt_count,
+      0,
+      "a reap must not increment the attempt budget",
+    );
+    assert.equal(state.lease_token, null, "no lease survives the reap");
+
+    // A partial retryable row AT the recovery limit still reaps to
+    // artifact_missing: classification precedes the recovery-15 budget
+    // (and the fresh-5 budget) — never recovery_exhausted, never
+    // max_fresh_attempts.
+    const host2 = await seedAnchorRow();
+    const partial15 = randomUUID();
+    await fixtures(`DELETE FROM evidence_outbox WHERE id = $1`, [
+      host2.outboxId,
+    ]);
+    await fixtures(
+      `INSERT INTO evidence_outbox(id, evidence_record_id, submission_state, attempt_count, next_attempt_at, transaction_hash)
+       SELECT $1, id, 'retryable', 15, now(), $2
+         FROM route_decision_evidence WHERE id = $3`,
+      [partial15, Buffer.alloc(32, 9), host2.evidenceId],
+    );
+    const reap15 = await withAnchorOperator(async (db) => {
+      const result = await db.query(
+        `SELECT * FROM ponte_claim_anchor_attempt($1, $2, 'partial-limit')`,
+        [partial15, host2.publicEvidenceId],
+      );
+      return result.rows[0] as {
+        submission_state: string;
+        lease_token: string | null;
+      };
+    });
+    assert.equal(reap15.submission_state, "reconciliation_required");
+    assert.equal(reap15.lease_token, null, "the limit reap grants no lease");
+    state = await readOutboxRow(partial15);
+    assert.equal(
+      state.last_failure_class,
+      "artifact_missing",
+      "a partial row at the limit is artifact_missing, not recovery_exhausted",
+    );
+    assert.equal(
+      state.attempt_count,
+      15,
+      "the reap must preserve the attempt count",
+    );
+    assert.equal(state.lease_token, null);
+  });
+
+  test("reconcile reaps partial submitted rows before the budget and regardless of force", async () => {
+    /** Seeds a submitted row with a single corrupted artifact column. */
+    const seedPartialSubmitted = async (
+      attemptCount: number,
+      nextAttemptAt: Date,
+    ) => {
+      const host = await seedAnchorRow();
+      const id = randomUUID();
+      await fixtures(`DELETE FROM evidence_outbox WHERE id = $1`, [
+        host.outboxId,
+      ]);
+      await fixtures(
+        `INSERT INTO evidence_outbox(id, evidence_record_id, submission_state, submitted_at, attempt_count, next_attempt_at, transaction_hash)
+         SELECT $1, id, 'submitted', now(), $2, $3, $4
+           FROM route_decision_evidence WHERE id = $5`,
+        [id, attemptCount, nextAttemptAt, Buffer.alloc(32, 9), host.evidenceId],
+      );
+      return { id, publicEvidenceId: host.publicEvidenceId };
+    };
+
+    const reconcileReap = (
+      id: string,
+      publicEvidenceId: string | Buffer,
+      force: boolean,
+    ) =>
+      withAnchorOperator(async (db) => {
+        const result = await db.query(
+          `SELECT * FROM ponte_claim_anchor_reconcile($1, $2, 'partial-reap', $3)`,
+          [id, publicEvidenceId, force],
+        );
+        return result.rows[0] as {
+          submission_state: string;
+          lease_token: string | null;
+        };
+      });
+
+    const inThirtyMinutes = new Date(Date.now() + 30 * 60 * 1000);
+
+    // (2) force FALSE with a FUTURE schedule: classification precedes the
+    // due gate (which would otherwise raise not_due) — artifact_missing.
+    const falseRow = await seedPartialSubmitted(3, inThirtyMinutes);
+    const falseReap = await reconcileReap(falseRow.id, falseRow.publicEvidenceId, false);
+    assert.equal(
+      falseReap.submission_state,
+      "reconciliation_required",
+      "a partial submitted row must reap under force FALSE",
+    );
+    assert.equal(falseReap.lease_token, null, "a reaped row grants no lease");
+    let state = await readOutboxRow(falseRow.id);
+    assert.equal(state.last_failure_class, "artifact_missing");
+    assert.equal(
+      state.attempt_count,
+      3,
+      "a reap must preserve the attempt count",
+    );
+    assert.equal(state.lease_token, null);
+
+    // (3) force TRUE: force never bypasses artifact-integrity reaping.
+    const trueRow = await seedPartialSubmitted(0, inThirtyMinutes);
+    const trueReap = await reconcileReap(trueRow.id, trueRow.publicEvidenceId, true);
+    assert.equal(
+      trueReap.submission_state,
+      "reconciliation_required",
+      "force TRUE must not bypass the partial-artifact reap",
+    );
+    assert.equal(trueReap.lease_token, null, "a reaped row grants no lease");
+    state = await readOutboxRow(trueRow.id);
+    assert.equal(state.last_failure_class, "artifact_missing");
+    assert.equal(state.attempt_count, 0, "no attempt is spent by the reap");
+    assert.equal(state.lease_token, null);
+
+    // (4) A partial row AT attempt_count 15 remains artifact_missing —
+    // classification precedes the recovery-15 budget.
+    const limitRow = await seedPartialSubmitted(15, new Date());
+    const limitReap = await reconcileReap(limitRow.id, limitRow.publicEvidenceId, true);
+    assert.equal(
+      limitReap.submission_state,
+      "reconciliation_required",
+      "a partial row at the recovery limit must still reap",
+    );
+    assert.equal(limitReap.lease_token, null, "a reaped row grants no lease");
+    state = await readOutboxRow(limitRow.id);
+    assert.equal(
+      state.last_failure_class,
+      "artifact_missing",
+      "a partial row at attempt 15 is artifact_missing, not recovery_exhausted",
+    );
+    assert.equal(
+      state.attempt_count,
+      15,
+      "the reap must preserve the attempt count",
+    );
+    assert.equal(state.lease_token, null);
   });
 
   test("mark_submitted requires complete artifacts and commitment equality", async () => {

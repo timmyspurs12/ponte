@@ -546,8 +546,12 @@ describe("anchor artifact clearance", { skip: !provisioned }, () => {
     // Run the whole clearance inside an explicit transaction and roll it
     // back: the four artifacts must be present again and no approval row
     // may remain — insert → clear → consume is one atomic unit.
+    // The metadata (including `verifiedAt`) is minted BEFORE the transaction
+    // opens, as everywhere else: a Date created inside the transaction can
+    // land in a later millisecond than the transaction's `now()`, which the
+    // function's `p_remote_verified_at > now()` gate rejects as "future".
+    const meta = clearanceMetadata(row);
     await withAnchorOwner(async (db) => {
-      const meta = clearanceMetadata(row);
       await db.query(
         `SELECT * FROM ponte_clear_anchor_artifacts($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [

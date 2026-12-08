@@ -447,6 +447,12 @@ REVOKE EXECUTE ON FUNCTION enforce_evidence_outbox_transition() FROM PUBLIC;
 -- Timing semantics (approved): `pending` rows claim immediately regardless
 -- of `next_attempt_at`; `retryable` rows claim only once due. There is no
 -- force parameter and therefore no way around the due-time restriction.
+--
+-- Artifact classification (approved): before any budget or due-time logic
+-- the artifact set is classified three ways — all NULL (fresh path), all
+-- four present (complete-artifact recovery path), or any partial set,
+-- which is reaped to reconciliation_required/artifact_missing whether the
+-- row is pending or retryable, with no lease and no attempt increment.
 CREATE FUNCTION ponte_claim_anchor_attempt(
   p_outbox_id uuid,
   p_evidence_public_id bytea,
@@ -469,7 +475,8 @@ AS $$
 DECLARE
   v_row record;
   v_evidence record;
-  v_has_artifacts boolean;
+  v_any_present boolean;
+  v_all_present boolean;
   v_next timestamptz;
 BEGIN
   SELECT * INTO v_evidence
@@ -511,7 +518,17 @@ BEGIN
       USING ERRCODE = '22023';
   END IF;
 
-  v_has_artifacts := (
+  -- Three-way artifact classification, applied BEFORE the recovery budget
+  -- and the due gate: all four present (complete), all four NULL (fresh),
+  -- or any incomplete/partial set (potentially broadcast, never
+  -- re-signable).
+  v_all_present := (
+    v_row.transaction_nonce IS NOT NULL
+    AND v_row.calldata_hash IS NOT NULL
+    AND v_row.transaction_hash IS NOT NULL
+    AND v_row.signed_transaction IS NOT NULL
+  );
+  v_any_present := (
     v_row.transaction_nonce IS NOT NULL
     OR v_row.calldata_hash IS NOT NULL
     OR v_row.transaction_hash IS NOT NULL
@@ -519,37 +536,40 @@ BEGIN
   );
   v_next := v_row.next_attempt_at;
 
-  IF v_has_artifacts THEN
-    -- Partial artifact set: potentially broadcast, never re-signable.
-    IF v_row.submission_state = 'pending' THEN
-      -- The reap is the outcome: it must PERSIST, and a RAISE would roll
-      -- the write back, so the function returns the reaped row instead of
-      -- raising. Callers treat any non-retryable submission_state as the
-      -- refusal (no lease is granted by a reaped row).
-      UPDATE evidence_outbox
-         SET submission_state = 'reconciliation_required',
-             last_failure_class = 'artifact_missing',
-             last_failure_at = now(),
-             next_attempt_at = now(),
-             lease_token = NULL,
-             lease_owner = NULL,
-             lease_acquired_at = NULL,
-             lease_expires_at = NULL
-       WHERE id = p_outbox_id
-      RETURNING * INTO v_row;
-      RETURN QUERY SELECT
-        v_row.submission_state,
-        v_row.attempt_count,
-        v_row.lease_token,
-        v_row.lease_owner,
-        v_row.lease_expires_at,
-        v_row.transaction_nonce,
-        v_row.calldata_hash,
-        v_row.transaction_hash,
-        v_row.signed_transaction;
-      RETURN;
-    END IF;
-    -- Recovery budget (attempts after artifacts exist): exhausted -> terminal.
+  -- Partial artifact set: reap immediately, whether the row is pending or
+  -- retryable, BEFORE the fresh/recovery budgets and the due gate. The reap
+  -- is the outcome: it must PERSIST, and a RAISE would roll the write back,
+  -- so the function returns the reaped row instead of raising. Callers treat
+  -- any non-retryable submission_state as the refusal (no lease is granted
+  -- and the attempt budget is not spent by a reaped row).
+  IF v_any_present AND NOT v_all_present THEN
+    UPDATE evidence_outbox
+       SET submission_state = 'reconciliation_required',
+           last_failure_class = 'artifact_missing',
+           last_failure_at = now(),
+           next_attempt_at = now(),
+           lease_token = NULL,
+           lease_owner = NULL,
+           lease_acquired_at = NULL,
+           lease_expires_at = NULL
+     WHERE id = p_outbox_id
+    RETURNING * INTO v_row;
+    RETURN QUERY SELECT
+      v_row.submission_state,
+      v_row.attempt_count,
+      v_row.lease_token,
+      v_row.lease_owner,
+      v_row.lease_expires_at,
+      v_row.transaction_nonce,
+      v_row.calldata_hash,
+      v_row.transaction_hash,
+      v_row.signed_transaction;
+    RETURN;
+  END IF;
+
+  IF v_all_present THEN
+    -- Recovery budget (attempts after complete artifacts exist):
+    -- exhausted -> terminal.
     IF v_row.attempt_count >= 15 THEN
       UPDATE evidence_outbox
          SET submission_state = 'reconciliation_required',
@@ -574,15 +594,16 @@ BEGIN
         v_row.signed_transaction;
       RETURN;
     END IF;
-    -- A recovery claim (retryable with artifacts) with next_attempt_at set
-    -- and not yet due fails; there is no force bypass.
+    -- A recovery claim (complete artifacts) with next_attempt_at set and
+    -- not yet due fails; there is no force bypass.
     IF v_next IS NOT NULL AND v_next > now() THEN
       RAISE EXCEPTION 'not_due'
         USING ERRCODE = '55000';
     END IF;
   ELSE
-    -- Fresh budget: exhausted retryable rows reaped to failed BEFORE the due
-    -- gate, so a not-due row whose budget is gone still reaps.
+    -- Fresh budget (all artifact fields NULL): exhausted retryable rows
+    -- reaped to failed BEFORE the due gate, so a not-due row whose budget
+    -- is gone still reaps.
     IF v_row.submission_state = 'retryable' AND v_row.attempt_count >= 5 THEN
       -- Reap BEFORE the due gate, persisting (see the partial reap):
       -- the returned row carries submission_state = 'failed' and no lease.
@@ -992,7 +1013,8 @@ AS $$
 DECLARE
   v_row record;
   v_evidence record;
-  v_has_artifacts boolean;
+  v_any_present boolean;
+  v_all_present boolean;
   v_partial boolean;
   v_status text;
   v_next timestamptz;
@@ -1034,29 +1056,56 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  v_has_artifacts := (
+  -- Artifact classification AFTER the submitted-state and active-lease
+  -- validation, BEFORE the recovery budget: all four present (complete),
+  -- all four NULL, or any partial set.
+  v_all_present := (
+    v_row.transaction_nonce IS NOT NULL
+    AND v_row.calldata_hash IS NOT NULL
+    AND v_row.transaction_hash IS NOT NULL
+    AND v_row.signed_transaction IS NOT NULL
+  );
+  v_any_present := (
     v_row.transaction_nonce IS NOT NULL
     OR v_row.calldata_hash IS NOT NULL
     OR v_row.transaction_hash IS NOT NULL
     OR v_row.signed_transaction IS NOT NULL
   );
-  v_partial := NOT (
-    (v_row.transaction_nonce IS NULL
-     AND v_row.calldata_hash IS NULL
-     AND v_row.transaction_hash IS NULL
-     AND v_row.signed_transaction IS NULL)
-    OR
-    (v_row.transaction_nonce IS NOT NULL
-     AND v_row.calldata_hash IS NOT NULL
-     AND v_row.transaction_hash IS NOT NULL
-     AND v_row.signed_transaction IS NOT NULL)
-  );
+  v_partial := v_any_present AND NOT v_all_present;
 
-  -- Recovery reaping BEFORE the due gate.
-  -- Reaps persist and RETURN their reaped row (a RAISE would roll the
-  -- write back); callers treat any non-submitted submission_state as the
-  -- refusal. No lease is granted by a reaped row.
-  IF v_has_artifacts AND v_row.attempt_count >= 15 THEN
+  -- Artifact-integrity reaping BEFORE the recovery budget and the due
+  -- gate: an all-NULL set or any partial set is reaped immediately, at ANY
+  -- attempt count (a partial row at attempt 15 is artifact_missing, never
+  -- recovery_exhausted), with no lease and no attempt increment. Reaps
+  -- persist and RETURN their reaped row (a RAISE would roll the write
+  -- back); callers treat any non-submitted submission_state as the
+  -- refusal. Force never bypasses this classification.
+  IF NOT v_any_present OR v_partial THEN
+    UPDATE evidence_outbox
+       SET submission_state = 'reconciliation_required',
+           last_failure_class = 'artifact_missing',
+           last_failure_at = now(),
+           next_attempt_at = now(),
+           lease_token = NULL,
+           lease_owner = NULL,
+           lease_acquired_at = NULL,
+           lease_expires_at = NULL
+     WHERE id = p_outbox_id
+    RETURNING * INTO v_row;
+    RETURN QUERY SELECT
+      v_row.submission_state,
+      v_row.attempt_count,
+      v_row.lease_token,
+      v_row.lease_owner,
+      v_row.lease_expires_at,
+      v_row.transaction_hash,
+      (CASE WHEN v_partial THEN 'partial' ELSE 'missing' END)::text;
+    RETURN;
+  END IF;
+
+  -- Only a complete artifact set reaches the recovery-15 budget.
+  -- Recovery reaping BEFORE the due gate: exhausted -> terminal.
+  IF v_row.attempt_count >= 15 THEN
     UPDATE evidence_outbox
        SET submission_state = 'reconciliation_required',
            last_failure_class = 'recovery_exhausted',
@@ -1078,28 +1127,6 @@ BEGIN
       'complete'::text;
     RETURN;
   END IF;
-  IF NOT v_has_artifacts THEN
-    UPDATE evidence_outbox
-       SET submission_state = 'reconciliation_required',
-           last_failure_class = 'artifact_missing',
-           last_failure_at = now(),
-           next_attempt_at = now(),
-           lease_token = NULL,
-           lease_owner = NULL,
-           lease_acquired_at = NULL,
-           lease_expires_at = NULL
-     WHERE id = p_outbox_id
-    RETURNING * INTO v_row;
-    RETURN QUERY SELECT
-      v_row.submission_state,
-      v_row.attempt_count,
-      v_row.lease_token,
-      v_row.lease_owner,
-      v_row.lease_expires_at,
-      v_row.transaction_hash,
-      'missing'::text;
-    RETURN;
-  END IF;
 
   v_next := v_row.next_attempt_at;
   -- FALSE enforces the due predicate; TRUE bypasses ONLY the due
@@ -1110,7 +1137,8 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  v_status := CASE WHEN v_partial THEN 'partial' ELSE 'complete' END;
+  -- Partial rows were reaped above; only a complete set reaches the claim.
+  v_status := 'complete';
 
   UPDATE evidence_outbox
      SET submission_state = 'retryable',
