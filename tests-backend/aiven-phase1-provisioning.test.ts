@@ -54,6 +54,8 @@ import {
   REWRAP_OPERATOR_ROLE,
   PROVIDER_MANAGED_LOGIN_ROLES,
   SQL_MANAGED_GROUP_ROLES,
+  ANCHOR_TRANSITION_ROLE,
+  ANCHOR_OPERATOR_ROLE,
   PONTE_SCHEMA,
   AIVEN_ADMIN_ROLE,
   AIVEN_GRANTOR_ROLE,
@@ -98,6 +100,18 @@ const ADMIN_ROLE = AIVEN_ADMIN_ROLE;
 let createdPostgresGrantor = false;
 
 const provisioned = Boolean(bootstrapUrl);
+
+/**
+ * Roles the fixture grants the test administrator explicit ADMIN OPTION on:
+ * the four SQL-managed group roles plus the two PR-A anchor-submission roles
+ * (Phase 1's `alter-role:*` and `membership:anchor-*` steps require the
+ * connecting identity to hold ADMIN OPTION on every role they touch).
+ */
+const ADMIN_OPTION_ROLES = [
+  ...SQL_MANAGED_GROUP_ROLES,
+  ANCHOR_TRANSITION_ROLE,
+  ANCHOR_OPERATOR_ROLE,
+] as const;
 
 let bootstrap: Pool;
 let adminPool: Pool;
@@ -211,8 +225,10 @@ before(async () => {
 
   // Grant ADMIN OPTION to the admin on existing group roles so the
   // provisioning ALTER ROLE step and admin-membership check pass. The
-  // bootstrap superuser can grant ADMIN OPTION on any role.
-  for (const role of SQL_MANAGED_GROUP_ROLES) {
+  // bootstrap superuser can grant ADMIN OPTION on any role. The anchor-
+  // submission roles need the same rows: Phase 1's `alter-role:*` and
+  // `membership:anchor-*` steps run as this identity.
+  for (const role of ADMIN_OPTION_ROLES) {
     await bootstrap
       .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
       .catch(() => {});
@@ -398,7 +414,7 @@ after(async () => {
     // Revoke the admin's membership in each group role (CASCADE handles
     // any dependent grants). This targets only the test admin, not the
     // permanent PONTE memberships.
-    for (const role of SQL_MANAGED_GROUP_ROLES) {
+    for (const role of ADMIN_OPTION_ROLES) {
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
         .catch(() => {});
@@ -1381,10 +1397,11 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       .query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${AIVEN_GRANTOR_ROLE} CASCADE`)
       .catch(() => {});
     // The Neon path has no avnadmin memberships on SQL-managed group
-    // roles. Revoke the test admin's ADMIN OPTION on group roles so the
-    // superuser provisioning (where current_user is the superuser, not
-    // avnadmin) does not see avnadmin as an unexpected member.
-    for (const role of SQL_MANAGED_GROUP_ROLES) {
+    // roles. Revoke the test admin's ADMIN OPTION on group roles (and the
+    // anchor-submission roles) so the superuser provisioning (where
+    // current_user is the superuser, not avnadmin) does not see avnadmin
+    // as an unexpected member.
+    for (const role of ADMIN_OPTION_ROLES) {
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
         .catch(() => {});
@@ -1425,8 +1442,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
           restoreClient.release();
         }
       }
-      // Restore the test admin's ADMIN OPTION on SQL-managed group roles.
-      for (const role of SQL_MANAGED_GROUP_ROLES) {
+      // Restore the test admin's ADMIN OPTION on SQL-managed group roles
+      // and the anchor-submission roles.
+      for (const role of ADMIN_OPTION_ROLES) {
         await bootstrap
           .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
           .catch(() => {});
@@ -1713,9 +1731,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // (E) The superuser provisioner sees avnadmin as an unexpected member
     //     on SQL-managed group roles (where current_user is the superuser,
     //     not avnadmin). Revoke the test admin's ADMIN OPTION on group
-    //     roles so the superuser provisioning does not fail on unexpected
-    //     members.
-    for (const role of SQL_MANAGED_GROUP_ROLES) {
+    //     roles and the anchor-submission roles so the superuser
+    //     provisioning does not fail on unexpected members.
+    for (const role of ADMIN_OPTION_ROLES) {
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
         .catch(() => {});
@@ -1779,8 +1797,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       assert.equal(rr.inherit_option, true, "restored inherit_option must be true");
       assert.equal(rr.set_option, true, "restored set_option must be true");
       assert.equal(rr.grantor, AIVEN_GRANTOR_ROLE, "restored grantor must be postgres");
-      // Restore the test admin's ADMIN OPTION on SQL-managed group roles.
-      for (const role of SQL_MANAGED_GROUP_ROLES) {
+      // Restore the test admin's ADMIN OPTION on SQL-managed group roles
+      // and the anchor-submission roles.
+      for (const role of ADMIN_OPTION_ROLES) {
         await bootstrap
           .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
           .catch(() => {});

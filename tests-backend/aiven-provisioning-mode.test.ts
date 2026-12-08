@@ -47,6 +47,8 @@ import {
   MIGRATOR_ROLE,
   REWRAP_OPERATOR_ROLE,
   SQL_MANAGED_GROUP_ROLES,
+  ANCHOR_TRANSITION_ROLE,
+  ANCHOR_OPERATOR_ROLE,
 } from "../src/server/database-provisioning";
 
 /** The intended Aiven service-administrator identity (constant `avnadmin`). */
@@ -221,16 +223,23 @@ async function rewrapInherit(): Promise<boolean> {
 
 /**
  * Grants the non-superuser provisioning identity the ADMIN OPTION membership
- * on the four SQL-managed group roles.
+ * on the four SQL-managed group roles plus the two anchor-submission roles.
  *
  * The group roles are cluster-wide fixtures that already exist (created by
  * earlier provisioning), so a fresh database does NOT recreate them and the
  * provisioning identity receives no automatic ADMIN OPTION rows. Phase 1's
- * `alter-role:*` steps and the admin-membership verification require the
- * explicit rows, exactly as the Aiven control plane supplies them.
+ * `alter-role:*` / `membership:anchor-*` steps and the admin-membership
+ * verification require the explicit rows, exactly as the Aiven control plane
+ * supplies them.
  */
+const ADMIN_OPTION_ROLES = [
+  ...SQL_MANAGED_GROUP_ROLES,
+  ANCHOR_TRANSITION_ROLE,
+  ANCHOR_OPERATOR_ROLE,
+] as const;
+
 async function grantGroupRoleAdmin(adminRole: string): Promise<void> {
-  for (const role of SQL_MANAGED_GROUP_ROLES) {
+  for (const role of ADMIN_OPTION_ROLES) {
     await bootstrap!
       .query(`GRANT ${role} TO ${adminRole} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
       .catch(() => {});
@@ -238,7 +247,7 @@ async function grantGroupRoleAdmin(adminRole: string): Promise<void> {
 }
 
 async function revokeGroupRoleAdmin(adminRole: string): Promise<void> {
-  for (const role of SQL_MANAGED_GROUP_ROLES) {
+  for (const role of ADMIN_OPTION_ROLES) {
     await bootstrap!.query(`REVOKE ${role} FROM ${adminRole} CASCADE`).catch(() => {});
   }
 }

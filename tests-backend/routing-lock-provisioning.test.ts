@@ -205,6 +205,7 @@ describe("routing lock migration and provisioning", {
           "014_planned_intent_expiry",
           "015_webhook_provider_payment_id",
           "016_adjustment_observation_ordering",
+          "017_anchor_submission_recovery",
         ]);
 
         // Both lock functions exist with the approved security properties.

@@ -28,6 +28,10 @@ import { adminRead, adminWrite, type AdminPool } from "./admin-database";
 export const FIXTURE_TABLES = [
   "idempotency",
   "payment_events",
+  // `anchor_artifact_clearance` (migration 017) references `evidence_outbox`,
+  // so it must be truncated together with it — a single TRUNCATE statement
+  // satisfies the foreign key.
+  "anchor_artifact_clearance",
   "evidence_outbox",
   "route_decision_evidence",
   "settlements",

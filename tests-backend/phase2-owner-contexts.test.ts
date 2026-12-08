@@ -49,6 +49,8 @@ import {
   ROUTING_LOCK_SEARCH_PATH,
   DEK_WRAPPING_SEARCH_PATH,
   SQL_MANAGED_GROUP_ROLES,
+  ANCHOR_TRANSITION_ROLE,
+  ANCHOR_OPERATOR_ROLE,
   provisionDatabasePhase1,
   provisionDatabasePhase2,
   type ProvisioningReport,
@@ -188,7 +190,13 @@ before(async () => {
       `CREATE ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
     );
   }
-  for (const role of SQL_MANAGED_GROUP_ROLES) {
+  // The anchor-submission roles need the same ADMIN OPTION rows: Phase 1's
+  // `alter-role:*` and `membership:anchor-*` steps run as this identity.
+  for (const role of [
+    ...SQL_MANAGED_GROUP_ROLES,
+    ANCHOR_TRANSITION_ROLE,
+    ANCHOR_OPERATOR_ROLE,
+  ]) {
     await bootstrap
       .query(
         `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
@@ -472,6 +480,8 @@ after(async () => {
       APP_ROLE,
       ROUTING_LOCK_ROLE,
       DEK_REWRAP_ROLE,
+      ANCHOR_TRANSITION_ROLE,
+      ANCHOR_OPERATOR_ROLE,
     ];
     const groupMemberships = await restorePool.query(
       `SELECT am.roleid::regrole::text AS role,
@@ -493,6 +503,8 @@ after(async () => {
       `${OWNER_ROLE}:${MIGRATOR_ROLE}`,
       `${APP_ROLE}:${APP_LOGIN_ROLE}`,
       `${ROUTING_LOCK_ROLE}:${OWNER_ROLE}`,
+      `${ANCHOR_TRANSITION_ROLE}:${OWNER_ROLE}`,
+      `${ANCHOR_OPERATOR_ROLE}:${OWNER_ROLE}`,
     ];
     const actualMemberships = (
       groupMemberships.rows as {

@@ -186,11 +186,30 @@ async function seedOutbox(): Promise<Seeded> {
 /**
  * Priming `submitted` is administrative: the application holds no `UPDATE` on
  * `evidence_outbox` at all, so this state is unreachable for it by privilege.
+ *
+ * Migration 017's `enforce_evidence_outbox_transition` trigger requires the
+ * four artifact columns to move all-or-nothing, so the prime sets the
+ * complete artifact set (nonce, calldata hash, transaction hash, signed
+ * transaction) rather than the transaction hash alone. The confirmation
+ * path only ever compares `transaction_hash`; the other three columns
+ * satisfy the lifecycle invariant.
  */
 async function markSubmitted(outboxId: string) {
   await fixtures(
-    "UPDATE evidence_outbox SET submission_state='submitted', transaction_hash=$2, submitted_at=now() WHERE id=$1",
-    [outboxId, Buffer.from(TX_HASH.slice(2), "hex")],
+    `UPDATE evidence_outbox
+        SET submission_state='submitted',
+            transaction_nonce=1,
+            calldata_hash=$3,
+            transaction_hash=$2,
+            signed_transaction=$4,
+            submitted_at=now()
+      WHERE id=$1`,
+    [
+      outboxId,
+      Buffer.from(TX_HASH.slice(2), "hex"),
+      Buffer.from("ab".repeat(32), "hex"),
+      Buffer.from("deadbeef".repeat(4), "hex"),
+    ],
   );
 }
 

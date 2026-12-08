@@ -23,6 +23,7 @@ async function main() {
     );
     const tables = [
       "idempotency",
+      "anchor_artifact_clearance",
       "payment_events",
       "evidence_outbox",
       "route_decision_evidence",

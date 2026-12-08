@@ -102,6 +102,183 @@ export const DEK_REWRAP_ROLE = "ponte_dek_rewrap";
 export const REWRAP_OPERATOR_ROLE = "ponte_rewrap_operator";
 
 /**
+ * The two PR-A anchor-submission roles (migration 017).
+ *
+ * - `ponte_anchor_transition` is the NOLOGIN, restricted function-owner role
+ *   that owns the eight migration-017 functions (the seven SECURITY DEFINER
+ *   operator functions plus the invoker-mode fingerprint helper). It holds
+ *   exactly the approval-table column privileges the definer functions need
+ *   (six-column SELECT, fourteen-column INSERT, `consumed_at`-only UPDATE),
+ *   granted by Phase 2. `ponte_owner` is a member WITH INHERIT FALSE, SET
+ *   TRUE — the migration-008 pattern — so the ownership transfer in
+ *   migration 017 can run as `ponte_owner`, and so tests may assume the
+ *   role. It is a leaf with no parent memberships.
+ *
+ * - `ponte_anchor_operator` is the LOGIN NOINHERIT least-privilege operator
+ *   identity for the future PR-B CLI. It holds EXECUTE on exactly the six
+ *   operator transition functions, SELECT on the approved evidence/outbox
+ *   column projections, and NOTHING on `anchor_artifact_clearance` — no
+ *   approval-table privileges at all, and no destructive-EXECUTE on
+ *   `ponte_clear_anchor_artifacts`. It is a leaf with no parent
+ *   memberships; its members are `ponte_owner` (SET-only, for test
+ *   assumption) and the creating administrator's automatic ADMIN OPTION.
+ */
+export const ANCHOR_TRANSITION_ROLE = "ponte_anchor_transition";
+export const ANCHOR_OPERATOR_ROLE = "ponte_anchor_operator";
+
+/** The pinned search_path every migration-017 function carries. */
+export const ANCHOR_SEARCH_PATH = "search_path=pg_catalog, public, pg_temp";
+
+/** The artifact-clearance approval table (migration 017). */
+export const ANCHOR_CLEARANCE_TABLE = "anchor_artifact_clearance";
+
+/**
+ * The six SECURITY DEFINER operator functions with their exact identity
+ * arguments. Phase 2 grants EXECUTE on exactly these six to
+ * `ponte_anchor_operator` — the seventh function
+ * (`ponte_clear_anchor_artifacts`) is owner-only by design and is NOT in
+ * this list. Return types are `void` except the two claim functions, whose
+ * `TABLE(...)` results are asserted separately (the identity arguments are
+ * the load-bearing signature check here).
+ */
+export const ANCHOR_OPERATOR_FUNCTIONS = [
+  {
+    name: "ponte_claim_anchor_attempt",
+    // No force parameter: pending rows claim immediately, retryable rows
+    // claim only when due — the due-time restriction has no bypass.
+    args: "p_outbox_id uuid, p_evidence_public_id bytea, p_claimed_by text",
+    result:
+      "TABLE(submission_state text, attempt_count integer, lease_token uuid, lease_owner text, lease_expires_at timestamp with time zone, transaction_nonce numeric, calldata_hash bytea, transaction_hash bytea, signed_transaction bytea)",
+  },
+  {
+    name: "ponte_record_anchor_signed",
+    args: "p_outbox_id uuid, p_evidence_public_id bytea, p_lease_token uuid, p_claimed_by text, p_transaction_nonce numeric, p_calldata_hash bytea, p_transaction_hash bytea, p_signed_transaction bytea",
+    result: "void",
+  },
+  {
+    name: "ponte_mark_anchor_submitted",
+    args: "p_outbox_id uuid, p_evidence_public_id bytea, p_lease_token uuid, p_claimed_by text, p_transaction_hash bytea, p_commitment_hash bytea",
+    result: "void",
+  },
+  {
+    name: "ponte_record_anchor_failure",
+    args: "p_outbox_id uuid, p_evidence_public_id bytea, p_lease_token uuid, p_claimed_by text, p_class text, p_note text, p_next_state text, p_next_attempt_at timestamp with time zone",
+    result: "void",
+  },
+  {
+    name: "ponte_claim_anchor_reconcile",
+    args: "p_outbox_id uuid, p_evidence_public_id bytea, p_claimed_by text, p_force boolean",
+    result:
+      "TABLE(submission_state text, attempt_count integer, lease_token uuid, lease_owner text, lease_expires_at timestamp with time zone, transaction_hash bytea, artifact_status text)",
+  },
+  {
+    name: "ponte_record_anchor_reconcile_result",
+    args: "p_outbox_id uuid, p_evidence_public_id bytea, p_result text, p_finality_standard text, p_observed_hash bytea, p_failure_class text, p_failure_note text, p_lease_token uuid, p_claimed_by text",
+    result: "void",
+  },
+] as const;
+
+/** The owner-only destructive function; EXECUTE granted to `ponte_owner` only. */
+export const ANCHOR_CLEAR_FUNCTION = {
+  name: "ponte_clear_anchor_artifacts",
+  args: "p_outbox_id uuid, p_evidence_public_id bytea, p_transaction_hash bytea, p_registry_address bytea, p_artifact_path text, p_git_commit_sha text, p_git_blob_sha text, p_git_remote_ref text, p_remote_verified_at timestamp with time zone, p_clearance_note text",
+  result: "void",
+} as const;
+
+/** The invoker-mode SHA-256 fingerprint helper (not SECURITY DEFINER). */
+export const ANCHOR_FINGERPRINT_FUNCTION = {
+  name: "ponte_anchor_artifact_fingerprint",
+  args: "p_outbox_id uuid, p_evidence_public_id bytea, p_chain_id numeric, p_registry_address bytea, p_transaction_nonce text, p_calldata_hash bytea, p_transaction_hash bytea, p_signed_transaction bytea",
+  result: "bytea",
+} as const;
+
+/**
+ * Strips parameter names from an identity-argument list.
+ *
+ * `GRANT` / `ALTER FUNCTION` accept named parameters, but `to_regprocedure`
+ * and the text form of `has_function_privilege` parse a bare type list —
+ * `f(p_outbox_id uuid)` raises 42601. Every catalogue probe of an anchor
+ * function signature goes through this helper.
+ */
+export function identityTypesOnly(args: string): string {
+  return args
+    .split(",")
+    .map((part) => part.trim().replace(/^\w+\s+/, ""))
+    .join(", ");
+}
+
+/** Every function migration 017 transfers to `ponte_anchor_transition`. */
+export const ANCHOR_FUNCTIONS: readonly {
+  name: string;
+  args: string;
+  result: string;
+}[] = [
+  ...ANCHOR_OPERATOR_FUNCTIONS,
+  ANCHOR_CLEAR_FUNCTION,
+  ANCHOR_FINGERPRINT_FUNCTION,
+];
+
+/** The six columns the transition role may SELECT from the approval table. */
+export const ANCHOR_CLEARANCE_SELECT_COLUMNS = [
+  "id",
+  "outbox_id",
+  "artifact_fingerprint",
+  "transaction_hash",
+  "approved_at",
+  "consumed_at",
+] as const;
+
+/** The fourteen columns the transition role may INSERT on the approval table. */
+export const ANCHOR_CLEARANCE_INSERT_COLUMNS = [
+  "outbox_id",
+  "evidence_public_id",
+  "chain_id",
+  "registry_address",
+  "transaction_hash",
+  "artifact_fingerprint",
+  "artifact_path",
+  "git_commit_sha",
+  "git_blob_sha",
+  "git_remote_ref",
+  "remote_verified_at",
+  "clearance_note",
+  "approved_by",
+  "approved_at",
+] as const;
+
+/** The eight evidence columns the operator may SELECT. */
+export const ANCHOR_OPERATOR_EVIDENCE_COLUMNS = [
+  "id",
+  "public_evidence_id",
+  "chain_id",
+  "registry_address",
+  "sequence",
+  "evidence_kind",
+  "previous_payload_hash",
+  "payload_hash",
+] as const;
+
+/** The sixteen outbox columns the operator may SELECT. */
+export const ANCHOR_OPERATOR_OUTBOX_COLUMNS = [
+  "id",
+  "evidence_record_id",
+  "submission_state",
+  "attempt_count",
+  "next_attempt_at",
+  "lease_token",
+  "lease_owner",
+  "lease_acquired_at",
+  "lease_expires_at",
+  "transaction_nonce",
+  "calldata_hash",
+  "transaction_hash",
+  "signed_transaction",
+  "submitted_at",
+  "last_failure_class",
+  "last_failure_at",
+] as const;
+
+/**
  * The trusted Aiven service-administrator role that the Aiven provider
  * control plane grants an ADMIN OPTION membership on every service user it
  * creates. This is an **observed Aiven membership pattern**, confirmed on
@@ -312,6 +489,14 @@ export const TRIGGER_FUNCTIONS = [
   "deny_external_identity_remap()",
   "deny_dek_wrapping_revision_mutation()",
   "deny_webhook_payload_mutation()",
+  // Migration 017: invoker-mode, owner-owned transition trigger. Unlike the
+  // other entries its body CALLS `ponte_anchor_artifact_fingerprint`, so that
+  // helper keeps EXECUTE for `ponte_owner` and `ponte_anchor_transition`
+  // (granted by Phase 2) — PUBLIC still never receives it.
+  "enforce_evidence_outbox_transition()",
+  // Migration 017: the irreversible-consumption guard on the approval table —
+  // also invoker-mode and owner-owned; its body only compares NEW/OLD.
+  "enforce_anchor_artifact_clearance_immutable()",
 ] as const;
 
 /**
@@ -390,6 +575,12 @@ export const EXPECTED_TABLES = [
   // Phase 3A.1: updatable-column tables are not auto-included above.
   "payment_intents",
   "provider_webhook_events",
+  // PR-A (migration 017): the artifact-clearance approval table. It lives in
+  // APPEND_ONLY-like territory — no runtime role ever receives DELETE — but it
+  // is not in APPEND_ONLY_TABLES because the transition role's grants are
+  // column-specific (six SELECT / fourteen INSERT / consumed_at UPDATE), not
+  // the blanket append-only projection.
+  "anchor_artifact_clearance",
 ] as const;
 
 /**
@@ -1025,6 +1216,22 @@ END $$;`,
       `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`,
     ),
   );
+  // PR-A: the two anchor-submission roles. The transition role mirrors the
+  // routing-lock NOLOGIN owner template; the operator is the first
+  // SQL-created LOGIN identity and carries NOINHERIT at creation so no
+  // membership it later acquires can flow privileges into it by inheritance.
+  steps.push(
+    createRoleStatement(
+      ANCHOR_TRANSITION_ROLE,
+      `NOLOGIN ${ROLE_HARDENING_ATTRIBUTES}`,
+    ),
+  );
+  steps.push(
+    createRoleStatement(
+      ANCHOR_OPERATOR_ROLE,
+      `LOGIN NOINHERIT ${ROLE_HARDENING_ATTRIBUTES}`,
+    ),
+  );
 
   // (3b) Correct existing SQL-managed group-role attributes. The ALTER ROLE
   //      includes the attributes the Aiven-like CREATEROLE+CREATEDB+REPLICATION
@@ -1043,6 +1250,17 @@ END $$;`,
   steps.push({
     id: "alter-role:app",
     sql: `ALTER ROLE ${APP_ROLE} NOLOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION;`,
+  });
+  // PR-A: the anchor-submission roles get the same attribute correction.
+  // `LOGIN` on the operator is part of the approved identity (it is the
+  // PR-B CLI login), so it is restated here rather than stripped.
+  steps.push({
+    id: "alter-role:anchor-transition",
+    sql: `ALTER ROLE ${ANCHOR_TRANSITION_ROLE} NOLOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION;`,
+  });
+  steps.push({
+    id: "alter-role:anchor-operator",
+    sql: `ALTER ROLE ${ANCHOR_OPERATOR_ROLE} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION;`,
   });
 
   // (3c) Read-only verification of NOSUPERUSER and NOBYPASSRLS for the two
@@ -1140,6 +1358,101 @@ DO $$ BEGIN
     ) THEN
       RAISE EXCEPTION
         'ponte_dek_rewrap must be a leaf role with no parent memberships; reconcile the role manually';
+    END IF;
+  END IF;
+END $$;`,
+  });
+
+  // (3e2) PR-A: existing-role reconciliation for `ponte_anchor_transition`.
+  //       Same fail-explicit pattern as `ponte_routing_lock`: dangerous
+  //       attributes, unexpected members (only `ponte_owner` and the
+  //       creating administrator's automatic ADMIN OPTION), and no parent
+  //       memberships.
+  steps.push({
+    id: "reconcile-role:anchor-transition",
+    sql: `
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ANCHOR_TRANSITION_ROLE}') THEN
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_TRANSITION_ROLE}'
+        AND (r.rolcanlogin OR r.rolsuper OR r.rolcreatedb
+             OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_transition exists with dangerous attributes (LOGIN/superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.roleid = '${ANCHOR_TRANSITION_ROLE}'::regrole
+        AND am.member <> '${OWNER_ROLE}'::regrole
+        AND am.member <> current_user::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_transition has unexpected members; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.member = '${ANCHOR_TRANSITION_ROLE}'::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_transition must be a leaf role with no parent memberships; reconcile the role manually';
+    END IF;
+  END IF;
+END $$;`,
+  });
+
+  // (3e3) PR-A: existing-role reconciliation for `ponte_anchor_operator`.
+  //       NOINHERIT and LOGIN are load-bearing for a LOGIN operator: without
+  //       NOINHERIT the operator would inherit the privileges of any parent
+  //       role it is (incorrectly) granted membership in. Membership policy:
+  //       only `ponte_owner` (permanent, SET-only) and the creating
+  //       administrator's automatic ADMIN OPTION; leaf in both directions.
+  steps.push({
+    id: "reconcile-role:anchor-operator",
+    sql: `
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${ANCHOR_OPERATOR_ROLE}') THEN
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_OPERATOR_ROLE}'
+        AND (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
+             OR r.rolreplication OR r.rolbypassrls)
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_operator exists with dangerous attributes (superuser/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS); reconcile the role manually';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_OPERATOR_ROLE}'
+        AND r.rolcanlogin
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_operator must be a LOGIN role; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_roles r
+      WHERE r.rolname = '${ANCHOR_OPERATOR_ROLE}'
+        AND r.rolinherit
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_operator exists with INHERIT enabled; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.roleid = '${ANCHOR_OPERATOR_ROLE}'::regrole
+        AND am.member <> '${OWNER_ROLE}'::regrole
+        AND am.member <> current_user::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_operator has unexpected members; reconcile the role manually';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_auth_members am
+      WHERE am.member = '${ANCHOR_OPERATOR_ROLE}'::regrole
+    ) THEN
+      RAISE EXCEPTION
+        'ponte_anchor_operator must be a leaf role with no parent memberships; reconcile the role manually';
     END IF;
   END IF;
 END $$;`,
@@ -1353,6 +1666,22 @@ END $$;`,
     id: "membership:routing-lock",
     sql: `GRANT ${ROUTING_LOCK_ROLE} TO ${OWNER_ROLE} WITH INHERIT FALSE, SET TRUE;`,
   });
+  // PR-A: the migration-008-style memberships. `ponte_owner` must be a
+  // member of `ponte_anchor_transition` (SET-only) BEFORE migration 017 runs
+  // — the `ALTER FUNCTION ... OWNER TO ponte_anchor_transition` transfer
+  // requires it. The operator membership is the same SET-only shape so the
+  // owner identity (and the test suite, via `ponte_migrator` → `ponte_owner`)
+  // may assume the operator without any privilege flowing the other way:
+  // INHERIT FALSE keeps the operator's EXECUTE grants out of `ponte_owner`,
+  // and the operator remains a leaf with no parent memberships.
+  steps.push({
+    id: "membership:anchor-transition",
+    sql: `GRANT ${ANCHOR_TRANSITION_ROLE} TO ${OWNER_ROLE} WITH INHERIT FALSE, SET TRUE;`,
+  });
+  steps.push({
+    id: "membership:anchor-operator",
+    sql: `GRANT ${ANCHOR_OPERATOR_ROLE} TO ${OWNER_ROLE} WITH INHERIT FALSE, SET TRUE;`,
+  });
 
   // (5b) Read-only verification of provider-login membership relationships.
   //      After the grants above, verify the exact membership options for each
@@ -1443,12 +1772,24 @@ END $$;`,
     id: "database:grant-rewrap-operator",
     sql: `GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${REWRAP_OPERATOR_ROLE};`,
   });
+  steps.push({
+    id: "database:grant-anchor-operator",
+    sql: `GRANT CONNECT ON DATABASE ${quoteIdent(database)} TO ${ANCHOR_OPERATOR_ROLE};`,
+  });
 
   // (7) Owner schema privileges. `ponte_owner` owns the objects; it is NOLOGIN
   //     and reaches the database only through `ponte_migrator`.
   steps.push({
     id: "schema:owner",
     sql: `GRANT USAGE, CREATE ON SCHEMA ${PONTE_SCHEMA} TO ${OWNER_ROLE};`,
+  });
+  // (7c) PR-A: the anchor operator's schema reachability. USAGE only — CREATE
+  //      is never granted to the operator. Runs as the connecting
+  //      administrator (the database owner), the same context as
+  //      `schema:owner` above.
+  steps.push({
+    id: "schema:anchor-operator",
+    sql: `GRANT USAGE ON SCHEMA ${PONTE_SCHEMA} TO ${ANCHOR_OPERATOR_ROLE};`,
   });
 
   // (7b) Verify the schema grant is effective. A successful SQL response alone
@@ -1762,6 +2103,65 @@ END $$;`,
   ownerInner.push(
     `GRANT SELECT, INSERT ON ${PONTE_SCHEMA}.dek_wrapping_revision TO ${DEK_REWRAP_ROLE};`,
   );
+  // (12) PR-A: the anchor-artifact-clearance matrix and the operator's read
+  //      projections, all as the table owner. Drift is cleared first: no
+  //      application identity, operator, or provider-managed login ever holds
+  //      a privilege on the approval table, and the anchor operator's table
+  //      surface is SELECT-only on the two lifecycle tables (never INSERT,
+  //      UPDATE or DELETE, and nothing at all on the approval table).
+  //      `ponte_anchor_transition`'s approval-table grants (six SELECT /
+  //      fourteen INSERT / consumed_at UPDATE) and its evidence/outbox
+  //      lifecycle grants are re-asserted here as drift repair — the same
+  //      matrix migration 017 grants initially.
+  ownerInner.push(
+    `REVOKE ALL ON ${PONTE_SCHEMA}.${ANCHOR_CLEARANCE_TABLE} FROM ${app}, ${APP_LOGIN_ROLE}, ${ANCHOR_OPERATOR_ROLE}, ${REWRAP_OPERATOR_ROLE};`,
+  );
+  ownerInner.push(
+    `GRANT SELECT (${ANCHOR_CLEARANCE_SELECT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.${ANCHOR_CLEARANCE_TABLE} TO ${ANCHOR_TRANSITION_ROLE};`,
+  );
+  ownerInner.push(
+    `GRANT INSERT (${ANCHOR_CLEARANCE_INSERT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.${ANCHOR_CLEARANCE_TABLE} TO ${ANCHOR_TRANSITION_ROLE};`,
+  );
+  ownerInner.push(
+    `GRANT UPDATE (consumed_at) ON ${PONTE_SCHEMA}.${ANCHOR_CLEARANCE_TABLE} TO ${ANCHOR_TRANSITION_ROLE};`,
+  );
+  ownerInner.push(
+    `GRANT SELECT ON ${PONTE_SCHEMA}.evidence_outbox TO ${ANCHOR_TRANSITION_ROLE};`,
+  );
+  ownerInner.push(
+    `GRANT UPDATE (${[
+      "submission_state",
+      "attempt_count",
+      "next_attempt_at",
+      "lease_token",
+      "lease_owner",
+      "lease_acquired_at",
+      "lease_expires_at",
+      "transaction_nonce",
+      "calldata_hash",
+      "transaction_hash",
+      "signed_transaction",
+      "submitted_at",
+      "last_failure_class",
+      "last_failure_at",
+      "updated_at",
+    ].join(", ")}) ON ${PONTE_SCHEMA}.evidence_outbox TO ${ANCHOR_TRANSITION_ROLE};`,
+  );
+  ownerInner.push(
+    `GRANT SELECT ON ${PONTE_SCHEMA}.route_decision_evidence TO ${ANCHOR_TRANSITION_ROLE};`,
+  );
+  ownerInner.push(
+    `REVOKE ALL ON ${PONTE_SCHEMA}.route_decision_evidence FROM ${ANCHOR_OPERATOR_ROLE};`,
+  );
+  ownerInner.push(
+    `REVOKE ALL ON ${PONTE_SCHEMA}.evidence_outbox FROM ${ANCHOR_OPERATOR_ROLE};`,
+  );
+  ownerInner.push(
+    `GRANT SELECT (${ANCHOR_OPERATOR_EVIDENCE_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.route_decision_evidence TO ${ANCHOR_OPERATOR_ROLE};`,
+  );
+  ownerInner.push(
+    `GRANT SELECT (${ANCHOR_OPERATOR_OUTBOX_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.evidence_outbox TO ${ANCHOR_OPERATOR_ROLE};`,
+  );
 
   steps.push(
     ownerBlock(
@@ -1834,6 +2234,55 @@ END $$;`,
       DEK_REWRAP_ROLE,
       "dek-rewrap-context:function-grants",
       dekInner.join("\n"),
+    ),
+  );
+
+  // (2d) PR-A `ponte_anchor_transition` block: drift repair and the approved
+  //      EXECUTE matrix on the eight migration-017 functions. The transition
+  //      role owns all eight (migration 017's transfer), so both the drift
+  //      revokes and the grants run here:
+  //        * every application / provider / operator identity is revoked from
+  //          all eight first (drift clear — including any wrong grant of the
+  //          destructive function to the anchor operator),
+  //        * the six operator functions are granted to `ponte_anchor_operator`
+  //          — exactly six signatures, never the seventh,
+  //        * `ponte_clear_anchor_artifacts` is granted to `ponte_owner` ONLY
+  //          (the single destructive-EXECUTE grantee),
+  //        * the fingerprint helper is granted to `ponte_owner` (the
+  //          owner-owned trigger body calls it under the owner identity).
+  //      The transition role itself needs no grant: it owns all eight.
+  const anchorInner: string[] = [];
+  const anchorAllFunctions = [
+    ...ANCHOR_OPERATOR_FUNCTIONS,
+    ANCHOR_CLEAR_FUNCTION,
+    ANCHOR_FINGERPRINT_FUNCTION,
+  ];
+  for (const fn of anchorAllFunctions) {
+    anchorInner.push(
+      `REVOKE ALL ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) FROM PUBLIC;`,
+    );
+    for (const role of [app, APP_LOGIN_ROLE, REWRAP_OPERATOR_ROLE, ANCHOR_OPERATOR_ROLE]) {
+      anchorInner.push(
+        `REVOKE ALL ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) FROM ${role};`,
+      );
+    }
+  }
+  for (const fn of ANCHOR_OPERATOR_FUNCTIONS) {
+    anchorInner.push(
+      `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn.name}(${fn.args}) TO ${ANCHOR_OPERATOR_ROLE};`,
+    );
+  }
+  anchorInner.push(
+    `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${ANCHOR_CLEAR_FUNCTION.name}(${ANCHOR_CLEAR_FUNCTION.args}) TO ${OWNER_ROLE};`,
+  );
+  anchorInner.push(
+    `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${ANCHOR_FINGERPRINT_FUNCTION.name}(${ANCHOR_FINGERPRINT_FUNCTION.args}) TO ${OWNER_ROLE};`,
+  );
+  steps.push(
+    ownerBlock(
+      ANCHOR_TRANSITION_ROLE,
+      "anchor-transition-context:function-grants",
+      anchorInner.join("\n"),
     ),
   );
 
@@ -2413,6 +2862,367 @@ BEGIN
 END $$;`,
   });
 
+  // (13) PR-A: exact-signature, ownership, SECURITY DEFINER, ACL-matrix,
+  //      approval-grant, role-attribute, membership and reachability
+  //      verification for the migration-017 surface. Every grant above
+  //      assumes migration 017 created the objects with the approved shape;
+  //      this step proves it from the catalogue and fails explicitly on any
+  //      deviation — including a destructive EXECUTE granted to anyone other
+  //      than `ponte_owner`, an operator EXECUTE on the seventh function, an
+  //      approval-table privilege for a runtime identity, or a missing
+  //      reachability wall between the application and the anchor roles.
+  steps.push({
+    id: "verify:anchor-submission-acl-and-roles",
+    sql: `
+DO $$
+DECLARE
+  v_fingerprint oid;
+  v_trigger oid;
+  v_clear oid;
+  v_six oid[];
+  v_all oid[];
+  v_rec record;
+  v_col text;
+  v_role text;
+  v_priv text;
+  v_count int;
+  v_grantee text;
+  v_grantable boolean;
+  v_towner text;
+  v_tdef boolean;
+  v_tconfig text[];
+  v_expected_path text := '${ANCHOR_SEARCH_PATH}';
+  v_six_names text[] := ${arrayLiteral(ANCHOR_OPERATOR_FUNCTIONS.map((fn) => fn.name))};
+  v_six_types text[] := ${arrayLiteral(
+    ANCHOR_OPERATOR_FUNCTIONS.map((fn) => identityTypesOnly(fn.args)),
+  )};
+  v_clear_select text[] := ${arrayLiteral([...ANCHOR_CLEARANCE_SELECT_COLUMNS])};
+  v_clear_insert text[] := ${arrayLiteral([...ANCHOR_CLEARANCE_INSERT_COLUMNS])};
+  v_op_evidence text[] := ${arrayLiteral([...ANCHOR_OPERATOR_EVIDENCE_COLUMNS])};
+  v_op_outbox text[] := ${arrayLiteral([...ANCHOR_OPERATOR_OUTBOX_COLUMNS])};
+BEGIN
+  -- (A) Resolve every function by its EXACT signature.
+  SELECT to_regprocedure('${PONTE_SCHEMA}.${ANCHOR_FINGERPRINT_FUNCTION.name}(${identityTypesOnly(ANCHOR_FINGERPRINT_FUNCTION.args)})')::oid
+    INTO v_fingerprint;
+  SELECT to_regprocedure('${PONTE_SCHEMA}.enforce_evidence_outbox_transition()')::oid
+    INTO v_trigger;
+  SELECT to_regprocedure('${PONTE_SCHEMA}.${ANCHOR_CLEAR_FUNCTION.name}(${identityTypesOnly(ANCHOR_CLEAR_FUNCTION.args)})')::oid
+    INTO v_clear;
+  SELECT array_agg(to_regprocedure(
+           format('%I.%I(%s)', '${PONTE_SCHEMA}', fn.name, fn.types)
+         )::oid ORDER BY fn.name)
+    INTO v_six
+    FROM unnest(v_six_names::text[], v_six_types::text[])
+    AS fn(name, types);
+  IF v_fingerprint IS NULL OR v_trigger IS NULL OR v_clear IS NULL
+     OR v_six IS NULL OR array_position(v_six, NULL) IS NOT NULL THEN
+    RAISE EXCEPTION 'one or more migration 017 functions are missing or have the wrong signature';
+  END IF;
+  IF to_regrole('${ANCHOR_TRANSITION_ROLE}') IS NULL
+     OR to_regrole('${ANCHOR_OPERATOR_ROLE}') IS NULL THEN
+    RAISE EXCEPTION 'one or both anchor-submission roles are missing';
+  END IF;
+  v_all := v_six || ARRAY[v_fingerprint, v_clear, v_trigger];
+
+  -- (B) Ownership, SECURITY DEFINER mode and EXACT search_path pin on the
+  --      eight transferred functions.
+  FOR v_rec IN
+    SELECT p.oid, p.proname, p.proowner::regrole::text AS owner,
+           p.prosecdef, p.proconfig
+      FROM pg_proc p
+     WHERE p.oid = ANY(v_six || ARRAY[v_fingerprint, v_clear])
+  LOOP
+    IF v_rec.owner <> '${ANCHOR_TRANSITION_ROLE}' THEN
+      RAISE EXCEPTION 'migration 017 function % is owned by %, expected %',
+        v_rec.proname, v_rec.owner, '${ANCHOR_TRANSITION_ROLE}';
+    END IF;
+    IF v_rec.oid <> v_fingerprint AND NOT v_rec.prosecdef THEN
+      RAISE EXCEPTION 'migration 017 function % must be SECURITY DEFINER', v_rec.proname;
+    END IF;
+    IF v_rec.proconfig IS NULL
+       OR NOT (v_rec.proconfig = ARRAY[v_expected_path]::text[]) THEN
+      RAISE EXCEPTION 'migration 017 function % has an unexpected security configuration: %, expected exactly [%]',
+        v_rec.proname, v_rec.proconfig, v_expected_path;
+    END IF;
+  END LOOP;
+  IF (SELECT prosecdef FROM pg_proc WHERE oid = v_fingerprint) THEN
+    RAISE EXCEPTION 'the fingerprint helper must be invoker mode, not SECURITY DEFINER';
+  END IF;
+
+  -- The trigger function stays owned by ponte_owner, invoker-mode, pinned.
+  SELECT p.proowner::regrole::text, p.prosecdef, p.proconfig
+    INTO v_towner, v_tdef, v_tconfig
+    FROM pg_proc p WHERE p.oid = v_trigger;
+  IF v_towner <> '${OWNER_ROLE}' THEN
+    RAISE EXCEPTION 'enforce_evidence_outbox_transition must stay owned by ${OWNER_ROLE} (owner=%)', v_towner;
+  END IF;
+  IF v_tdef THEN
+    RAISE EXCEPTION 'enforce_evidence_outbox_transition must be invoker mode';
+  END IF;
+  IF v_tconfig IS NULL OR NOT (v_tconfig = ARRAY[v_expected_path]::text[]) THEN
+    RAISE EXCEPTION 'enforce_evidence_outbox_transition has an unexpected security configuration: %',
+      v_tconfig;
+  END IF;
+
+  -- (C) PUBLIC EXECUTE is off on all nine functions.
+  FOR v_rec IN SELECT oid, proname FROM pg_proc WHERE oid = ANY(v_all) LOOP
+    IF has_function_privilege('public', v_rec.oid, 'EXECUTE') THEN
+      RAISE EXCEPTION 'PUBLIC EXECUTE must be revoked on %', v_rec.proname;
+    END IF;
+  END LOOP;
+
+  -- (D) The EXECUTE matrix: operator on exactly the six; owner on the
+  --      destructive function and the fingerprint helper; nobody else.
+  FOR i IN 1..6 LOOP
+    IF NOT has_function_privilege('${ANCHOR_OPERATOR_ROLE}', v_six[i], 'EXECUTE') THEN
+      RAISE EXCEPTION 'ponte_anchor_operator must hold EXECUTE on operator function %', i;
+    END IF;
+  END LOOP;
+  IF has_function_privilege('${ANCHOR_OPERATOR_ROLE}', v_clear, 'EXECUTE')
+     OR has_function_privilege('${ANCHOR_OPERATOR_ROLE}', v_fingerprint, 'EXECUTE')
+     OR has_function_privilege('${ANCHOR_OPERATOR_ROLE}', v_trigger, 'EXECUTE') THEN
+    RAISE EXCEPTION 'ponte_anchor_operator must not hold EXECUTE on the destructive, fingerprint, or trigger function';
+  END IF;
+  IF NOT has_function_privilege('${OWNER_ROLE}', v_clear, 'EXECUTE')
+     OR NOT has_function_privilege('${OWNER_ROLE}', v_fingerprint, 'EXECUTE') THEN
+    RAISE EXCEPTION 'ponte_owner must hold EXECUTE on the destructive and fingerprint functions';
+  END IF;
+  FOR i IN 1..6 LOOP
+    IF has_function_privilege('${OWNER_ROLE}', v_six[i], 'EXECUTE') THEN
+      RAISE EXCEPTION 'ponte_owner must not hold direct EXECUTE on operator function % (assume the transition role instead)', i;
+    END IF;
+  END LOOP;
+  FOREACH v_role IN ARRAY ARRAY['${APP_ROLE}', '${APP_LOGIN_ROLE}', '${REWRAP_OPERATOR_ROLE}'] LOOP
+    FOR i IN 1..array_length(v_all, 1) LOOP
+      IF has_function_privilege(v_role, v_all[i], 'EXECUTE') THEN
+        RAISE EXCEPTION '% must not hold EXECUTE on any migration 017 function', v_role;
+      END IF;
+    END LOOP;
+  END LOOP;
+
+  -- (E) Exact ACL grantee sets (aclexplode, multiset-exact). After the
+  --      ownership transfer the catalogue carries a materialised owner entry
+  --      for ponte_anchor_transition (grantor = itself) plus exactly one
+  --      granted entry — ponte_owner for the destructive function and the
+  --      fingerprint helper, ponte_anchor_operator for each of the six.
+  --      Ownership itself is implicit in proowner; the ACL rows are the
+  --      explicit surface, and every one of them must be non-grantable.
+  SELECT count(*),
+         string_agg(a.grantee::regrole::text, ',' ORDER BY a.grantee::regrole::text),
+         bool_or(a.is_grantable)
+    INTO v_count, v_grantee, v_grantable
+    FROM pg_proc p,
+         LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+   WHERE p.oid = v_clear AND a.privilege_type = 'EXECUTE';
+  IF v_count <> 2
+     OR v_grantee <> '${ANCHOR_TRANSITION_ROLE},${OWNER_ROLE}'
+     OR v_grantable THEN
+    RAISE EXCEPTION 'ponte_clear_anchor_artifacts EXECUTE ACL must be exactly the transition owner entry plus one non-grantable ${OWNER_ROLE} grant (count=%, grantees=%, any_grantable=%)',
+      v_count, v_grantee, v_grantable;
+  END IF;
+  FOR i IN 1..6 LOOP
+    SELECT count(*),
+           string_agg(a.grantee::regrole::text, ',' ORDER BY a.grantee::regrole::text),
+           bool_or(a.is_grantable)
+      INTO v_count, v_grantee, v_grantable
+      FROM pg_proc p,
+           LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+     WHERE p.oid = v_six[i] AND a.privilege_type = 'EXECUTE';
+    IF v_count <> 2
+       OR v_grantee <> '${ANCHOR_OPERATOR_ROLE},${ANCHOR_TRANSITION_ROLE}'
+       OR v_grantable THEN
+      RAISE EXCEPTION 'operator function % EXECUTE ACL must be exactly the transition owner entry plus one non-grantable ${ANCHOR_OPERATOR_ROLE} grant (count=%, grantees=%, any_grantable=%)',
+        i, v_count, v_grantee, v_grantable;
+    END IF;
+  END LOOP;
+  SELECT count(*),
+         string_agg(a.grantee::regrole::text, ',' ORDER BY a.grantee::regrole::text),
+         bool_or(a.is_grantable)
+    INTO v_count, v_grantee, v_grantable
+    FROM pg_proc p,
+         LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+   WHERE p.oid = v_fingerprint AND a.privilege_type = 'EXECUTE';
+  IF v_count <> 2
+     OR v_grantee <> '${ANCHOR_TRANSITION_ROLE},${OWNER_ROLE}'
+     OR v_grantable THEN
+    RAISE EXCEPTION 'fingerprint helper EXECUTE ACL must be exactly the transition owner entry plus one non-grantable ${OWNER_ROLE} grant (count=%, grantees=%, any_grantable=%)',
+      v_count, v_grantee, v_grantable;
+  END IF;
+
+  -- (F) The approval-table matrix: transition six SELECT / fourteen INSERT /
+  --      consumed_at-only UPDATE, no DELETE; zero privileges for every
+  --      runtime identity (app, app-login, both operators).
+  FOREACH v_col IN ARRAY v_clear_select LOOP
+    IF NOT has_column_privilege('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CLEARANCE_TABLE}', v_col, 'SELECT') THEN
+      RAISE EXCEPTION 'ponte_anchor_transition must hold SELECT on %.%', '${ANCHOR_CLEARANCE_TABLE}', v_col;
+    END IF;
+  END LOOP;
+  FOREACH v_col IN ARRAY v_clear_insert LOOP
+    IF NOT has_column_privilege('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CLEARANCE_TABLE}', v_col, 'INSERT') THEN
+      RAISE EXCEPTION 'ponte_anchor_transition must hold INSERT on %.%', '${ANCHOR_CLEARANCE_TABLE}', v_col;
+    END IF;
+  END LOOP;
+  IF NOT has_column_privilege('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CLEARANCE_TABLE}', 'consumed_at', 'UPDATE') THEN
+    RAISE EXCEPTION 'ponte_anchor_transition must hold UPDATE (consumed_at) on the approval table';
+  END IF;
+  IF has_column_privilege('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CLEARANCE_TABLE}', 'clearance_note', 'UPDATE')
+     OR has_column_privilege('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CLEARANCE_TABLE}', 'approved_by', 'UPDATE') THEN
+    RAISE EXCEPTION 'ponte_anchor_transition must hold UPDATE on consumed_at ONLY';
+  END IF;
+  IF has_table_privilege('${ANCHOR_TRANSITION_ROLE}', '${ANCHOR_CLEARANCE_TABLE}', 'DELETE') THEN
+    RAISE EXCEPTION 'ponte_anchor_transition must not hold DELETE on the approval table';
+  END IF;
+  FOREACH v_role IN ARRAY ARRAY['${APP_ROLE}', '${APP_LOGIN_ROLE}', '${ANCHOR_OPERATOR_ROLE}', '${REWRAP_OPERATOR_ROLE}'] LOOP
+    FOREACH v_priv IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'] LOOP
+      IF has_table_privilege(v_role, '${ANCHOR_CLEARANCE_TABLE}', v_priv) THEN
+        RAISE EXCEPTION '% must not hold % on the approval table', v_role, v_priv;
+      END IF;
+    END LOOP;
+  END LOOP;
+
+  -- (G) The operator's lifecycle-table surface: SELECT-only projections on
+  --      evidence and outbox; never INSERT/UPDATE/DELETE on either.
+  FOREACH v_col IN ARRAY v_op_evidence LOOP
+    IF NOT has_column_privilege('${ANCHOR_OPERATOR_ROLE}', 'route_decision_evidence', v_col, 'SELECT') THEN
+      RAISE EXCEPTION 'ponte_anchor_operator must hold SELECT on route_decision_evidence.%', v_col;
+    END IF;
+  END LOOP;
+  FOREACH v_col IN ARRAY v_op_outbox LOOP
+    IF NOT has_column_privilege('${ANCHOR_OPERATOR_ROLE}', 'evidence_outbox', v_col, 'SELECT') THEN
+      RAISE EXCEPTION 'ponte_anchor_operator must hold SELECT on evidence_outbox.%', v_col;
+    END IF;
+  END LOOP;
+  FOREACH v_priv IN ARRAY ARRAY['INSERT', 'UPDATE', 'DELETE'] LOOP
+    IF has_table_privilege('${ANCHOR_OPERATOR_ROLE}', 'route_decision_evidence', v_priv)
+       OR has_table_privilege('${ANCHOR_OPERATOR_ROLE}', 'evidence_outbox', v_priv) THEN
+      RAISE EXCEPTION 'ponte_anchor_operator must not hold % on the lifecycle tables', v_priv;
+    END IF;
+  END LOOP;
+
+  -- (H) The transition role's lifecycle surface: full-row read + the
+  --      lifecycle UPDATE columns; never the trusted-confirmation columns,
+  --      never DELETE, never writes on the evidence table.
+  IF NOT has_table_privilege('${ANCHOR_TRANSITION_ROLE}', 'evidence_outbox', 'SELECT')
+     OR NOT has_table_privilege('${ANCHOR_TRANSITION_ROLE}', 'route_decision_evidence', 'SELECT') THEN
+    RAISE EXCEPTION 'ponte_anchor_transition must hold SELECT on both lifecycle tables';
+  END IF;
+  IF NOT has_column_privilege('${ANCHOR_TRANSITION_ROLE}', 'evidence_outbox', 'submission_state', 'UPDATE')
+     OR NOT has_column_privilege('${ANCHOR_TRANSITION_ROLE}', 'evidence_outbox', 'signed_transaction', 'UPDATE')
+     OR NOT has_column_privilege('${ANCHOR_TRANSITION_ROLE}', 'evidence_outbox', 'updated_at', 'UPDATE') THEN
+    RAISE EXCEPTION 'ponte_anchor_transition must hold the lifecycle UPDATE columns on evidence_outbox';
+  END IF;
+  IF has_column_privilege('${ANCHOR_TRANSITION_ROLE}', 'evidence_outbox', 'confirmed_at', 'UPDATE')
+     OR has_column_privilege('${ANCHOR_TRANSITION_ROLE}', 'evidence_outbox', 'confirmed_block_number', 'UPDATE')
+     OR has_column_privilege('${ANCHOR_TRANSITION_ROLE}', 'evidence_outbox', 'attestor_address', 'UPDATE') THEN
+    RAISE EXCEPTION 'ponte_anchor_transition must not hold UPDATE on the trusted-confirmation columns';
+  END IF;
+  IF has_table_privilege('${ANCHOR_TRANSITION_ROLE}', 'evidence_outbox', 'DELETE')
+     OR has_table_privilege('${ANCHOR_TRANSITION_ROLE}', 'route_decision_evidence', 'UPDATE')
+     OR has_table_privilege('${ANCHOR_TRANSITION_ROLE}', 'route_decision_evidence', 'INSERT')
+     OR has_table_privilege('${ANCHOR_TRANSITION_ROLE}', 'route_decision_evidence', 'DELETE') THEN
+    RAISE EXCEPTION 'ponte_anchor_transition holds a forbidden privilege on the lifecycle tables';
+  END IF;
+
+  -- (I) Role attributes, read back from the catalogue.
+  IF EXISTS (
+    SELECT 1 FROM pg_roles
+     WHERE rolname = '${ANCHOR_OPERATOR_ROLE}'
+       AND (rolinherit OR NOT rolcanlogin OR rolsuper OR rolcreatedb
+            OR rolcreaterole OR rolreplication OR rolbypassrls)
+  ) THEN
+    RAISE EXCEPTION 'ponte_anchor_operator must be LOGIN NOINHERIT with no dangerous attributes';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_roles
+     WHERE rolname = '${ANCHOR_TRANSITION_ROLE}'
+       AND (rolcanlogin OR rolinherit OR rolsuper OR rolcreatedb
+            OR rolcreaterole OR rolreplication OR rolbypassrls)
+  ) THEN
+    RAISE EXCEPTION 'ponte_anchor_transition must be NOLOGIN NOINHERIT with no dangerous attributes';
+  END IF;
+
+  -- (J) Memberships, both directions, options asserted EXACTLY — the
+  --      migration-008 routing-lock pattern: ponte_owner is the only
+  --      permanent member (INHERIT FALSE, SET TRUE, ADMIN FALSE); the
+  --      creating administrator's automatic ADMIN OPTION row is allowed in
+  --      the same shape the routing-lock verify accepts; both roles are
+  --      leaves.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE roleid = '${ANCHOR_TRANSITION_ROLE}'::regrole
+       AND member = '${OWNER_ROLE}'::regrole
+       AND inherit_option = FALSE
+       AND set_option = TRUE
+       AND admin_option = FALSE
+  ) THEN
+    RAISE EXCEPTION 'ponte_owner membership of ponte_anchor_transition must be exactly INHERIT FALSE, SET TRUE, ADMIN FALSE';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE roleid = '${ANCHOR_OPERATOR_ROLE}'::regrole
+       AND member = '${OWNER_ROLE}'::regrole
+       AND inherit_option = FALSE
+       AND set_option = TRUE
+       AND admin_option = FALSE
+  ) THEN
+    RAISE EXCEPTION 'ponte_owner membership of ponte_anchor_operator must be exactly INHERIT FALSE, SET TRUE, ADMIN FALSE';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE roleid = '${ANCHOR_TRANSITION_ROLE}'::regrole
+       AND member <> '${OWNER_ROLE}'::regrole
+       AND member <> current_user::regrole
+  ) THEN
+    RAISE EXCEPTION 'ponte_anchor_transition has unexpected members';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE roleid = '${ANCHOR_OPERATOR_ROLE}'::regrole
+       AND member <> '${OWNER_ROLE}'::regrole
+       AND member <> current_user::regrole
+  ) THEN
+    RAISE EXCEPTION 'ponte_anchor_operator has unexpected members';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE roleid IN ('${ANCHOR_TRANSITION_ROLE}'::regrole, '${ANCHOR_OPERATOR_ROLE}'::regrole)
+       AND member = current_user::regrole
+       AND NOT (admin_option = TRUE AND inherit_option = FALSE AND set_option = FALSE)
+  ) THEN
+    RAISE EXCEPTION 'a non-ADMIN-OPTION membership for current_user survived Phase 2 on an anchor role';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members
+     WHERE member IN ('${ANCHOR_TRANSITION_ROLE}'::regrole, '${ANCHOR_OPERATOR_ROLE}'::regrole)
+  ) THEN
+    RAISE EXCEPTION 'the anchor-submission roles must be leaf roles with no parent memberships';
+  END IF;
+
+  -- (K) Reachability: neither application identity may inherit from or
+  --      SET ROLE into either anchor role.
+  -- pg_has_role modes are USAGE / SET / MEMBER: USAGE covers privilege
+  -- reachability (inherit or set), SET covers assume-the-role reachability.
+  IF pg_has_role('${APP_ROLE}', '${ANCHOR_OPERATOR_ROLE}', 'SET')
+     OR pg_has_role('${APP_ROLE}', '${ANCHOR_TRANSITION_ROLE}', 'SET')
+     OR pg_has_role('${APP_ROLE}', '${ANCHOR_OPERATOR_ROLE}', 'USAGE')
+     OR pg_has_role('${APP_ROLE}', '${ANCHOR_TRANSITION_ROLE}', 'USAGE')
+     OR pg_has_role('${APP_LOGIN_ROLE}', '${ANCHOR_OPERATOR_ROLE}', 'SET')
+     OR pg_has_role('${APP_LOGIN_ROLE}', '${ANCHOR_TRANSITION_ROLE}', 'SET')
+     OR pg_has_role('${APP_LOGIN_ROLE}', '${ANCHOR_OPERATOR_ROLE}', 'USAGE')
+     OR pg_has_role('${APP_LOGIN_ROLE}', '${ANCHOR_TRANSITION_ROLE}', 'USAGE') THEN
+    RAISE EXCEPTION 'an anchor-submission role is reachable from the application identities';
+  END IF;
+
+  -- (L) The operator's schema reachability: USAGE only, never CREATE.
+  IF NOT has_schema_privilege('${ANCHOR_OPERATOR_ROLE}', '${PONTE_SCHEMA}', 'USAGE') THEN
+    RAISE EXCEPTION 'ponte_anchor_operator must have USAGE on schema ${PONTE_SCHEMA}';
+  END IF;
+  IF has_schema_privilege('${ANCHOR_OPERATOR_ROLE}', '${PONTE_SCHEMA}', 'CREATE') THEN
+    RAISE EXCEPTION 'ponte_anchor_operator must not have CREATE on schema ${PONTE_SCHEMA}';
+  END IF;
+END $$;`,
+  });
+
   // `database` is unused in Phase 2 but kept in the signature so both phases
   // share one options type.
   void database;
@@ -2515,6 +3325,36 @@ export async function verifyExpectedObjects(client: {
     const found = dekWrappingFunctions.find(
       (row) => row.proname === expected.name,
     );
+    if (
+      !found ||
+      found.args !== expected.args ||
+      found.result !== expected.result
+    ) {
+      missingFunctions.push(
+        `${expected.name}(${expected.args}) returns ${expected.result}`,
+      );
+    }
+  }
+
+  // PR-A: the eight migration-017 functions are matched by exact signature
+  // (identity arguments and return type), on the same principle as the lock
+  // and DEK functions above. The trigger function is covered by the
+  // TRIGGER_FUNCTIONS name check at the top of this function.
+  const anchorFunctions = (
+    (await client.query(
+      `SELECT p.proname,
+              pg_get_function_identity_arguments(p.oid) AS args,
+              pg_get_function_result(p.oid) AS result
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = '${PONTE_SCHEMA}'
+          AND p.proname = ANY(${arrayLiteral([
+            ...ANCHOR_FUNCTIONS.map((fn) => fn.name),
+          ])})`,
+    )) as { rows: { proname: string; args: string; result: string }[] }
+  ).rows;
+  for (const expected of ANCHOR_FUNCTIONS) {
+    const found = anchorFunctions.find((row) => row.proname === expected.name);
     if (
       !found ||
       found.args !== expected.args ||
