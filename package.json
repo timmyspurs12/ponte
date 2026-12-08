@@ -19,6 +19,7 @@
     "db:migrate": "node --env-file-if-exists=.env.local --import tsx scripts/database.ts",
     "db:provision": "node --env-file-if-exists=.env.local --import tsx scripts/provision-roles.ts",
     "db:rewrap-worker": "node --env-file-if-exists=.env.local --import tsx scripts/rewrap-worker.ts",
+    "anchor:operator": "node --env-file-if-exists=.env.local --import tsx scripts/anchor-operator.ts",
     "db:seed": "node --env-file-if-exists=.env.local --import tsx scripts/database.ts --seed",
     "db:fixtures": "node --env-file-if-exists=.env.local --import ./scripts/test-server-only-stub.mjs --import tsx scripts/seed-fixtures.ts",
     "test:backend": "node scripts/run-backend-tests.mjs",
