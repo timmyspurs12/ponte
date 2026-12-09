@@ -68,6 +68,7 @@ import {
 import {
   AnchorConfirmationError,
   ANCHOR_CONFIRMATION_DATABASE_URL_VARIABLE,
+  ANCHOR_CONFIRMATION_STATEMENT,
   createAnchorConfirmationStore,
   resolveAnchorConfirmationStore,
 } from "../src/server/evidence/confirmation-store";
@@ -84,7 +85,6 @@ const CONFIRMED_AT = new Date("2026-03-04T05:06:07.890Z");
 const MAX_UINT256 =
   "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 const CONFIRM_FN = `${PONTE_SCHEMA}.ponte_anchor_confirm(uuid, bytea, bytea, timestamptz, numeric, bytea, bytea)`;
-const CONFIRM_CALL = `${PONTE_SCHEMA}.ponte_anchor_confirm`;
 
 let bootstrap: Pool;
 let confirmer: Pool;
@@ -292,8 +292,14 @@ function paramList(args: ConfirmArgs): unknown[] {
   ];
 }
 
+/**
+ * Every direct invocation in this suite runs the confirmation store's own
+ * statement — the same schema-qualified `public.ponte_anchor_confirm(...)`
+ * call the store issues — so the tests exercise exactly the qualified
+ * function, never an unqualified name that `search_path` could redirect.
+ */
 function confirmSql(): string {
-  return `SELECT ${CONFIRM_CALL}($1, $2, $3, $4, $5, $6, $7)`;
+  return ANCHOR_CONFIRMATION_STATEMENT.confirm;
 }
 
 /** Asserts a fixed-text 22023 rejection from the confirmation function. */
@@ -461,6 +467,18 @@ describe("confirmation store configuration", () => {
         error instanceof AnchorConfirmationError &&
         error.code === "TLS_REQUIRED",
       "verify-full is the only acceptable remote sslmode",
+    );
+  });
+
+  test("the confirmation statement remains schema-qualified to public", () => {
+    // Regression: the store must call `public.ponte_anchor_confirm(...)`
+    // explicitly. An unqualified name would resolve through the session
+    // search_path, so any drift back to `SELECT ponte_anchor_confirm(...)`
+    // (or to a different schema) fails here.
+    assert.equal(
+      ANCHOR_CONFIRMATION_STATEMENT.confirm,
+      "SELECT public.ponte_anchor_confirm($1, $2, $3, $4, $5, $6, $7)",
+      "the store's confirmation statement must be schema-qualified to public",
     );
   });
 });

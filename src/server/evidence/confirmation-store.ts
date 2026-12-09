@@ -134,9 +134,14 @@ export type AnchorConfirmationStore = {
   close(): Promise<void>;
 };
 
-/** The single statement this store issues — a function call, never DML. */
+/**
+ * The single statement this store issues — a function call, never DML.
+ * The call is explicitly schema-qualified (`public.ponte_anchor_confirm`)
+ * so resolution can never depend on the session `search_path`: the
+ * confirmer executes exactly the approved function or nothing at all.
+ */
 export const ANCHOR_CONFIRMATION_STATEMENT = Object.freeze({
-  confirm: `SELECT ponte_anchor_confirm($1, $2, $3, $4, $5, $6, $7)`,
+  confirm: `SELECT public.ponte_anchor_confirm($1, $2, $3, $4, $5, $6, $7)`,
   identity: `SELECT current_user AS principal`,
 } as const);
 
