@@ -56,6 +56,8 @@ import {
   SQL_MANAGED_GROUP_ROLES,
   ANCHOR_TRANSITION_ROLE,
   ANCHOR_OPERATOR_ROLE,
+  ANCHOR_CONFIRM_ROLE,
+  ANCHOR_CONFIRMER_ROLE,
   PONTE_SCHEMA,
   AIVEN_ADMIN_ROLE,
   AIVEN_GRANTOR_ROLE,
@@ -111,6 +113,11 @@ const ADMIN_OPTION_ROLES = [
   ...SQL_MANAGED_GROUP_ROLES,
   ANCHOR_TRANSITION_ROLE,
   ANCHOR_OPERATOR_ROLE,
+  // PR-C: Phase 1's `alter-role:anchor-confirm*` and
+  // `membership:anchor-confirm` steps run as this identity, so it needs
+  // the same explicit ADMIN OPTION rows on the two confirmation roles.
+  ANCHOR_CONFIRM_ROLE,
+  ANCHOR_CONFIRMER_ROLE,
 ] as const;
 
 let bootstrap: Pool;

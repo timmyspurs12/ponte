@@ -15,6 +15,10 @@ import {
   verifyOutboxAgainstChain,
 } from "../src/server/evidence/anchor-confirmation";
 import {
+  resolveAnchorConfirmationStore,
+  type AnchorConfirmationStore,
+} from "../src/server/evidence/confirmation-store";
+import {
   isAnchorEvaluationProof,
   evaluateAnchorObservation,
   type AnchorEvaluationProof,
@@ -319,6 +323,33 @@ after(async () => {
 // ---------------------------------------------------------------------------
 
 /**
+ * A store that must never be reached. Every executed test in this file
+ * fails at an application-side gate (provenance, proof, binding,
+ * commitment, state) before the write is attempted; passing this store
+ * turns a regression that reaches the write into an immediate failure.
+ */
+function unreachableStore(): AnchorConfirmationStore {
+  return {
+    async confirm() {
+      throw new Error(
+        "confirmation store must not be reached: an application gate should have refused first",
+      );
+    },
+    async close() {},
+  };
+}
+
+/**
+ * The real confirmer store, used only by the skipped success-path tests:
+ * it resolves `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL` at call time (the
+ * future confirmation worker's configuration) and is never constructed by
+ * an executed test here.
+ */
+function confirmationStore(): AnchorConfirmationStore {
+  return resolveAnchorConfirmationStore();
+}
+
+/**
  * Why some tests are skipped.
  *
  * Review pass 3 removed test-only operator issuance from production, so no reader the
@@ -332,9 +363,12 @@ after(async () => {
  *
  * Keeping the callbacks in source is **not** coverage and is not equivalent to it. A
  * skipped callback never executes: its body is not run against the database, and the
- * SQL write in `confirmVerifiedAnchor` is never performed by this file. These tests are
- * therefore not evidence that successful confirmation persistence works. No executed
- * test in this repository exercises the success path of `confirmVerifiedAnchor`.
+ * confirmation-store call in `confirmVerifiedAnchor` is never reached by this file.
+ * These tests are therefore not evidence that successful confirmation persistence
+ * works. No executed test in this repository exercises the success path of
+ * `confirmVerifiedAnchor` (the executed SQL-boundary suite proves the
+ * `ponte_anchor_confirm` database function itself under the confirmer identity —
+ * a different subject, deliberately).
  *
  * What does still run: the rejection paths that do not need a genuine result, including
  * every forged-look-alike test.
@@ -366,8 +400,7 @@ test("a genuine evaluation proof alone cannot confirm, because provenance is une
   );
   assert.equal(isAnchorEvaluationProof(genuine), true);
 
-  const outcome = await confirmVerifiedAnchor(
-    pool as never,
+  const outcome = await confirmVerifiedAnchor(unreachableStore(),
     row,
     genuine as never,
     new Date(),
@@ -391,8 +424,7 @@ test("a trusted verification produced by the real pipeline does confirm", { skip
     assert.equal(isTrustedAnchorVerification(trusted), true);
     assert.equal(trusted.seal.finality.level, "finalized");
 
-    const outcome = await confirmVerifiedAnchor(
-      pool as never,
+    const outcome = await confirmVerifiedAnchor(confirmationStore(),
       row,
       trusted,
       new Date(),
@@ -428,7 +460,7 @@ test("the confirmation boundary rejects a result whose binding was altered", { s
     // A hand-built result carrying a genuine proof and seal but a stale binding is not
     // an issued result, so gate 1 refuses it.
     const forged = { ...trusted } as never;
-    const rejected = await confirmVerifiedAnchor(pool as never, row, forged, new Date());
+    const rejected = await confirmVerifiedAnchor(confirmationStore(), row, forged, new Date());
     assert.deepEqual(rejected, {
       confirmed: false,
       failure: "TRUSTED_PROVENANCE_REQUIRED",
@@ -462,8 +494,7 @@ test("a trusted verification with a forged seal is refused", { skip: NEEDS_OPERA
       { verified: true, status: "verified", proof: trusted.proof },
     ];
     for (const forged of forgeries) {
-      const outcome = await confirmVerifiedAnchor(
-        pool as never,
+      const outcome = await confirmVerifiedAnchor(confirmationStore(),
         row,
         forged as never,
         new Date(),
@@ -494,8 +525,7 @@ test("a pending outbox row cannot be confirmed even with a trusted result", { sk
       pool as never,
       seeded.outboxId,
     );
-    const outcome = await confirmVerifiedAnchor(
-      pool as never,
+    const outcome = await confirmVerifiedAnchor(confirmationStore(),
       row,
       trusted,
       new Date(),
@@ -520,8 +550,7 @@ test("confirming a submitted row writes the full metadata exactly once", { skip:
       seeded.outboxId,
     );
     const now = new Date();
-    const outcome = await confirmVerifiedAnchor(
-      pool as never,
+    const outcome = await confirmVerifiedAnchor(confirmationStore(),
       row,
       trusted,
       now,
@@ -540,8 +569,7 @@ test("confirming a submitted row writes the full metadata exactly once", { skip:
     assert.equal(state.attestor_address?.toString("hex"), ATTESTOR.slice(2));
 
     // Repeated processing matches zero rows and does not rewrite the timestamp.
-    const again = await confirmVerifiedAnchor(
-      pool as never,
+    const again = await confirmVerifiedAnchor(confirmationStore(),
       row,
       trusted,
       new Date(Date.now() + 60_000),
@@ -593,8 +621,7 @@ test("an unverified evaluation can never reach the confirmed state", async () =>
       TX_HASH,
     );
     assert.equal(verification.verified, false, `${label} must not verify`);
-    const outcome = await confirmVerifiedAnchor(
-      pool as never,
+    const outcome = await confirmVerifiedAnchor(unreachableStore(),
       row,
       verification as never,
       new Date(),
@@ -623,8 +650,7 @@ test("a chain-reader failure is treated as unverified, not as success", async ()
     status: "not_verified",
     failure: "NO_OBSERVATION",
   });
-  const outcome = await confirmVerifiedAnchor(
-    pool as never,
+  const outcome = await confirmVerifiedAnchor(unreachableStore(),
     row,
     verification as never,
     new Date(),
@@ -653,8 +679,7 @@ test("a stale commitment cannot be confirmed against a receipt for another recor
     observation(other),
   );
   assert.equal(verification.verified, false);
-  const outcome = await confirmVerifiedAnchor(
-    pool as never,
+  const outcome = await confirmVerifiedAnchor(unreachableStore(),
     row,
     verification as never,
     new Date(),
@@ -689,8 +714,7 @@ test("a proof's facts are frozen and a hand-built look-alike confirms nothing", 
   }, /read only|Cannot assign/i);
   assert.equal(proof.facts.registryAddress, REGISTRY);
 
-  const outcome = await confirmVerifiedAnchor(
-    pool as never,
+  const outcome = await confirmVerifiedAnchor(unreachableStore(),
     row,
     {
       verified: true,
@@ -709,7 +733,7 @@ test("a proof's facts are frozen and a hand-built look-alike confirms nothing", 
   assert.equal((await stateOf(seeded.outboxId)).submission_state, "submitted");
 });
 
-test("the outbox update is scoped to submitted rows inside a transaction", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("the confirmation store commits independently of the application's read transaction", { skip: NEEDS_OPERATOR_READER }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -718,10 +742,27 @@ test("the outbox update is scoped to submitted rows inside a transaction", { ski
       pool as never,
       seeded.outboxId,
     );
-    await transaction(async (db) => {
-      const outcome = await confirmVerifiedAnchor(db, row, trusted, new Date());
-      assert.equal(outcome.confirmed, true);
-    });
+    // The application reads on its own identity and transaction; the store
+    // writes on the confirmer connection. The submitted-row scoping lives
+    // in `ponte_anchor_confirm`'s own WHERE clause (proved by the executed
+    // SQL-boundary tests), so this test proves the other half of the
+    // boundary: rolling back the application's transaction must not undo
+    // the confirmation that the store already committed.
+    await assert.rejects(
+      transaction(async (db) => {
+        const inTx = await readConfirmableOutboxRow(db, seeded.outboxId);
+        assert.equal(inTx?.submissionState, "submitted");
+        const outcome = await confirmVerifiedAnchor(
+          confirmationStore(),
+          row,
+          trusted,
+          new Date(),
+        );
+        assert.equal(outcome.confirmed, true);
+        throw new Error("roll back the application transaction");
+      }),
+      /roll back the application transaction/,
+    );
     assert.equal(
       (await stateOf(seeded.outboxId)).submission_state,
       "confirmed",
@@ -768,8 +809,7 @@ test("a forged verified object cannot confirm a submitted row", async () => {
   ];
 
   for (const forged of forgeries) {
-    const outcome = await confirmVerifiedAnchor(
-      pool as never,
+    const outcome = await confirmVerifiedAnchor(unreachableStore(),
       row,
       forged as never,
       new Date(),
@@ -804,8 +844,7 @@ test("a trusted result for a different evidence record cannot confirm this row",
       pool as never,
       other.outboxId,
     );
-    const outcome = await confirmVerifiedAnchor(
-      pool as never,
+    const outcome = await confirmVerifiedAnchor(confirmationStore(),
       targetRow,
       trusted,
       new Date(),
@@ -823,7 +862,7 @@ test("a trusted result for a different evidence record cannot confirm this row",
   }
 });
 
-test("each commitment field is enforced by the write itself, not only in memory", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("commitment gates run in memory; the confirm function re-reads the persisted binding", { skip: NEEDS_OPERATOR_READER }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -833,10 +872,14 @@ test("each commitment field is enforced by the write itself, not only in memory"
       seeded.outboxId,
     );
 
-    // Simulate a stale in-memory row: the persisted evidence no longer matches.
+    // Simulate a stale in-memory row: the persisted evidence no longer
+    // matches. The full commitment comparison (registry, payload hash,
+    // kind, sequence, previous hash) runs as an application-side gate
+    // against the row read on the app identity, before any store call —
+    // and persisted evidence itself cannot drift (append-only trigger,
+    // asserted below).
     const stale: typeof row = { ...row, payloadHash: `0x${"ff".repeat(32)}` };
-    const outcome = await confirmVerifiedAnchor(
-      pool as never,
+    const outcome = await confirmVerifiedAnchor(confirmationStore(),
       stale,
       trusted,
       new Date(),
@@ -855,10 +898,13 @@ test("each commitment field is enforced by the write itself, not only in memory"
       /immutable/i,
     );
 
-    // The write-time WHERE remains load-bearing. Build a *trusted* verification
-    // whose event carries a different evidence id, then hand the boundary a row
-    // object that claims that same id. The in-memory commitment comparison now
-    // passes, so only `FROM route_decision_evidence ... WHERE` can refuse.
+    // The write-time binding remains load-bearing. Build a *trusted*
+    // verification whose event carries a different evidence id, then hand
+    // the boundary a row object that claims that same id. Every in-memory
+    // comparison now passes, so only the confirm function's own re-read of
+    // the persisted `public_evidence_id` can refuse — a fixed
+    // `confirm_evidence_public_id_mismatch` rejection, surfaced by the
+    // boundary as OUTBOX_NOT_CONFIRMABLE.
     const foreignEvidenceId = `0x${"ee".repeat(32)}`;
     const foreignWorld = await startAnchorWorld({
       ...world.options,
@@ -884,8 +930,7 @@ test("each commitment field is enforced by the write itself, not only in memory"
         foreignEvidenceId,
       );
 
-      const sqlOnly = await confirmVerifiedAnchor(
-        pool as never,
+      const sqlOnly = await confirmVerifiedAnchor(confirmationStore(),
         { ...row, evidenceId: foreignEvidenceId },
         foreign.result,
         new Date(),
@@ -935,8 +980,7 @@ test("a reader returning a different valid transaction cannot verify the request
     failure: "RECEIPT_TRANSACTION_MISMATCH",
   });
 
-  const outcome = await confirmVerifiedAnchor(
-    pool as never,
+  const outcome = await confirmVerifiedAnchor(unreachableStore(),
     row,
     verification as never,
     new Date(),
@@ -981,8 +1025,7 @@ test("a trusted verification for a non-finalized receipt cannot be produced", as
     // runs in `tests/evidence/trusted-pipeline.test.ts`.
     assert.equal(outcome.failure, "READER_NOT_TRUSTED");
 
-    const confirmed = await confirmVerifiedAnchor(
-      pool as never,
+    const confirmed = await confirmVerifiedAnchor(unreachableStore(),
       row,
       outcome as never,
       new Date(),

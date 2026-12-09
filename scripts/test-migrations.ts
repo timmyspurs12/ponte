@@ -1418,6 +1418,7 @@ async function main() {
           "015_webhook_provider_payment_id",
           "016_adjustment_observation_ordering",
           "017_anchor_submission_recovery",
+          "018_anchor_confirmation_boundary",
         ],
       );
 

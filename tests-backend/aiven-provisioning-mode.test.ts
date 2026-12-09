@@ -49,6 +49,8 @@ import {
   SQL_MANAGED_GROUP_ROLES,
   ANCHOR_TRANSITION_ROLE,
   ANCHOR_OPERATOR_ROLE,
+  ANCHOR_CONFIRM_ROLE,
+  ANCHOR_CONFIRMER_ROLE,
 } from "../src/server/database-provisioning";
 
 /** The intended Aiven service-administrator identity (constant `avnadmin`). */
@@ -236,6 +238,10 @@ const ADMIN_OPTION_ROLES = [
   ...SQL_MANAGED_GROUP_ROLES,
   ANCHOR_TRANSITION_ROLE,
   ANCHOR_OPERATOR_ROLE,
+  // PR-C: the two confirmation roles need the same explicit ADMIN OPTION
+  // rows for Phase 1's `alter-role:*` / `membership:anchor-confirm` steps.
+  ANCHOR_CONFIRM_ROLE,
+  ANCHOR_CONFIRMER_ROLE,
 ] as const;
 
 async function grantGroupRoleAdmin(adminRole: string): Promise<void> {

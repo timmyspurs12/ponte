@@ -166,16 +166,19 @@ function isLoopbackShapedHost(hostname: string): boolean {
 const AIVEN_HOST_SUFFIX = ".aivencloud.com";
 
 /**
- * Parses and validates the operator connection string without opening a
- * connection. Enforces, in order:
+ * Parses and validates a principal-pinned connection string without
+ * opening a connection. This is the shared transport policy behind both
+ * the operator client (`ponte_anchor_operator`) and the confirmation store
+ * (`ponte_anchor_confirmer`) — the two LOGIN identities whose URLs are
+ * pinned to one exact role. Enforces, in order:
  *
  * 1. a `postgres://`/`postgresql://` URL with no fragment;
  * 2. only the approved query parameters (`sslmode`, `sslrootcert`,
  *    `channel_binding`) — `ssl`, `statement_timeout`, `options` and every
  *    other override is refused so transport behaviour is owned here;
  * 3. credentials decoded with the established `pg-connection-string`
- *    parser, with the username required to be exactly
- *    `ponte_anchor_operator` (before any socket is opened);
+ *    parser, with the username required to be exactly `principal` (before
+ *    any socket is opened);
  * 4. the TLS profile: everything that is not an approved local-dev or CI
  *    test endpoint (per the shared `classifyAdminEndpoint`) is remote and
  *    requires exactly `sslmode=verify-full` with
@@ -187,15 +190,16 @@ const AIVEN_HOST_SUFFIX = ".aivencloud.com";
  *    `ponte_isolated` · `GITHUB_ACTIONS=true` · `PONTE_TEST_DATABASE=1`),
  *    and only in a non-hosted runtime — `0.0.0.0`, arbitrary `127.x.x.x`
  *    addresses and every other loopback URL are treated as remote;
- *  5. the trusted CA: `sslrootcert` from the URL, otherwise the Aiven
+ * 5. the trusted CA: `sslrootcert` from the URL, otherwise the Aiven
  *    convention `PONTE_DATABASE_CA_CERT_PATH`; structurally invalid or
  *    unreadable CA files fail closed, and `.aivencloud.com` hosts require
  *    a CA (no system-root fallback).
  *
  * The URL itself never appears in any error.
  */
-export function resolveAnchorOperatorConnectionConfig(
+export function resolveConnectionConfigForPrincipal(
   connectionString: string,
+  principal: string,
   options: { environment?: Record<string, string | undefined> } = {},
 ): AnchorOperatorConnectionConfig {
   const environment = options.environment ?? process.env;
@@ -261,7 +265,7 @@ export function resolveAnchorOperatorConnectionConfig(
     throw new AnchorOperatorError("OPERATOR_URL_INVALID");
   }
   const user = typeof credentials.user === "string" ? credentials.user : "";
-  if (user !== ANCHOR_OPERATOR_PRINCIPAL) {
+  if (user !== principal) {
     throw new AnchorOperatorError("OPERATOR_URL_IDENTITY");
   }
   const database =
@@ -327,6 +331,25 @@ export function resolveAnchorOperatorConnectionConfig(
   if (ca !== undefined) ssl.ca = ca;
 
   return { ...base, ssl };
+}
+
+/**
+ * Parses and validates the operator connection string without opening a
+ * connection — the operator-specific view of
+ * `resolveConnectionConfigForPrincipal`, pinned to
+ * `ponte_anchor_operator`. The transport policy, error codes and
+ * behaviour are byte-for-byte the shared implementation's; this wrapper
+ * exists so the operator's public surface is unchanged.
+ */
+export function resolveAnchorOperatorConnectionConfig(
+  connectionString: string,
+  options: { environment?: Record<string, string | undefined> } = {},
+): AnchorOperatorConnectionConfig {
+  return resolveConnectionConfigForPrincipal(
+    connectionString,
+    ANCHOR_OPERATOR_PRINCIPAL,
+    options,
+  );
 }
 
 /**

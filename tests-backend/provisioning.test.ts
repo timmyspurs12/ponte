@@ -863,7 +863,7 @@ describe(
     });
 
     test("PROVISIONING_VERSION is the Aiven-compatible Phase 1 contract marker", () => {
-      assert.equal(PROVISIONING_VERSION, "phase2d23-aiven-compatible-phase1");
+      assert.equal(PROVISIONING_VERSION, "phase2c4-aiven-compatible-phase1");
     });
   },
 );

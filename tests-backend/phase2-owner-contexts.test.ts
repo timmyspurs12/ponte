@@ -51,6 +51,8 @@ import {
   SQL_MANAGED_GROUP_ROLES,
   ANCHOR_TRANSITION_ROLE,
   ANCHOR_OPERATOR_ROLE,
+  ANCHOR_CONFIRM_ROLE,
+  ANCHOR_CONFIRMER_ROLE,
   provisionDatabasePhase1,
   provisionDatabasePhase2,
   type ProvisioningReport,
@@ -192,10 +194,14 @@ before(async () => {
   }
   // The anchor-submission roles need the same ADMIN OPTION rows: Phase 1's
   // `alter-role:*` and `membership:anchor-*` steps run as this identity.
+  // PR-C: the two confirmation roles are touched by the same step families
+  // (`alter-role:anchor-confirm*`, `membership:anchor-confirm`).
   for (const role of [
     ...SQL_MANAGED_GROUP_ROLES,
     ANCHOR_TRANSITION_ROLE,
     ANCHOR_OPERATOR_ROLE,
+    ANCHOR_CONFIRM_ROLE,
+    ANCHOR_CONFIRMER_ROLE,
   ]) {
     await bootstrap
       .query(
@@ -482,6 +488,11 @@ after(async () => {
       DEK_REWRAP_ROLE,
       ANCHOR_TRANSITION_ROLE,
       ANCHOR_OPERATOR_ROLE,
+      // PR-C: the confirmation roles join the managed graph — the transfer
+      // membership ponte_owner ∈ ponte_anchor_confirm is an approved edge,
+      // and the confirmer must remain a leaf.
+      ANCHOR_CONFIRM_ROLE,
+      ANCHOR_CONFIRMER_ROLE,
     ];
     const groupMemberships = await restorePool.query(
       `SELECT am.roleid::regrole::text AS role,
@@ -495,16 +506,17 @@ after(async () => {
         ORDER BY 1, 2`,
       [managedRoles],
     );
-    // The approved graph has exactly three edges, all with the managed
+    // The approved graph has exactly these edges, all with the managed
     // role as the granted role (roleid). The bidirectional query also
     // returns any edge where a managed role is the member — there should
-    // be none beyond the three expected.
+    // be none beyond the expected list.
     const expectedMemberships = [
       `${OWNER_ROLE}:${MIGRATOR_ROLE}`,
       `${APP_ROLE}:${APP_LOGIN_ROLE}`,
       `${ROUTING_LOCK_ROLE}:${OWNER_ROLE}`,
       `${ANCHOR_TRANSITION_ROLE}:${OWNER_ROLE}`,
       `${ANCHOR_OPERATOR_ROLE}:${OWNER_ROLE}`,
+      `${ANCHOR_CONFIRM_ROLE}:${OWNER_ROLE}`,
     ];
     const actualMemberships = (
       groupMemberships.rows as {
