@@ -145,8 +145,8 @@ function fakeDb(options: {
     get stored() {
       return stored;
     },
-    async findEligibleJob(now) {
-      record("findEligibleJob", [now]);
+    async findEligibleJob() {
+      record("findEligibleJob", []);
       return job;
     },
     async claimAttempt(input) {

@@ -249,8 +249,9 @@ export async function runAnchorSubmissionJob(
   const broadcaster = deps.broadcaster;
   const lookup = deps.lookup;
 
-  // 3. The next eligible job.
-  const job = await deps.db.findEligibleJob(now());
+  // 3. The next eligible job. Due-time and lease comparisons are decided by
+  // PostgreSQL's statement_timestamp(), not by a client-supplied clock.
+  const job = await deps.db.findEligibleJob();
   if (!job) {
     log({ event: "no_job", status: "no_job" });
     return { status: "no_job" };

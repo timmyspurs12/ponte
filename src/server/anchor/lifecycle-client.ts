@@ -356,6 +356,12 @@ export function resolveAnchorOperatorConnectionConfig(
  * Every direct statement this client issues. All of them are `SELECT`s —
  * the test suite asserts this inventory so a future edit cannot smuggle a
  * write into the operator path.
+ *
+ * Eligibility (`eligibleJob`) is evaluated against PostgreSQL's own
+ * `statement_timestamp()` for both schedule comparisons: the lifecycle write
+ * functions stamp `next_attempt_at` / `lease_expires_at` with the database
+ * clock at microsecond precision, so comparing on the same clock keeps the
+ * selection independent of JavaScript `Date` millisecond precision.
  */
 export const OPERATOR_STATEMENTS = Object.freeze({
   eligibleJob: `
@@ -370,8 +376,10 @@ export const OPERATOR_STATEMENTS = Object.freeze({
      WHERE o.submission_state IN ('pending', 'retryable')
        AND (o.submission_state = 'pending'
             OR o.next_attempt_at IS NULL
-            OR o.next_attempt_at <= $1)
-       AND (o.lease_token IS NULL OR o.lease_expires_at IS NULL OR o.lease_expires_at <= $1)
+            OR o.next_attempt_at <= statement_timestamp())
+       AND (o.lease_token IS NULL
+            OR o.lease_expires_at IS NULL
+            OR o.lease_expires_at <= statement_timestamp())
      ORDER BY o.next_attempt_at, o.id
      LIMIT 1`,
   failureClass: `
@@ -505,9 +513,9 @@ export function createAnchorOperatorClient(
       });
     },
 
-    async findEligibleJob(now: Date) {
+    async findEligibleJob() {
       return withClient(async (db) => {
-        const result = (await db.query(OPERATOR_STATEMENTS.eligibleJob, [now])) as {
+        const result = (await db.query(OPERATOR_STATEMENTS.eligibleJob)) as {
           rows: {
             id: string;
             evidence_record_id: string;
