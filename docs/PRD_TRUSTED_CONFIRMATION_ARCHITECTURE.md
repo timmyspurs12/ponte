@@ -594,16 +594,27 @@ effective identity.
    `ponte_anchor_operator` and `ponte_anchor_confirmer` receive **no**
    `INSERT` (their mutations execute as the definer roles above, which
    hold it), and `PUBLIC` is revoked.
-3. **Database-enforced guard against forged rows.** A `BEFORE INSERT`
-   trigger on the audit table rejects any insert not issued from within
-   the `evidence_outbox` row trigger — the recommended condition is
-   `pg_trigger_depth()` at or above the nesting level that only the
-   outbox-trigger path can reach, so even an identity that legitimately
-   holds `INSERT` (including the table owner) cannot insert audit rows
-   directly; direct attempts fail with a fixed error. An ordinary
-   application role therefore cannot forge audit rows by any route: it
-   holds no `INSERT`, and the guard closes the path even for roles that
-   do.
+3. **Candidate guard against direct inserts — not proof of provenance.**
+   A `BEFORE INSERT` trigger on the audit table can reject *direct*
+   inserts using `pg_trigger_depth()`: an insert issued outside any outer
+   trigger arrives at depth 1 and fails a threshold set above it, so even
+   an identity that legitimately holds `INSERT` (including the table
+   owner) is stopped from inserting audit rows directly. What
+   `pg_trigger_depth()` reports is only the **current trigger nesting
+   level** — it does not identify which trigger initiated the nesting
+   chain. A depth threshold alone therefore does **not** prove that an
+   audit insertion originated specifically from the `evidence_outbox`
+   trigger: an **alternative nested trigger chain** (a trigger on another
+   table, a chain of function/trigger calls, a temporary-table trigger,
+   …) that reaches the same depth would present the same depth
+   signature. Whether any such alternative chain is reachable by an
+   untrusted identity under the proposed privilege model is exactly what
+   PR-E1 must demonstrate with the privilege inventory and negative tests
+   in D1/D3 (§6.7) — **this document does not claim it is impossible.**
+   The guard is a candidate mechanism against direct inserts, not an
+   independently sufficient proof of trigger provenance; if it cannot
+   satisfy the D1/D3 requirements, a **stronger provenance mechanism must
+   be designed before PR-E1 implementation begins**.
 4. **Write protection.** No runtime identity ever holds `UPDATE`,
    `DELETE` or `TRUNCATE` on the audit table; grants follow the
    drift-repair pattern (explicit `REVOKE` before exact re-grant —
@@ -611,14 +622,26 @@ effective identity.
    trigger functions is revoked from `PUBLIC` following the existing
    trigger-function hardening precedent
    (`docs/PHASE2C2B_PRIVILEGE_MODEL.md:104–117`).
+5. **Identity capture ≠ origin authentication [V]/[R].** The SECURITY
+   INVOKER design (point 1) *preserves* the effective writer identity —
+   it is a faithful read of the identity in force at fire time. It does
+   **not** independently authenticate *where the audit insertion itself
+   originated*. Origin is a separate write-authorisation question,
+   addressed (subject to point 3's limitation) by the grant matrix and
+   the candidate depth guard. The two properties must be specified,
+   reviewed and tested as separate designs: a correct identity read says
+   nothing about whether the row was forged through another path, and a
+   provenance guard says nothing about whether the recorded identity is
+   the one §6.3 requires.
 
 **[O] — blocking for PR-E1 (D1/D3, §6.7):** the exact guard condition and
 its `pg_trigger_depth()` threshold, the final column-scoped grant matrix,
-and executed confirmation of `pg_trigger_depth()` semantics on the
-supported PostgreSQL versions (16 and 18) must be settled by tests before
-PR-E1 begins. Until then the §6.3 identities remain a requirement, not a
-guaranteed property — no part of this document claims they are already
-enforced.
+executed confirmation of `pg_trigger_depth()` semantics on the supported
+PostgreSQL versions (16 and 18), and — decisively — whether that depth
+guard is sufficient provenance evidence at all (vs. requiring a stronger
+mechanism, per point 3) must be settled by tests before PR-E1 begins.
+Until then the §6.3 identities remain a requirement, not a guaranteed
+property — no part of this document claims they are already enforced.
 
 ### 6.4 Proposed audit-table contract **[R] (PR-E1 design input, not implemented)**
 
@@ -675,7 +698,8 @@ enforced.
 - **Write surface:** `INSERT` only, column-scoped, granted solely to the
   identities named in §6.3.1; **no `UPDATE`, `DELETE` or `TRUNCATE`
   grant to any runtime role**; `PUBLIC` revoked; direct `INSERT`s further
-  rejected by the depth guard (§6.3.1); append-only immutability trigger
+  rejected by the *candidate* depth guard (§6.3.1 — trigger provenance
+  remains subject to D1/D3); append-only immutability trigger
   following the `anchor_artifact_clearance` precedent (017:24,164) and the
   append-only `payment_events` pattern
   (`migrations/010_payment_provider_sandbox.sql:34–54`).
@@ -719,18 +743,41 @@ PR-E1 (the Mechanism 2 migration) **must not begin** until all five
 decisions below are resolved in review and reflected in this document:
 
 - **D1 — audit-function execution identity:** confirm the SECURITY
-  INVOKER design of §6.3.1, including the guard condition and its
-  `pg_trigger_depth()` threshold, with executed tests on PostgreSQL 16
-  and 18. No claim that the §6.3 identities are guaranteed may be made
-  before D1 closes.
+  INVOKER design of §6.3.1 point 1 (identity capture) with executed
+  tests on PostgreSQL 16 and 18, and — as a separate determination —
+  decide whether the *candidate* `pg_trigger_depth()` guard (point 3) is
+  sufficient trigger-provenance evidence or a stronger provenance
+  mechanism must be designed before PR-E1 implementation. No claim that
+  the §6.3 identities are guaranteed may be made before D1 closes.
 - **D2 — ownership model:** the four ownership roles of §6.4 — production
   verification of the `evidence_outbox` owner, the audit-table owner, the
   audit trigger-function owners, and the effective identity inside each —
   plus the final column-scoped grant matrix.
-- **D3 — write protection:** `INSERT` grants, the depth guard, `PUBLIC`
-  and `EXECUTE` revocations, drift-repair verification, and the defined
-  behaviour of any over-privileged writer that reaches the outbox trigger
-  without an audit `INSERT` grant (fail closed by design **[R]**).
+- **D3 — write protection:** `INSERT` grants, the *candidate* depth
+  guard, `PUBLIC` and `EXECUTE` revocations, drift-repair verification,
+  and the defined behaviour of any over-privileged writer that reaches
+  the outbox trigger without an audit `INSERT` grant (fail closed by
+  design **[R]**).
+
+  **D1 and D3 close only with all of the following executed evidence:**
+
+  1. an exact inventory of every role granted `INSERT` on the audit
+     table;
+  2. verification of which login identities can assume those roles,
+     including `SET ROLE` paths and role memberships;
+  3. verification of those identities' `CREATE` / `TRIGGER` privileges
+     and temporary-table capabilities (a temporary-table trigger chain is
+     one candidate alternative path reaching the same depth);
+  4. a negative test attempting an audit insertion through an
+     alternative nested trigger path at the same depth as the legitimate
+     `evidence_outbox` trigger path;
+  5. proof that an untrusted runtime identity cannot forge an audit
+     record through either a direct `INSERT` or an alternative nested
+     path.
+
+  If the depth guard cannot satisfy (4)–(5), a stronger provenance
+  mechanism must be designed and specified before PR-E1 implementation
+  begins.
 - **D4 — metadata integrity:** exact digest tuple membership, domain tag,
   NULL/encoding convention, and whether any raw field retention remains
   justified alongside the digests.
@@ -767,7 +814,7 @@ decisions below are resolved in review and reflected in this document:
 | Stage | PR | Content | Acceptance criteria |
 | --- | --- | --- | --- |
 | 1 | **PR-D** (this document) | Architecture + security design, documentation only | Review-approved; all statements trace to source; fail-closed language preserved; CI green; **not merged without review** |
-| 2 | **PR-E1** | Mechanism 2 migration + audit tests (§6 contract), **only after §6.7 decisions D1–D5 are resolved** | SECURITY INVOKER audit path captures both §6.3 identities for every committed transition (executed tests, PG 16 + 18); depth guard rejects direct audit inserts; digests detect non-null→non-null metadata changes; no raw SQL text stored; permission-denied attempts **not** claimed as captured (documented as out of row-trigger scope); append-only enforced by grants + triggers with no runtime `UPDATE`/`DELETE`/`TRUNCATE`; fixture reset + lock-order test extended; provisioning catalogue updated; pg16+18 green; no new skips |
+| 2 | **PR-E1** | Mechanism 2 migration + audit tests (§6 contract), **only after §6.7 decisions D1–D5 are resolved** | SECURITY INVOKER audit path captures both §6.3 identities for every committed transition (executed tests, PG 16 + 18); trigger provenance proven per the D1/D3 executed-evidence list (INSERT-grant inventory, role-assumption + `CREATE`/`TRIGGER`/temp capability verification, alternative nested-path negative test, no-forge proof); digests detect non-null→non-null metadata changes; no raw SQL text stored; permission-denied attempts **not** claimed as captured (documented as out of row-trigger scope); append-only enforced by grants + triggers with no runtime `UPDATE`/`DELETE`/`TRUNCATE`; fixture reset + lock-order test extended; provisioning catalogue updated; pg16+18 green; no new skips |
 | 3 | **PR-E2** | Confirmable-row enumeration + **dormant** worker skeleton (§5 gates, exit codes, log discipline) | Refuses before any work when any gate fails; enumeration is read-only and index-backed; `CONFIG_MISSING`/`null`-reader/missing-URL all yield refusal; unit + integration green; concurrency with fixture reset still not enabled (P6) |
 | 4 | **PR-E3** | Manifest loader + trusted reader activation — **strictly gated on an independently reviewed, real manifest** | Loader keeps the no-input contract; P8 success-path skips eliminated and passing; manifest-parity green; no env/flag bypass; `CONFIG_MISSING` still unconditional while no manifest exists |
 | 5 | **PR-E4** | Reconciliation + reorganisation handling (wire §4.2 vocabulary; decide post-confirm monitoring) | `confirmed` unreachable via reconcile (tested); budgets/windows/observed-hash enforced; policy documented |
@@ -868,3 +915,4 @@ does not permit merging or starting any PR-E stage as part of PR-D.
 | domain-tagged, length-prefixed digest convention | `migrations/017_anchor_submission_recovery.sql:36,237`; `src/server/evidence/anchor-verification.ts:176` |
 | no fixed operation-code mechanism in anchor/evidence code | verified absent at `c76bf16` (`SET LOCAL` / `set_config` absent from `src/server/anchor` and `src/server/evidence`) |
 | trigger objects carry no independent owner (`pg_trigger` has no owner column) | PostgreSQL object model — confirm catalog details on PG 16/18 during PR-E1 (D2) |
+| `pg_trigger_depth()` reports the current nesting level only — not which trigger started the chain; depth alone is not provenance proof | PostgreSQL built-in semantics — alternative-chain reachability must be demonstrated by the D1/D3 inventory and negative tests |
