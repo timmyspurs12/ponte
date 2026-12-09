@@ -99,8 +99,12 @@ export type AnchorMarkSubmittedInput = {
  * no `UPDATE`, `DELETE` or `INSERT` capability by construction.
  */
 export interface AnchorLifecycleClient {
-  /** The next claimable row, or null when no job is eligible. */
-  findEligibleJob(now: Date): Promise<EligibleAnchorJob | null>;
+  /**
+   * The next claimable row, or null when no job is eligible. The due and
+   * lease comparisons run against PostgreSQL's `statement_timestamp()`, so
+   * no caller-supplied timestamp participates in the decision.
+   */
+  findEligibleJob(): Promise<EligibleAnchorJob | null>;
   claimAttempt(input: {
     readonly outboxId: string;
     readonly evidencePublicKey: Buffer;

@@ -294,7 +294,7 @@ describe("anchor operator — production client against the real database", { sk
     assert.equal(Number(evidence.rows[0].sequence), 1);
 
     // The submitted row is no longer eligible for another claim.
-    const next = await client.findEligibleJob(new Date());
+    const next = await client.findEligibleJob();
     assert.ok(next === null || next.outboxId !== row.outboxId);
   });
 
@@ -374,7 +374,7 @@ describe("anchor operator — production client against the real database", { sk
     // the known transaction is marked submitted. First prove the recovery
     // row is the only selectable job — a foreign row here would silently
     // turn this into a fresh-sign run.
-    const preselected = await client.findEligibleJob(new Date());
+    const preselected = await client.findEligibleJob();
     assert.equal(
       preselected?.outboxId,
       row.outboxId,
@@ -478,7 +478,7 @@ describe("anchor operator — production client against the real database", { sk
       [retryableRow.outboxId],
     );
 
-    const selected = await client.findEligibleJob(new Date());
+    const selected = await client.findEligibleJob();
     assert.equal(
       selected?.outboxId,
       pendingRow.outboxId,
@@ -498,7 +498,7 @@ describe("anchor operator — production client against the real database", { sk
       "pending rows must be claimable regardless of next_attempt_at",
     );
 
-    const afterClaim = await client.findEligibleJob(new Date());
+    const afterClaim = await client.findEligibleJob();
     assert.ok(
       afterClaim === null || afterClaim.outboxId !== retryableRow.outboxId,
       "a retryable row with a future next_attempt_at must not be selected",
@@ -509,6 +509,151 @@ describe("anchor operator — production client against the real database", { sk
     ]);
     await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [
       retryableRow.outboxId,
+    ]);
+  });
+
+  // ---------------------------------------------------------------------
+  // Eligibility time-source regression. `findEligibleJob` compares due
+  // times against PostgreSQL's `statement_timestamp()` (database clock,
+  // microsecond precision) and accepts no caller-supplied timestamp. These
+  // tests cover the boundary that used to exclude a just-persisted
+  // recovery row whenever a millisecond-truncated JavaScript `Date`
+  // landed in the same millisecond as the stored `next_attempt_at`
+  // (reproduced 39/80 times before the correction).
+  // ---------------------------------------------------------------------
+
+  it("selects the persisted recovery row immediately on every attempt (no JS Date boundary)", async () => {
+    const artifacts = {
+      transactionNonce: "7",
+      calldataHash: Buffer.alloc(32, 0x11),
+      transactionHash: Buffer.alloc(32, 0x22),
+      signedTransaction: Buffer.alloc(120, 0x33),
+    };
+    for (let iteration = 0; iteration < 20; iteration++) {
+      const row = await seedAnchorRow();
+      await scopeEligibleRow(row.outboxId);
+      const claim = await client.claimAttempt({
+        outboxId: row.outboxId,
+        evidencePublicKey: row.publicEvidenceId,
+        claimedBy: CLAIMANT,
+      });
+      assert.equal(claim.outcome, "claimed", `iteration ${iteration}`);
+      await client.recordSigned({
+        outboxId: row.outboxId,
+        evidencePublicKey: row.publicEvidenceId,
+        leaseToken: claim.outcome === "claimed" ? claim.leaseToken : "",
+        claimedBy: CLAIMANT,
+        transactionNonce: artifacts.transactionNonce,
+        calldataHash: artifacts.calldataHash,
+        transactionHash: artifacts.transactionHash,
+        signedTransaction: artifacts.signedTransaction,
+      });
+      // `record_signed` stamped `next_attempt_at` with the database clock
+      // at microsecond precision; selection must succeed regardless of
+      // where a millisecond-truncated JavaScript `Date` would fall.
+      const selected = await client.findEligibleJob();
+      assert.equal(
+        selected?.outboxId,
+        row.outboxId,
+        `iteration ${iteration}: the persisted recovery row must be selected immediately`,
+      );
+      await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [
+        row.outboxId,
+      ]);
+    }
+  });
+
+  it("excludes a retryable row whose due time is in the future", async () => {
+    const row = await seedAnchorRow();
+    await scopeEligibleRow(row.outboxId);
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET submission_state = 'retryable', next_attempt_at = now() + interval '1 day'
+        WHERE id = $1`,
+      [row.outboxId],
+    );
+    const selected = await client.findEligibleJob();
+    assert.equal(
+      selected,
+      null,
+      "a retryable row scheduled in the future must not be selected",
+    );
+    await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [
+      row.outboxId,
+    ]);
+  });
+
+  it("excludes an actively leased row and selects it once the lease has expired", async () => {
+    const row = await seedAnchorRow();
+    await scopeEligibleRow(row.outboxId);
+    const claim = await client.claimAttempt({
+      outboxId: row.outboxId,
+      evidencePublicKey: row.publicEvidenceId,
+      claimedBy: CLAIMANT,
+    });
+    assert.equal(claim.outcome, "claimed");
+    // The fresh claim made the row retryable and due with a live five-minute
+    // lease: only the lease predicate can keep it out of selection.
+    const whileLeased = await client.findEligibleJob();
+    assert.notEqual(
+      whileLeased?.outboxId,
+      row.outboxId,
+      "a row under an active lease must not be selected",
+    );
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET lease_acquired_at = now() - interval '2 minutes',
+              lease_expires_at = now() - interval '1 minute'
+        WHERE id = $1`,
+      [row.outboxId],
+    );
+    const afterExpiry = await client.findEligibleJob();
+    assert.equal(
+      afterExpiry?.outboxId,
+      row.outboxId,
+      "an expired lease must make the due row claimable again",
+    );
+    await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [
+      row.outboxId,
+    ]);
+  });
+
+  it("selects a due row whose stored time carries sub-millisecond precision", async () => {
+    const row = await seedAnchorRow();
+    await scopeEligibleRow(row.outboxId);
+    // One microsecond before the current millisecond boundary: the stored
+    // value always ends in a non-zero microsecond remainder (…999) that no
+    // JavaScript Date can represent, and it is already due.
+    await fixtures(
+      `UPDATE evidence_outbox
+          SET submission_state = 'retryable',
+              next_attempt_at = date_trunc('milliseconds', clock_timestamp()) - interval '1 microsecond'
+        WHERE id = $1`,
+      [row.outboxId],
+    );
+    const stored = await fixtures(
+      "SELECT next_attempt_at::text AS due FROM evidence_outbox WHERE id = $1",
+      [row.outboxId],
+    );
+    assert.match(
+      String(stored.rows[0].due),
+      /\.\d{3}999[+-]/,
+      "the stored due time must carry a microsecond remainder",
+    );
+    const selected = await client.findEligibleJob();
+    assert.equal(
+      selected?.outboxId,
+      row.outboxId,
+      "a due row with microsecond-precision storage must be selected",
+    );
+    // The interface accepts no caller-supplied timestamp at all.
+    assert.equal(
+      client.findEligibleJob.length,
+      0,
+      "findEligibleJob must take no JavaScript Date argument",
+    );
+    await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [
+      row.outboxId,
     ]);
   });
 });
