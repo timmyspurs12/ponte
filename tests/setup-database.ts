@@ -241,13 +241,55 @@ export async function primeRoutedState(): Promise<void> {
   });
 }
 
+/**
+ * Browser-suite fixture tables, in the order `resetFixtures` truncates them.
+ *
+ * Lock order — `route_decision_evidence` before `evidence_outbox` — matches
+ * the application's evidence read (`findInvoiceEvidenceStatus`,
+ * `src/server/repository.ts`), which opens `route_decision_evidence` first.
+ * The inverted order deadlocks (PostgreSQL SQLSTATE 40P01) when the evidence
+ * read fired by the preceding browser test is still in flight while this
+ * reset runs (observed in CI run 48273677250:
+ * `tests/payments-mode.spec.ts:61`).
+ *
+ * No-overlap invariant: this is **not** a universal deadlock fix — it
+ * addresses the demonstrated lock inversion under a verified no-overlap
+ * invariant. The suites execute serially (`--test-concurrency=1`, Playwright
+ * `workers: 1`, sequential CI steps), no confirmation or claim worker exists,
+ * and the `evidence_outbox`-first application queries
+ * (`readConfirmableOutboxRow`, `OPERATOR_STATEMENTS.eligibleJob`,
+ * `public.ponte_anchor_confirm`) cannot be invoked concurrently with either
+ * reset helper in the current test configuration. **Enabling a concurrent
+ * confirmation/claim worker requires revisiting fixture-reset synchronization
+ * before that worker is introduced.** The deterministic regression test
+ * `tests-backend/fixture-reset-lock-order.test.ts` exercises the actual reset
+ * statement and asserts both helpers keep this order.
+ */
+export const BROWSER_FIXTURE_TABLES = [
+  "idempotency",
+  "anchor_artifact_clearance",
+  "payment_events",
+  // Lock order: `route_decision_evidence` before `evidence_outbox` — see the
+  // no-overlap invariant above; keep in step with `FIXTURE_TABLES`
+  // (`tests-backend/helpers/admin-fixtures.ts`).
+  "route_decision_evidence",
+  "evidence_outbox",
+  "settlements",
+  "quotes",
+  "payments",
+  "payment_adjustments",
+  "payment_intents",
+  "provider_webhook_events",
+  "invoices",
+  "rate_limits",
+  "dek_wrapping_revision",
+] as const;
+
 export async function resetFixtures() {
   if (!process.env.DATABASE_URL || !process.env.PONTE_DEV_AUTH)
     throw new Error("Test database required");
   await adminWrite(adminPool(), async ({ db }) => {
-    await db.query(
-      "TRUNCATE idempotency,anchor_artifact_clearance,payment_events,evidence_outbox,route_decision_evidence,settlements,quotes,payments,payment_adjustments,payment_intents,provider_webhook_events,invoices,rate_limits,dek_wrapping_revision",
-    );
+    await db.query(`TRUNCATE ${BROWSER_FIXTURE_TABLES.join(",")}`);
   });
   execFileSync(
     process.execPath,
