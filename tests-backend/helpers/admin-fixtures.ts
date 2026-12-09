@@ -24,6 +24,25 @@ import { adminRead, adminWrite, type AdminPool } from "./admin-database";
  * every suite authenticates as the seeded development administrator, so the
  * identity rows must survive. `external_identities` is optional because it only
  * exists after migration 006.
+ *
+ * Lock order — `route_decision_evidence` before `evidence_outbox` — matches
+ * the application's evidence read (`findInvoiceEvidenceStatus`,
+ * `src/server/repository.ts`), which opens `route_decision_evidence` first.
+ * The inverted order deadlocks (PostgreSQL SQLSTATE 40P01) when an in-flight
+ * evidence read overlaps this reset (observed in CI run 48273677250).
+ *
+ * No-overlap invariant: this is **not** a universal deadlock fix — it
+ * addresses the demonstrated lock inversion under a verified no-overlap
+ * invariant. The suites execute serially (`--test-concurrency=1`, Playwright
+ * `workers: 1`, sequential CI steps), no confirmation or claim worker exists,
+ * and the `evidence_outbox`-first application queries
+ * (`readConfirmableOutboxRow`, `OPERATOR_STATEMENTS.eligibleJob`,
+ * `public.ponte_anchor_confirm`) cannot be invoked concurrently with either
+ * reset helper in the current test configuration. **Enabling a concurrent
+ * confirmation/claim worker requires revisiting fixture-reset synchronization
+ * before that worker is introduced.** The deterministic regression test
+ * `tests-backend/fixture-reset-lock-order.test.ts` exercises the actual reset
+ * statement and asserts both helpers keep this order.
  */
 export const FIXTURE_TABLES = [
   "idempotency",
@@ -32,8 +51,11 @@ export const FIXTURE_TABLES = [
   // so it must be truncated together with it — a single TRUNCATE statement
   // satisfies the foreign key.
   "anchor_artifact_clearance",
-  "evidence_outbox",
+  // `route_decision_evidence` before `evidence_outbox` — see the lock-order
+  // note above; keep in step with `BROWSER_FIXTURE_TABLES`
+  // (`tests/setup-database.ts`).
   "route_decision_evidence",
+  "evidence_outbox",
   "settlements",
   "quotes",
   "payments",
@@ -50,6 +72,17 @@ export type FixtureResetResult = {
   /** True when `external_identities` existed and was truncated too. */
   externalIdentities: boolean;
 };
+
+/**
+ * The exact TRUNCATE statement `resetFixturesAdmin` issues, exposed so the
+ * lock-order regression test exercises the same ordering source rather than a
+ * copy of it.
+ */
+export function fixtureTruncateStatement(
+  tables: readonly string[] = FIXTURE_TABLES,
+): string {
+  return `TRUNCATE ${tables.join(",")}`;
+}
 
 /**
  * Destroys every fixture row the suites create.
@@ -69,7 +102,7 @@ export function resetFixturesAdmin(
     const tables: string[] = [...FIXTURE_TABLES];
     const externalIdentities = Boolean(exists.rows[0]?.relation);
     if (externalIdentities) tables.push("external_identities");
-    await db.query(`TRUNCATE ${tables.join(",")}`);
+    await db.query(fixtureTruncateStatement(tables));
     return { truncated: tables, externalIdentities };
   });
 }
