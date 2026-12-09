@@ -552,31 +552,139 @@ Because NOLOGIN roles can never be a `session_user`, an audit row whose
 `session_user` is a NOLOGIN role is itself an anomaly worth asserting
 against in tests.
 
+**[R] — how the audit can observe these identities:** the requirement
+above is only satisfiable by a **SECURITY INVOKER** audit trigger function
+(§6.3.1). The expected identities in the table are a **requirement, not a
+guaranteed property of this document** — they become guaranteed only when
+the execution-identity design below is implemented and tested in PR-E1
+(blocking decision D1, §6.7).
+
+### 6.3.1 Trigger-function execution identity: SECURITY INVOKER vs SECURITY DEFINER
+
+**[V] — the PostgreSQL rule, and why SECURITY DEFINER fails here.** A
+`SECURITY DEFINER` function executes with `current_user` set to **that
+function's owner** for the duration of the call, and PostgreSQL exposes no
+way to read the effective identity that was in force *before* that
+rewrite — there is no "previous `current_user`". Consequently a
+`SECURITY DEFINER` audit trigger function would record **its own owner**
+as `current_user`, silently replacing the originating effective writer
+identity (`ponte_anchor_transition`, `ponte_anchor_confirm`, `ponte_owner`,
+…) that §6.3 requires. That failure mode must not be assumed away: the
+originating identity is only observable while it is still the *current*
+effective identity.
+
+**[R] — viable design (PR-E1 input, not implemented):**
+
+1. **SECURITY INVOKER audit trigger function** on `evidence_outbox` (the
+   default mode). It executes as the effective identity already in force
+   at fire time, so inside it `current_user` *is* the originating writer
+   identity of §6.3 and `session_user` is the connection's login:
+   - fired from inside `ponte_record_anchor_signed` /
+     `ponte_mark_anchor_submitted` → `current_user = ponte_anchor_transition`,
+     `session_user =` the invoking login (expected `ponte_anchor_operator`);
+   - fired from inside `ponte_anchor_confirm` → `current_user = ponte_anchor_confirm`,
+     `session_user = ponte_anchor_confirmer`;
+   - fired by a direct or owner-elevated write → `current_user` equals the
+     writing identity (§6.3, related path).
+2. **Allowing the insert.** An invoker-mode trigger runs with the
+   caller's privileges, so each identity that can write `evidence_outbox`
+   must hold a **column-scoped `INSERT`** on the audit table:
+   `ponte_anchor_transition`, `ponte_anchor_confirm`, and the
+   administrative identity used by fixture reset. `ponte_app_login`,
+   `ponte_anchor_operator` and `ponte_anchor_confirmer` receive **no**
+   `INSERT` (their mutations execute as the definer roles above, which
+   hold it), and `PUBLIC` is revoked.
+3. **Database-enforced guard against forged rows.** A `BEFORE INSERT`
+   trigger on the audit table rejects any insert not issued from within
+   the `evidence_outbox` row trigger — the recommended condition is
+   `pg_trigger_depth()` at or above the nesting level that only the
+   outbox-trigger path can reach, so even an identity that legitimately
+   holds `INSERT` (including the table owner) cannot insert audit rows
+   directly; direct attempts fail with a fixed error. An ordinary
+   application role therefore cannot forge audit rows by any route: it
+   holds no `INSERT`, and the guard closes the path even for roles that
+   do.
+4. **Write protection.** No runtime identity ever holds `UPDATE`,
+   `DELETE` or `TRUNCATE` on the audit table; grants follow the
+   drift-repair pattern (explicit `REVOKE` before exact re-grant —
+   `docs/PHASE2C2B_PRIVILEGE_MODEL.md:119–124`), and `EXECUTE` on the
+   trigger functions is revoked from `PUBLIC` following the existing
+   trigger-function hardening precedent
+   (`docs/PHASE2C2B_PRIVILEGE_MODEL.md:104–117`).
+
+**[O] — blocking for PR-E1 (D1/D3, §6.7):** the exact guard condition and
+its `pg_trigger_depth()` threshold, the final column-scoped grant matrix,
+and executed confirmation of `pg_trigger_depth()` semantics on the
+supported PostgreSQL versions (16 and 18) must be settled by tests before
+PR-E1 begins. Until then the §6.3 identities remain a requirement, not a
+guaranteed property — no part of this document claims they are already
+enforced.
+
 ### 6.4 Proposed audit-table contract **[R] (PR-E1 design input, not implemented)**
+
+**Ownership terminology — four distinct objects [V]/[O]:**
+
+| Object | Owner today / proposed | Notes |
+| --- | --- | --- |
+| the `evidence_outbox` **table** | migrations execute under `SET LOCAL ROLE ponte_owner` (`scripts/migrate.ts:104`; `017` header), so provisioned schema objects are expected to be owned by `ponte_owner`; the Phase 2C.2A measurement recorded `tableowner = ponte` for the **local embedded** environment and explicitly does not describe production (`PHASE2C2A:640–646,697–702`) | production owner must be verified (P12) **[O]** |
+| the **trigger object** on `evidence_outbox` | **not independently owned** — PostgreSQL's `pg_trigger` catalog records no owner column; a trigger is a dependent object of its table, and creating or dropping it is the **table owner's** privilege | never describe the trigger object as "owned by a role"; confirm catalog details on PG 16/18 during PR-E1 **[O]** |
+| the **audit table** | proposed: owned by `ponte_owner`, *or* by a dedicated hardened NOLOGIN role with `ponte_owner` holding only the reset/administration rights it needs | **[O] — blocking decision D2 (§6.7)**; any new role is a provisioning change, out of scope for PR-D |
+| the **audit trigger functions** (outbox row trigger + audit-table guard trigger) | proposed: created by `ponte_owner` (or the dedicated role); **SECURITY INVOKER** (§6.3.1); `EXECUTE` revoked from `PUBLIC` (`PHASE2C2B:104–117`) | effective identity inside an invoker function = `current_user` at fire time **[V]** |
 
 - **Trigger:** row-level on `evidence_outbox` (at minimum `AFTER UPDATE`,
   so the committed new state is known; the same-transaction rule in §6.2
-  applies), owned by a hardened role; fires for **every** writer identity —
-  including `SECURITY DEFINER` execution and owner-elevated writes.
-- **Fields (minimum):** monotonic id; `captured_at` (database clock);
-  `session_user`; `current_user`; statement tag/text (normalized, fixed
-  length); transaction id; row identity (`evidence_outbox.id`, evidence id);
-  old/new `submission_state`; old/new confirmation metadata presence
-  (`confirmed_at`, `confirmed_block_*`, `attestor_address`, `transaction_hash`
-  — values may be summarized as present/absent rather than copied, **[O]**).
-- **Write surface:** `INSERT` granted only to the audit owner; **no
-  `UPDATE`, `DELETE` or `TRUNCATE` grant to any runtime role**; `PUBLIC`
-  revoked; append-only enforced by an immutability trigger following the
-  `anchor_artifact_clearance` precedent (017:24,164) and the append-only
-  `payment_events` pattern (`migrations/010_payment_provider_sandbox.sql:34–54`
-  for actor modeling).
-- **Ownership **[O]**:** a dedicated hardened NOLOGIN role vs the table
-  owner — must be decided in PR-E1 review; it is a provisioning change and
-  therefore out of scope for PR-D.
+  applies), **SECURITY INVOKER** per §6.3.1; fires for **every** writer
+  identity — including `SECURITY DEFINER` execution and owner-elevated
+  writes.
+- **Fields (minimum):** monotonic id; `captured_at` (database clock;
+  `statement_timestamp()` vs `clock_timestamp()` **[O]**); `session_user`;
+  `current_user` (both per §6.3); a **fixed operation identifier** — the
+  trigger's `TG_OP`, the constant table name `evidence_outbox`, and, if
+  adopted, a fixed per-function operation code (**[O]**: no such mechanism
+  exists today — `SET LOCAL` / `set_config` appears nowhere in
+  `src/server/anchor` or `src/server/evidence`, so attributing the exact
+  lifecycle function would require each function to publish a fixed code;
+  that is a PR-E1 code change, not a PR-D one); transaction id; row
+  identity (`evidence_outbox.id`, evidence id); old/new
+  `submission_state`; and before/after **digests** of the protected
+  metadata tuple (next bullet).
+- **Statement attribution — no raw SQL text [R]:** storing arbitrary
+  statement text can capture sensitive literals or other application data
+  (parameters, failure notes, payload material) and is unbounded; the
+  fixed identifiers above, the writer identities and the row state are
+  sufficient for attribution and match the fixed-vocabulary discipline of
+  the anchor log sink (`submission-orchestrator.ts:42`). Raw statement
+  text is **excluded** from the proposed contract.
+- **Metadata integrity — presence alone is insufficient [V]/[R]:**
+  present/absent flags cannot detect a change from one non-null value to
+  another non-null value (e.g. one `confirmed_block_hash` replaced by a
+  different one — both "present"). The contract therefore stores a
+  **canonical, deterministic, domain-separated digest** of the protected
+  before/after metadata tuple — `submission_state`, `confirmed_at`,
+  `confirmed_block_number`, `confirmed_block_hash`, `attestor_address`,
+  `transaction_hash`, `last_failure_*` (exact membership **[O]**) — as
+  `before_digest` / `after_digest` (32 bytes each), using the
+  domain-tagged, length-prefixed SHA-256 convention already established
+  by `ponte_anchor_artifact_fingerprint` (`017:36,237` — "domain tag +
+  length-prefixed OLD artifact values") and `commitmentDigest`
+  (`anchor-verification.ts:176`, domain `ponte.anchor-commitment.v1`),
+  with an explicit NULL marker so both presence and value are covered
+  and sensitive fields are not duplicated into the audit row. Exact tuple
+  membership, domain tag and encoding are **blocking design decision D4
+  (§6.7)** for PR-E1.
+- **Write surface:** `INSERT` only, column-scoped, granted solely to the
+  identities named in §6.3.1; **no `UPDATE`, `DELETE` or `TRUNCATE`
+  grant to any runtime role**; `PUBLIC` revoked; direct `INSERT`s further
+  rejected by the depth guard (§6.3.1); append-only immutability trigger
+  following the `anchor_artifact_clearance` precedent (017:24,164) and the
+  append-only `payment_events` pattern
+  (`migrations/010_payment_provider_sandbox.sql:34–54`).
 - **Fixture reset [V]/[R]:** suites reset `evidence_outbox` through ordered
   helpers whose lock order is a tested invariant
   (`docs/BACKEND_ARCHITECTURE.md:114`; `tests-backend/fixture-reset-lock-order.test.ts`);
   PR-E1 must extend both the reset order and that test to the audit table.
+  Reset order, resetting identity and guard-trigger interaction are
+  **blocking design decision D5 (§6.7)**.
 
 ### 6.5 What append-only does **not** buy (explicit limitation)
 
@@ -601,8 +709,35 @@ part of Mechanism 2 and must be scoped as its own future item if required.
 write (roadmap §7): the worker introduces the first dedicated privileged
 writer, and the audit is what makes any *other divergent writer*
 retroactively visible from day one. PR-D defines this contract; PR-E1
-implements it; PR-E2's worker tests assert that its writes appear in the
-audit with the §6.3 identities.
+implements it — only after the blocking decisions in §6.7 are resolved —
+and PR-E2's worker tests assert that its writes appear in the audit with
+the §6.3 identities.
+
+### 6.7 Blocking design decisions for PR-E1 **[O]**
+
+PR-E1 (the Mechanism 2 migration) **must not begin** until all five
+decisions below are resolved in review and reflected in this document:
+
+- **D1 — audit-function execution identity:** confirm the SECURITY
+  INVOKER design of §6.3.1, including the guard condition and its
+  `pg_trigger_depth()` threshold, with executed tests on PostgreSQL 16
+  and 18. No claim that the §6.3 identities are guaranteed may be made
+  before D1 closes.
+- **D2 — ownership model:** the four ownership roles of §6.4 — production
+  verification of the `evidence_outbox` owner, the audit-table owner, the
+  audit trigger-function owners, and the effective identity inside each —
+  plus the final column-scoped grant matrix.
+- **D3 — write protection:** `INSERT` grants, the depth guard, `PUBLIC`
+  and `EXECUTE` revocations, drift-repair verification, and the defined
+  behaviour of any over-privileged writer that reaches the outbox trigger
+  without an audit `INSERT` grant (fail closed by design **[R]**).
+- **D4 — metadata integrity:** exact digest tuple membership, domain tag,
+  NULL/encoding convention, and whether any raw field retention remains
+  justified alongside the digests.
+- **D5 — fixture-reset behaviour:** reset order and resetting identity
+  for both tables, extension of the lock-order test
+  (`docs/BACKEND_ARCHITECTURE.md:114`), and interaction with the audit
+  guard trigger.
 
 ---
 
@@ -632,16 +767,19 @@ audit with the §6.3 identities.
 | Stage | PR | Content | Acceptance criteria |
 | --- | --- | --- | --- |
 | 1 | **PR-D** (this document) | Architecture + security design, documentation only | Review-approved; all statements trace to source; fail-closed language preserved; CI green; **not merged without review** |
-| 2 | **PR-E1** | Mechanism 2 migration + audit tests (§6 contract) | Every committed `evidence_outbox` transition audited with both identities; append-only enforced by grants + trigger; permission-denied attempts **not** claimed as captured (documented as out of row-trigger scope); fixture reset + lock-order test extended; provisioning catalogue updated; pg16+18 green; no new skips |
+| 2 | **PR-E1** | Mechanism 2 migration + audit tests (§6 contract), **only after §6.7 decisions D1–D5 are resolved** | SECURITY INVOKER audit path captures both §6.3 identities for every committed transition (executed tests, PG 16 + 18); depth guard rejects direct audit inserts; digests detect non-null→non-null metadata changes; no raw SQL text stored; permission-denied attempts **not** claimed as captured (documented as out of row-trigger scope); append-only enforced by grants + triggers with no runtime `UPDATE`/`DELETE`/`TRUNCATE`; fixture reset + lock-order test extended; provisioning catalogue updated; pg16+18 green; no new skips |
 | 3 | **PR-E2** | Confirmable-row enumeration + **dormant** worker skeleton (§5 gates, exit codes, log discipline) | Refuses before any work when any gate fails; enumeration is read-only and index-backed; `CONFIG_MISSING`/`null`-reader/missing-URL all yield refusal; unit + integration green; concurrency with fixture reset still not enabled (P6) |
 | 4 | **PR-E3** | Manifest loader + trusted reader activation — **strictly gated on an independently reviewed, real manifest** | Loader keeps the no-input contract; P8 success-path skips eliminated and passing; manifest-parity green; no env/flag bypass; `CONFIG_MISSING` still unconditional while no manifest exists |
 | 5 | **PR-E4** | Reconciliation + reorganisation handling (wire §4.2 vocabulary; decide post-confirm monitoring) | `confirmed` unreachable via reconcile (tested); budgets/windows/observed-hash enforced; policy documented |
 | 6 | **PR-E5** | Separately authorised operational enablement | Separate approval; URL provisioning; production privilege inspection (P12); scheduling; still Arbitrum Sepolia only; no claim of live funds |
 
 **Hard gates [V/R]:** PR-E1 must not begin until PR-D is reviewed and
-approved. PR-E3 must not begin until a real, independently reviewed manifest
-exists — this document creates no authority for one. No stage may weaken a
-fail-closed condition listed in §2.2.
+approved **and** the five blocking design decisions in §6.7 (execution
+identity, ownership model, write protection, metadata integrity,
+fixture-reset behaviour) are resolved and reflected in this document.
+PR-E3 must not begin until a real, independently reviewed manifest
+exists — this document creates no authority for one. No stage may weaken
+a fail-closed condition listed in §2.2.
 
 ---
 
@@ -725,3 +863,8 @@ does not permit merging or starting any PR-E stage as part of PR-D.
 | fixture-reset lock-order precondition for a worker | `docs/BACKEND_ARCHITECTURE.md:114` |
 | Mechanism 2 not implemented | `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:692–695` |
 | audit-identity expectations (`session_user`/`current_user`) | `scripts/migrate.ts:104`; `scripts/database-operation-runner.ts:116`; `migrations/018_anchor_confirmation_boundary.sql:371–372`; `src/server/evidence/confirmation-store.ts:37–40` |
+| trigger-function hardening precedent (`REVOKE EXECUTE … FROM PUBLIC`) | `docs/PHASE2C2B_PRIVILEGE_MODEL.md:104–117` |
+| drift repair: explicit `REVOKE` then exact re-grant | `docs/PHASE2C2B_PRIVILEGE_MODEL.md:119–124` |
+| domain-tagged, length-prefixed digest convention | `migrations/017_anchor_submission_recovery.sql:36,237`; `src/server/evidence/anchor-verification.ts:176` |
+| no fixed operation-code mechanism in anchor/evidence code | verified absent at `c76bf16` (`SET LOCAL` / `set_config` absent from `src/server/anchor` and `src/server/evidence`) |
+| trigger objects carry no independent owner (`pg_trigger` has no owner column) | PostgreSQL object model — confirm catalog details on PG 16/18 during PR-E1 (D2) |
