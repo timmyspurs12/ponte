@@ -260,6 +260,13 @@ BEGIN
         v_sign := CASE WHEN left(v_off_text, 1) = '-' THEN -1 ELSE 1 END;
         v_hours := substr(v_off_text, 2, 2)::numeric;
         v_minutes := substr(v_off_text, 5, 2)::numeric;
+        -- Offset range validation, matching the TypeScript oracle: hours
+        --0-23, minutes0-59 (`+24:00`, `+01:60`, `+99:99` are rejected).
+        IF v_hours > 23 OR v_minutes > 59 THEN
+          RAISE EXCEPTION 'field % timestamp offset out of range: %',
+            v_field, v_off_text
+            USING ERRCODE = '22023';
+        END IF;
         v_off := v_sign * (v_hours * 3600 + v_minutes * 60);
       END IF;
       IF v_wall !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}' THEN
@@ -351,6 +358,9 @@ RETURNS trigger
 LANGUAGE plpgsql
 SECURITY INVOKER
 SET search_path = pg_catalog, public, pg_temp
+SET DateStyle = 'ISO, MDY'
+SET TimeZone = 'UTC'
+SET bytea_output = 'hex'
 AS $function$
 DECLARE
   v_op text;
@@ -479,10 +489,12 @@ REVOKE EXECUTE ON FUNCTION enforce_evidence_outbox_audit_insert() FROM PUBLIC;
 -- -----------------------------------------------------------------------------
 REVOKE ALL ON TABLE evidence_outbox_audit FROM PUBLIC;
 
+-- Nine columns only: the capture trigger supplies them explicitly and lets
+-- `captured_at` take its DEFAULT clock_timestamp(), which needs no column
+-- privilege (privileges apply only to columns named in the INSERT list).
 GRANT INSERT (
   evidence_id, operation, session_user_name, current_user_name,
-  trigger_depth, before_state, after_state, before_digest, after_digest,
-  captured_at
+  trigger_depth, before_state, after_state, before_digest, after_digest
 ) ON evidence_outbox_audit
   TO ponte_app_login, ponte_anchor_transition, ponte_anchor_confirm,
      ponte_owner;
@@ -506,6 +518,9 @@ DECLARE
   v_col text[];
   v_src text;
   v_tgtype integer;
+  v_enabled text;
+  v_actual text;
+  v_expected text;
 BEGIN
   v_relid := to_regclass('evidence_outbox_audit');
   IF v_relid IS NULL THEN
@@ -540,23 +555,34 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- Exact column-scoped INSERT for the four writers, effective privilege.
+  -- Exact column-scoped INSERT for the four writers: the nine approved
+  -- columns and nothing else — the COMPLETE column ACL entry set per writer
+  -- must equal the approved set (presence-only checks would allow extras).
   v_col := ARRAY[
     'evidence_id', 'operation', 'session_user_name', 'current_user_name',
     'trigger_depth', 'before_state', 'after_state', 'before_digest',
-    'after_digest', 'captured_at'
+    'after_digest'
   ];
+  SELECT string_agg(u.col || ':INSERT', ',' ORDER BY u.col)
+    INTO v_expected
+    FROM unnest(v_col) AS u(col);
   FOREACH v_role IN ARRAY ARRAY[
     'ponte_app_login', 'ponte_anchor_transition',
     'ponte_anchor_confirm', 'ponte_owner'
   ] LOOP
-    FOREACH v_one IN ARRAY v_col LOOP
-      IF NOT has_column_privilege(v_role::name, v_relid, v_one, 'INSERT') THEN
-        RAISE EXCEPTION
-          'audit verification: % must hold INSERT on audit column %',
-          v_role, v_one;
-      END IF;
-    END LOOP;
+    SELECT string_agg(att.attname || ':' || acl.privilege_type,
+                      ',' ORDER BY att.attname, acl.privilege_type)
+      INTO v_actual
+      FROM pg_attribute att
+      JOIN pg_class c ON c.oid = att.attrelid,
+      LATERAL aclexplode(att.attacl) acl
+     WHERE c.oid = v_relid
+       AND acl.grantee = to_regrole(v_role);
+    IF v_actual IS DISTINCT FROM v_expected THEN
+      RAISE EXCEPTION
+        'audit verification: % column ACL set must be exactly the approved INSERT set (got %, want %)',
+        v_role, COALESCE(v_actual, '<none>'), v_expected;
+    END IF;
   END LOOP;
   -- The three column-grant writers must hold nothing beyond INSERT.
   -- (`ponte_owner` is excluded: it owns the table and inherently holds every
@@ -618,9 +644,10 @@ BEGIN
       'audit verification: expected3 CHECK constraints, found %', v_count;
   END IF;
 
-  -- Capture trigger present, enabled, AFTER+ROW+INSERT/UPDATE/DELETE,
-  -- pointing at the capture function.
-  SELECT t.tgtype INTO v_tgtype
+  -- Capture trigger present, enabled in the ordinary 'O' state (not merely
+  -- "not D": 'R' would fire only in replica mode), AFTER+ROW+INSERT/UPDATE/
+  -- DELETE, pointing at the capture function.
+  SELECT t.tgtype, t.tgenabled::text INTO v_tgtype, v_enabled
     FROM pg_trigger t
    WHERE t.tgrelid = 'evidence_outbox'::regclass
      AND t.tgname = 'audit_outbox_row'
@@ -637,18 +664,15 @@ BEGIN
       'audit verification: audit_outbox_row has unexpected tgtype % (want29)',
       v_tgtype;
   END IF;
-  IF EXISTS (
-    SELECT 1 FROM pg_trigger t
-     WHERE t.tgrelid = 'evidence_outbox'::regclass
-       AND t.tgname = 'audit_outbox_row'
-       AND NOT t.tgisinternal
-       AND t.tgenabled = 'D'
-  ) THEN
-    RAISE EXCEPTION 'audit verification: audit_outbox_row is disabled';
+  IF v_enabled <> 'O' THEN
+    RAISE EXCEPTION
+      'audit verification: audit_outbox_row tgenabled is % (want O)',
+      v_enabled;
   END IF;
 
-  -- Guard trigger present, BEFORE+ROW+INSERT (tgtype =1+2+4 =7).
-  SELECT t.tgtype INTO v_tgtype
+  -- Guard trigger present, enabled in the ordinary 'O' state,
+  -- BEFORE+ROW+INSERT (tgtype =1+2+4 =7).
+  SELECT t.tgtype, t.tgenabled::text INTO v_tgtype, v_enabled
     FROM pg_trigger t
    WHERE t.tgrelid = v_relid
      AND t.tgname = 'enforce_evidence_outbox_audit_insert'
@@ -661,6 +685,11 @@ BEGIN
     RAISE EXCEPTION
       'audit verification: guard trigger has unexpected tgtype % (want7)',
       v_tgtype;
+  END IF;
+  IF v_enabled <> 'O' THEN
+    RAISE EXCEPTION
+      'audit verification: enforce_evidence_outbox_audit_insert tgenabled is % (want O)',
+      v_enabled;
   END IF;
 
   -- Function ownership, invoker mode, pinned search_path, volatility.
@@ -687,6 +716,31 @@ BEGIN
     IF v_grantable THEN
       RAISE EXCEPTION 'audit verification: audit function must be INVOKER mode';
     END IF;
+  END LOOP;
+  -- The capture function additionally pins DateStyle, TimeZone and
+  -- bytea_output so `to_jsonb(NEW)` serialization is independent of the
+  -- caller's session GUCs (bytea must be `\\x` hex; timestamps ISO/UTC).
+  SELECT p.proconfig INTO v_config
+    FROM pg_proc p
+   WHERE p.oid = to_regprocedure('audit_outbox_row()');
+  IF v_config IS DISTINCT FROM ARRAY[
+    'search_path=pg_catalog, public, pg_temp',
+    'DateStyle=ISO, MDY',
+    'TimeZone=UTC',
+    'bytea_output=hex'
+  ]::text[] THEN
+    RAISE EXCEPTION
+      'audit verification: capture function proconfig drift: %',
+      v_config;
+  END IF;
+  FOR v_role, v_config IN
+    SELECT p.proowner::regrole::text, p.proconfig
+      FROM pg_proc p
+     WHERE p.oid IN (
+       to_regprocedure('ponte_evidence_outbox_digest(jsonb)'),
+       to_regprocedure('enforce_evidence_outbox_audit_insert()')
+     )
+  LOOP
     IF v_config IS DISTINCT FROM
        ARRAY['search_path=pg_catalog, public, pg_temp']::text[] THEN
       RAISE EXCEPTION

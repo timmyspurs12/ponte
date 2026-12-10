@@ -760,7 +760,6 @@ export const AUDIT_INSERT_COLUMNS = [
   "after_state",
   "before_digest",
   "after_digest",
-  "captured_at",
 ] as const;
 /** The DB-side PONTE_EVIDENCE_OUTBOX_AUDIT_V1 digest helper. */
 export const AUDIT_DIGEST_FUNCTION = {
@@ -2395,7 +2394,14 @@ END $$;`,
     `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(${AUDIT_DIGEST_FUNCTION.args}) TO ${app}, ${ANCHOR_TRANSITION_ROLE}, ${ANCHOR_CONFIRM_ROLE};`,
   );
   for (const role of AUDIT_WRITER_ROLES) {
+    // Clear any retired column grant (the former `captured_at` INSERT from
+    // an earlier revision) before applying the approved nine-column set.
+    // This is deliberately a COLUMN-scoped revoke: a table-level
+    // `REVOKE ALL ... FROM ponte_owner` would record an explicit empty ACL
+    // (relacl = '{}') and strip the owner's implicit table rights, which
+    // live only while relacl IS NULL — breaking every owner-elevated read.
     ownerInner.push(
+      `REVOKE INSERT (captured_at) ON TABLE ${PONTE_SCHEMA}.${AUDIT_TABLE} FROM ${role};`,
       `GRANT INSERT (${AUDIT_INSERT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.${AUDIT_TABLE} TO ${role};`,
     );
   }
@@ -3909,8 +3915,9 @@ BEGIN
     RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} holds column privileges outside the confirmation tables and the audit table (% entries)', v_count;
   END IF;
   -- PR-E1: on the audit table this identity is one of the four approved
-  -- writers — exactly the ten INSERT entries and nothing else (verified
-  -- per-column by the audit-objects:verify step as well).
+  -- writers — exactly the nine INSERT entries (the capture trigger supplies
+  -- the columns explicitly and captured_at takes its DEFAULT) and nothing
+  -- else (verified per-column by the audit-objects:verify step as well).
   SELECT COUNT(*) INTO v_count
     FROM pg_attribute att
     JOIN pg_class c ON c.oid = att.attrelid
@@ -3919,8 +3926,8 @@ BEGIN
    WHERE ns.nspname = '${PONTE_SCHEMA}'
      AND c.relname = '${AUDIT_TABLE}'
      AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}');
-  IF v_count <> 10 THEN
-    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} must hold exactly 10 column privilege entries on ${AUDIT_TABLE} (found %)', v_count;
+  IF v_count <> 9 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} must hold exactly 9 column privilege entries on ${AUDIT_TABLE} (found %)', v_count;
   END IF;
   -- No table-level (or sequence-level) ACL entry for the function owner
   -- anywhere: its access is column-scoped by construction.
@@ -4007,6 +4014,9 @@ DECLARE
   v_one text;
   v_src text;
   v_tgtype integer;
+  v_enabled text;
+  v_actual text;
+  v_expected text;
   v_cols CONSTANT text[] := ARRAY[${AUDIT_INSERT_COLUMNS.map((c) => `'${c}'`).join(", ")}];
 BEGIN
   v_relid := to_regclass('${PONTE_SCHEMA}.${AUDIT_TABLE}');
@@ -4040,12 +4050,25 @@ BEGIN
   -- The four writers hold the column-scoped INSERT (for ponte_owner that
   -- falls out of ownership); the three column-grant writers must hold nothing
   -- beyond INSERT.
+  -- The COMPLETE column ACL entry set per writer must equal the approved
+  -- nine-column INSERT set — presence-only checks would allow extras.
+  SELECT string_agg(u.col || ':INSERT', ',' ORDER BY u.col)
+    INTO v_expected
+    FROM unnest(v_cols) AS u(col);
   FOREACH v_role IN ARRAY ARRAY[${AUDIT_WRITER_ROLES.map((r) => `'${r}'`).join(", ")}] LOOP
-    FOREACH v_one IN ARRAY v_cols LOOP
-      IF NOT has_column_privilege(v_role::name, v_relid, v_one, 'INSERT') THEN
-        RAISE EXCEPTION 'audit verify: % must hold INSERT on %.%', v_role, '${AUDIT_TABLE}', v_one;
-      END IF;
-    END LOOP;
+    SELECT string_agg(att.attname || ':' || acl.privilege_type,
+                      ',' ORDER BY att.attname, acl.privilege_type)
+      INTO v_actual
+      FROM pg_attribute att
+      JOIN pg_class c ON c.oid = att.attrelid,
+      LATERAL aclexplode(att.attacl) acl
+     WHERE c.oid = v_relid
+       AND acl.grantee = to_regrole(v_role);
+    IF v_actual IS DISTINCT FROM v_expected THEN
+      RAISE EXCEPTION
+        'audit verify: % column ACL set must be exactly the approved INSERT set (got %, want %)',
+        v_role, COALESCE(v_actual, '<none>'), v_expected;
+    END IF;
   END LOOP;
   FOREACH v_role IN ARRAY ARRAY[${[APP_LOGIN_ROLE, ANCHOR_TRANSITION_ROLE, ANCHOR_CONFIRM_ROLE]
     .map((r) => `'${r}'`)
@@ -4106,10 +4129,11 @@ BEGIN
     RAISE EXCEPTION 'audit verify: expected3 CHECK constraints, found %', v_count;
   END IF;
 
-  -- Capture trigger: present, enabled, AFTER+ROW+INSERT/UPDATE/DELETE.
-  -- Measured tgtype encoding: AFTER carries no bit (absence of BEFORE), so
-  -- ROW|AFTER|INSERT|UPDATE|DELETE = 1+4+8+16 = 29 (BEFORE variant = 31).
-  SELECT t.tgtype INTO v_tgtype
+  -- Capture trigger: present, enabled in the ordinary 'O' state (not merely
+  -- "not D": 'R' would fire only in replica mode), AFTER+ROW+INSERT/UPDATE/
+  -- DELETE. Measured tgtype encoding: AFTER carries no bit (absence of
+  -- BEFORE), so ROW|AFTER|INSERT|UPDATE|DELETE = 1+4+8+16 = 29.
+  SELECT t.tgtype, t.tgenabled::text INTO v_tgtype, v_enabled
     FROM pg_trigger t
    WHERE t.tgrelid = '${PONTE_SCHEMA}.evidence_outbox'::regclass
      AND t.tgname = 'audit_outbox_row' AND NOT t.tgisinternal;
@@ -4119,17 +4143,13 @@ BEGIN
   IF v_tgtype <> 29 THEN
     RAISE EXCEPTION 'audit verify: audit_outbox_row tgtype % (want29)', v_tgtype;
   END IF;
-  IF EXISTS (
-    SELECT 1 FROM pg_trigger t
-     WHERE t.tgrelid = '${PONTE_SCHEMA}.evidence_outbox'::regclass
-       AND t.tgname = 'audit_outbox_row' AND NOT t.tgisinternal
-       AND t.tgenabled = 'D'
-  ) THEN
-    RAISE EXCEPTION 'audit verify: audit_outbox_row is disabled';
+  IF v_enabled <> 'O' THEN
+    RAISE EXCEPTION 'audit verify: audit_outbox_row tgenabled % (want O)', v_enabled;
   END IF;
 
-  -- Guard trigger: present, BEFORE+ROW+INSERT (7).
-  SELECT t.tgtype INTO v_tgtype
+  -- Guard trigger: present, enabled in the ordinary 'O' state,
+  -- BEFORE+ROW+INSERT (7).
+  SELECT t.tgtype, t.tgenabled::text INTO v_tgtype, v_enabled
     FROM pg_trigger t
    WHERE t.tgrelid = v_relid
      AND t.tgname = 'enforce_evidence_outbox_audit_insert'
@@ -4140,6 +4160,25 @@ BEGIN
   IF v_tgtype <> 7 THEN
     RAISE EXCEPTION 'audit verify: guard trigger tgtype % (want7)', v_tgtype;
   END IF;
+  IF v_enabled <> 'O' THEN
+    RAISE EXCEPTION 'audit verify: enforce_evidence_outbox_audit_insert tgenabled % (want O)', v_enabled;
+  END IF;
+
+  -- No runtime identity holds direct TRUNCATE on evidence_outbox: the
+  -- row-level capture trigger does not fire for TRUNCATE, so a direct
+  -- TRUNCATE would silently destroy rows without an audit record.
+  -- ponte_owner is excluded — the trusted-owner boundary is documented,
+  -- and the fixture reset truncates both tables together by design.
+  FOREACH v_role IN ARRAY ARRAY[
+    '${APP_ROLE}', '${APP_LOGIN_ROLE}', '${ANCHOR_TRANSITION_ROLE}',
+    '${ANCHOR_CONFIRM_ROLE}', '${ANCHOR_OPERATOR_ROLE}',
+    '${ANCHOR_CONFIRMER_ROLE}', '${REWRAP_OPERATOR_ROLE}',
+    '${MIGRATOR_ROLE}', '${ROUTING_LOCK_ROLE}', '${DEK_REWRAP_ROLE}'
+  ] LOOP
+    IF has_table_privilege(v_role, '${PONTE_SCHEMA}.evidence_outbox'::regclass, 'TRUNCATE') THEN
+      RAISE EXCEPTION 'audit verify: % holds TRUNCATE on evidence_outbox', v_role;
+    END IF;
+  END LOOP;
 
   -- Function properties: owner, invoker mode, pinned search_path, volatility.
   FOR v_role, v_config, v_mode IN
@@ -4157,6 +4196,30 @@ BEGIN
     IF v_mode THEN
       RAISE EXCEPTION 'audit verify: audit functions must be SECURITY INVOKER';
     END IF;
+  END LOOP;
+  -- The capture function pins DateStyle, TimeZone and bytea_output on top of
+  -- search_path so to_jsonb(NEW) serialization is GUC-independent (bytea
+  -- must stay hex; timestamps ISO/UTC) — the other two helpers pin only
+  -- search_path.
+  SELECT p.proconfig INTO v_config
+    FROM pg_proc p
+   WHERE p.oid = to_regprocedure('${PONTE_SCHEMA}.audit_outbox_row()');
+  IF v_config IS DISTINCT FROM ARRAY[
+    'search_path=pg_catalog, public, pg_temp',
+    'DateStyle=ISO, MDY',
+    'TimeZone=UTC',
+    'bytea_output=hex'
+  ]::text[] THEN
+    RAISE EXCEPTION 'audit verify: capture function proconfig drift: %', v_config;
+  END IF;
+  FOR v_role, v_config IN
+    SELECT p.proowner::regrole::text, p.proconfig
+      FROM pg_proc p
+     WHERE p.oid IN (
+       to_regprocedure('${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(jsonb)'),
+       to_regprocedure('${PONTE_SCHEMA}.enforce_evidence_outbox_audit_insert()')
+     )
+  LOOP
     IF v_config IS DISTINCT FROM ARRAY['search_path=pg_catalog, public, pg_temp']::text[] THEN
       RAISE EXCEPTION 'audit verify: audit function search_path drift: %', v_config;
     END IF;

@@ -285,6 +285,33 @@ test("digest timestamps: pre-epoch, offsets and six-digit precision agree SQL vs
       await assert.rejects(sqlDigest(client, state));
     });
 
+    await t.test("out-of-range UTC offsets are rejected on both sides", async () => {
+      // The SQL digest validates the offset range like the TypeScript oracle
+      // (hours 0-23, minutes 0-59) instead of letting the seconds
+      // conversion silently accept garbage; rejection carries SQLSTATE
+      // 22023 (invalid_parameter_value).
+      for (const offset of ["+24:00", "+01:60", "+99:99"]) {
+        const state = {
+          ...V1,
+          confirmed_at: `2026-12-05T01:02:03.123456${offset}`,
+        };
+        assert.throws(
+          () => auditDigest(state),
+          AuditDigestError,
+          `oracle must reject ${offset}`,
+        );
+        await assert.rejects(
+          () => sqlDigest(client, state),
+          (error: unknown) =>
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            (error as { code?: string }).code === "22023",
+          `SQL must reject ${offset} with SQLSTATE 22023`,
+        );
+      }
+    });
+
     await t.test("malformed timestamps are rejected on both sides", async () => {
       for (const bad of [
         "not-a-date",

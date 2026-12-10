@@ -506,4 +506,91 @@ describe("evidence_outbox audit capture", { skip: !provisioned }, () => {
       "the outbox row itself must be gone",
     );
   });
+
+  test("capture serialization is GUC-independent under hostile session settings", async () => {
+    const row = await seedAnchorRow();
+    const transactionHash = "11".repeat(32);
+    const attestorAddress = "aa".repeat(20);
+    const confirmedAt = "2026-12-05T01:02:03.123456Z";
+
+    const before = await auditRowsFor(row.outboxId);
+    const maxId = before.reduce((m, r) => Math.max(m, r.id), 0);
+
+    // The UPDATE runs inside one transaction whose session GUCs are hostile
+    // to the serialization contract. The capture function pins its own
+    // DateStyle/TimeZone/bytea_output, so the committed after_state must
+    // still be ISO/UTC with hex bytea regardless of these settings. SET
+    // LOCAL keeps the GUCs scoped to this transaction.
+    await withRole("ponte_owner", async (db) => {
+      await db.query("SET LOCAL DateStyle = 'SQL, DMY'");
+      await db.query("SET LOCAL TimeZone = 'Asia/Tokyo'");
+      await db.query("SET LOCAL bytea_output = 'escape'");
+      // The four artifact columns must move together (all-or-nothing
+      // CHECK); the confirmation fields ride along as a full shape.
+      await db.query(
+        `UPDATE evidence_outbox
+            SET transaction_nonce = $1::numeric,
+                calldata_hash = $2::bytea,
+                transaction_hash = $3::bytea,
+                signed_transaction = $4::bytea,
+                submitted_at = $5::timestamptz,
+                confirmed_at = $6::timestamptz,
+                confirmed_block_number = $7::numeric,
+                confirmed_block_hash = $8::bytea,
+                attestor_address = $9::bytea
+          WHERE id = $10`,
+        [
+          7,
+          `\\x${"22".repeat(32)}`,
+          `\\x${transactionHash}`,
+          `\\x${"33".repeat(64)}`,
+          confirmedAt,
+          confirmedAt,
+          12345678,
+          `\\x${"44".repeat(32)}`,
+          `\\x${attestorAddress}`,
+          row.outboxId,
+        ],
+      );
+    });
+
+    const captured = (await auditRowsFor(row.outboxId)).filter(
+      (r) => r.id > maxId,
+    );
+    const update = captured.find((r) => r.operation === "UPDATE");
+    assert.ok(update, "the hostile-GUC UPDATE must be captured");
+    const state = update.after_state as Record<string, unknown>;
+
+    // bytea_output pinning: unpinned, 'escape' would serialize bytea as
+    // octal escapes instead of \x-prefixed hex.
+    assert.equal(
+      typeof state.transaction_hash === "string" &&
+        state.transaction_hash.startsWith("\\x") &&
+        state.transaction_hash.length === 2 + 64,
+      true,
+      `after_state.transaction_hash must be \\x-hex (got ${String(
+        state.transaction_hash,
+      ).slice(0, 32)})`,
+    );
+    assert.equal(
+      typeof state.attestor_address === "string" &&
+        state.attestor_address.startsWith("\\x") &&
+        state.attestor_address.length === 2 + 40,
+      true,
+      `after_state.attestor_address must be \\x-hex (got ${String(
+        state.attestor_address,
+      ).slice(0, 32)})`,
+    );
+    // DateStyle/TimeZone pinning: timestamptz serializes as canonical ISO
+    // UTC text (+00:00), not the session's local spelling — under
+    // TimeZone='Asia/Tokyo' an unpinned capture would say +09:00.
+    assert.equal(
+      state.confirmed_at,
+      "2026-12-05T01:02:03.123456+00:00",
+      "after_state.confirmed_at must be canonical ISO UTC text",
+    );
+    // The recorded digests match the TypeScript oracle for the captured
+    // states — SQL/TS parity holds under the hostile GUCs too.
+    assertDigestIntegrity(update);
+  });
 });

@@ -27,15 +27,19 @@
 
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { Client, type PoolClient } from "pg";
 import { fixtureScopeAvailable } from "./helpers/fixtures";
 import { testDatabaseIdentities } from "./helpers/database-identities";
+import { safePool } from "./helpers/safe-pool";
+import { provisionDatabasePhase2 } from "../src/server/database-provisioning";
 
 const provisioned =
   fixtureScopeAvailable() && process.env.PONTE_TEST_APP_IDENTITY === "1";
 
 const { adminUrl } = testDatabaseIdentities();
 
+/** The nine columns the capture trigger supplies explicitly. */
 const AUDIT_COLS = [
   "evidence_id",
   "operation",
@@ -46,7 +50,6 @@ const AUDIT_COLS = [
   "after_state",
   "before_digest",
   "after_digest",
-  "captured_at",
 ];
 
 const WRITERS = [
@@ -352,6 +355,30 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
           );
           assert.equal(insert, true, `${role} must hold INSERT on ${col}`);
         }
+        // The COMPLETE column-grant set must equal the approved nine-column
+        // INSERT set — presence-only checks would allow extra column grants
+        // (such as the retired `captured_at` grant).
+        const { actualSet } = await one<{ actualSet: string | null }>(
+          db,
+          `SELECT string_agg(att.attname || ':' || acl.privilege_type,
+                             ',' ORDER BY att.attname, acl.privilege_type)
+                    AS "actualSet"
+             FROM pg_attribute att
+             JOIN pg_class c ON c.oid = att.attrelid,
+             LATERAL aclexplode(att.attacl) acl
+            WHERE c.oid = 'evidence_outbox_audit'::regclass
+              AND acl.grantee = to_regrole($1::text)`,
+          [role],
+        );
+        const expectedSet = [...AUDIT_COLS]
+          .sort()
+          .map((c) => `${c}:INSERT`)
+          .join(",");
+        assert.equal(
+          actualSet,
+          expectedSet,
+          `${role}'s complete audit column ACL must be exactly the approved INSERT set`,
+        );
       }
       // The three column-grant writers hold INSERT and nothing more.
       for (const role of WRITERS.filter((r) => r !== "ponte_owner")) {
@@ -548,10 +575,20 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
           false,
           `${fn} must be SECURITY INVOKER`,
         );
+        // The capture function pins DateStyle/TimeZone/bytea_output on top of
+        // search_path so capture serialization is GUC-independent; the other
+        // two helpers pin search_path only.
         assert.deepEqual(
           props.proconfig,
-          ["search_path=pg_catalog, public, pg_temp"],
-          `${fn} must carry the pinned search_path`,
+          fn === "audit_outbox_row()"
+            ? [
+                "search_path=pg_catalog, public, pg_temp",
+                "DateStyle=ISO, MDY",
+                "TimeZone=UTC",
+                "bytea_output=hex",
+              ]
+            : ["search_path=pg_catalog, public, pg_temp"],
+          `${fn} must carry its pinned GUC configuration`,
         );
       }
       const { volatility } = await one<{ volatility: string }>(
@@ -625,7 +662,8 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
       // Measured encoding: AFTER carries no bit (absence of BEFORE), so
       // ROW|AFTER|INSERT|UPDATE|DELETE = 1 + 4 + 8 + 16 = 29.
       assert.equal(capture.tgtype, 29, "capture trigger must be AFTER ROW INSERT/UPDATE/DELETE");
-      assert.notEqual(capture.tgenabled, "D", "capture trigger must be enabled");
+      // Exactly 'O' — 'R' (replica-only) and 'D' (disabled) are both wrong.
+      assert.equal(capture.tgenabled, "O", "capture trigger must be tgenabled='O'");
       assert.equal(capture.tgfname, "audit_outbox_row");
 
       const guard = await one<{
@@ -643,7 +681,8 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
       );
       // ROW|BEFORE|INSERT = 1 + 2 + 4.
       assert.equal(guard.tgtype, 7, "guard trigger must be BEFORE ROW INSERT");
-      assert.notEqual(guard.tgenabled, "D", "guard trigger must be enabled");
+      // Exactly 'O' — 'R' (replica-only) and 'D' (disabled) are both wrong.
+      assert.equal(guard.tgenabled, "O", "guard trigger must be tgenabled='O'");
       assert.equal(guard.tgfname, "enforce_evidence_outbox_audit_insert");
 
       // The guard source still carries both halves of the strong guard.
@@ -719,6 +758,142 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
         );
         assert.equal(can, false, `operator must hold no ${priv} on the outbox`);
       }
+      // No runtime identity holds direct TRUNCATE on the outbox: the
+      // row-level capture trigger does not fire for TRUNCATE, so a direct
+      // TRUNCATE would destroy rows without an audit record. ponte_owner
+      // (the trusted-owner boundary, used by the fixture reset) is
+      // excluded by design.
+      for (const role of [
+        ...WRITERS.filter((r) => r !== "ponte_owner"),
+        ...NON_WRITERS,
+      ]) {
+        const { can } = await one<{ can: boolean }>(
+          db,
+          `SELECT has_table_privilege($1::name, 'evidence_outbox'::regclass, 'TRUNCATE') AS can`,
+          [role],
+        );
+        assert.equal(
+          can,
+          false,
+          `${role} must hold no TRUNCATE on the outbox`,
+        );
+      }
+    });
+  });
+
+  test("audit verification rejects DISABLE and ENABLE REPLICA on either trigger, then recovers", async () => {
+    if (!adminUrl) {
+      throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
+    }
+    // Extract the committed migration's verification block (the file holds
+    // exactly one DO block; the function bodies are $function$-delimited).
+    const migration019 = readFileSync(
+      new URL("../migrations/019_evidence_outbox_audit.sql", import.meta.url),
+      "utf8",
+    );
+    const verifyDo = migration019.match(/DO \$\$[\s\S]*?\$\$;/)?.[0];
+    assert.ok(verifyDo, "migration019 verification block must be extractable");
+
+    // Baseline: the committed verification passes against the live state.
+    await withAdmin(async (db) => {
+      await db.query(verifyDo);
+    });
+
+    const cases = [
+      { trigger: "audit_outbox_row", table: "evidence_outbox" },
+      {
+        trigger: "enforce_evidence_outbox_audit_insert",
+        table: "evidence_outbox_audit",
+      },
+    ] as const;
+    const states = ["DISABLE TRIGGER", "ENABLE REPLICA TRIGGER"] as const;
+
+    for (const { trigger, table } of cases) {
+      for (const state of states) {
+        const label = `${state} ${trigger}`;
+        // Commit the deliberate state change so the Phase2 pool (its own
+        // connections) observes it. ALTER TABLE ... TRIGGER requires
+        // table ownership, hence SET LOCAL ROLE ponte_owner.
+        await withAdmin(async (db) => {
+          await db.query("BEGIN");
+          try {
+            await db.query("SET LOCAL ROLE ponte_owner");
+            await db.query(`ALTER TABLE ${table} ${state} ${trigger}`);
+            await db.query("COMMIT");
+          } catch (error) {
+            await db.query("ROLLBACK");
+            throw error;
+          }
+        });
+        try {
+          // The migration verification must reject the state...
+          await withAdmin(async (db) => {
+            await assert.rejects(
+              () => db.query(verifyDo),
+              (error: unknown) =>
+                error instanceof Error && error.message.includes("tgenabled"),
+              `${label}: migration019 verification must reject the state`,
+            );
+          });
+          // ...and so must the bootstrap-gated Phase2 audit-objects:verify.
+          // Phase2 elevates for its role/membership steps, so it runs on the
+          // bootstrap superuser connection (the suite is gated on it).
+          const bootstrap = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+          if (!bootstrap) {
+            throw new Error(
+              "PONTE_BOOTSTRAP_DATABASE_URL is required for the phase2 rejection check",
+            );
+          }
+          const pool = safePool({ connectionString: bootstrap, max: 1 });
+          try {
+            await assert.rejects(
+              () =>
+                provisionDatabasePhase2(pool, {
+                  allowScratchSchemaCreates: true,
+                }),
+              (error: unknown) =>
+                error instanceof Error && error.message.includes("tgenabled"),
+              `${label}: phase2 audit-objects:verify must reject the state`,
+            );
+          } finally {
+            await pool.end();
+          }
+        } finally {
+          // ENABLE TRIGGER restores the ordinary 'O' state from either 'D'
+          // or 'R'; run unconditionally so a failed assertion cannot leave
+          // the shared database with a deliberately broken trigger.
+          await withAdmin(async (db) => {
+            await db.query("BEGIN");
+            try {
+              await db.query("SET LOCAL ROLE ponte_owner");
+              await db.query(`ALTER TABLE ${table} ENABLE TRIGGER ${trigger}`);
+              await db.query("COMMIT");
+            } catch (error) {
+              await db.query("ROLLBACK");
+              throw error;
+            }
+          });
+        }
+      }
+    }
+
+    // Recovery: both triggers are back in the ordinary 'O' state and the
+    // committed verification passes again.
+    const { states: restored } = await withAdmin(async (db) =>
+      one<{ states: string[] }>(
+        db,
+        `SELECT array_agg(t.tgenabled::text ORDER BY t.tgname) AS states
+           FROM pg_trigger t
+          WHERE t.tgname IN (
+                  'audit_outbox_row',
+                  'enforce_evidence_outbox_audit_insert'
+                )
+            AND NOT t.tgisinternal`,
+      ),
+    );
+    assert.deepEqual(restored, ["O", "O"], "both triggers must be 'O' again");
+    await withAdmin(async (db) => {
+      await db.query(verifyDo);
     });
   });
 });
