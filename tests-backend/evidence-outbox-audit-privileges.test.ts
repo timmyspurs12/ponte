@@ -1,0 +1,724 @@
+/**
+ * PR-E1 — independent catalogue verification of the audit privilege surface
+ * (provisioning item): role attributes, membership + SET ROLE options,
+ * schema/database CREATE-TEMP denial, the exact audit column-INSERT grants,
+ * function EXECUTE ACLs and ownership, trigger definitions, search-path and
+ * volatility pinning, and default ACLs.
+ *
+ * These assertions read the catalogue directly (via the administrative
+ * identity, which is non-superuser and has no elevated grants of its own), so
+ * they do not reuse the provisioning report's own queries: an independent
+ * check must not share code with the thing it checks.
+ *
+ * Approved surface under test (migration 019 + Phase 2):
+ *
+ *   - `evidence_outbox_audit` is owned by `ponte_owner`, holds no
+ *     table-level privilege for anyone, and grants column-scoped INSERT to
+ *     exactly the four writer identities — the application login among them,
+ *     because it is a legitimate writer that must hold the audit INSERT
+ *     grant for sealing (its capture trigger runs under that identity);
+ *   - the digest helper's EXECUTE ACL is exactly owner + `ponte_app` +
+ *     `ponte_anchor_transition` + `ponte_anchor_confirm` (the application
+ *     session inherits through the group — direct function grants on the
+ *     login remain drift);
+ *   - PUBLIC holds nothing; no runtime role gained CREATE, TEMP or an
+ *     additional SET ROLE capability from the audit work.
+ */
+
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { Client, type PoolClient } from "pg";
+import { fixtureScopeAvailable } from "./helpers/fixtures";
+import { testDatabaseIdentities } from "./helpers/database-identities";
+
+const provisioned =
+  fixtureScopeAvailable() && process.env.PONTE_TEST_APP_IDENTITY === "1";
+
+const { adminUrl } = testDatabaseIdentities();
+
+const AUDIT_COLS = [
+  "evidence_id",
+  "operation",
+  "session_user_name",
+  "current_user_name",
+  "trigger_depth",
+  "before_state",
+  "after_state",
+  "before_digest",
+  "after_digest",
+  "captured_at",
+];
+
+const WRITERS = [
+  "ponte_app_login",
+  "ponte_anchor_transition",
+  "ponte_anchor_confirm",
+  "ponte_owner",
+] as const;
+
+const NON_WRITERS = [
+  "ponte_app",
+  "ponte_anchor_operator",
+  "ponte_anchor_confirmer",
+  "ponte_rewrap_operator",
+  "ponte_migrator",
+  "ponte_routing_lock",
+  "ponte_dek_rewrap",
+] as const;
+
+const MANAGED_ROLES = [
+  "ponte_owner",
+  "ponte_app",
+  "ponte_app_login",
+  "ponte_migrator",
+  "ponte_rewrap_operator",
+  "ponte_routing_lock",
+  "ponte_dek_rewrap",
+  "ponte_anchor_transition",
+  "ponte_anchor_operator",
+  "ponte_anchor_confirm",
+  "ponte_anchor_confirmer",
+] as const;
+
+const LOGIN_ROLES = [
+  "ponte_app_login",
+  "ponte_migrator",
+  "ponte_rewrap_operator",
+  "ponte_anchor_operator",
+  "ponte_anchor_confirmer",
+] as const;
+
+const NOLOGIN_ROLES = [
+  "ponte_owner",
+  "ponte_app",
+  "ponte_routing_lock",
+  "ponte_dek_rewrap",
+  "ponte_anchor_transition",
+  "ponte_anchor_confirm",
+] as const;
+
+async function withAdmin<T>(run: (db: Client) => Promise<T>): Promise<T> {
+  if (!adminUrl) {
+    throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
+  }
+  const client = new Client({ connectionString: adminUrl });
+  await client.connect();
+  try {
+    return await run(client);
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+async function one<T extends Record<string, unknown>>(
+  db: Client | PoolClient,
+  sql: string,
+  values: unknown[] = [],
+): Promise<T> {
+  const result = await db.query<T>(sql, values as never[]);
+  assert.equal(result.rows.length, 1, `expected one row from: ${sql}`);
+  return result.rows[0];
+}
+
+describe("audit privileges (independent catalogue checks)", { skip: !provisioned }, () => {
+  test("managed role attributes: hardened, exact LOGIN/NOLOGIN split", async () => {
+    await withAdmin(async (db) => {
+      const { rows } = await db.query<{
+        rolname: string;
+        rolsuper: boolean;
+        rolcreatedb: boolean;
+        rolcreaterole: boolean;
+        rolreplication: boolean;
+        rolbypassrls: boolean;
+        rolcanlogin: boolean;
+      }>(
+        `SELECT rolname, rolsuper, rolcreatedb, rolcreaterole,
+                rolreplication, rolbypassrls, rolcanlogin
+           FROM pg_roles
+          WHERE rolname = ANY($1)`,
+        [[...MANAGED_ROLES]],
+      );
+      assert.equal(
+        rows.length,
+        MANAGED_ROLES.length,
+        `every managed role must exist (found ${rows
+          .map((r) => r.rolname)
+          .sort()
+          .join(", ")})`,
+      );
+      for (const row of rows) {
+        assert.equal(row.rolsuper, false, `${row.rolname} must not be superuser`);
+        assert.equal(row.rolcreatedb, false, `${row.rolname} must not create databases`);
+        assert.equal(row.rolcreaterole, false, `${row.rolname} must not create roles`);
+        assert.equal(row.rolreplication, false, `${row.rolname} must not replicate`);
+        assert.equal(row.rolbypassrls, false, `${row.rolname} must not bypass RLS`);
+      }
+      for (const role of LOGIN_ROLES) {
+        const row = rows.find((r) => r.rolname === role);
+        assert.ok(row, `${role} must exist`);
+        assert.equal(row.rolcanlogin, true, `${role} must be LOGIN`);
+      }
+      for (const role of NOLOGIN_ROLES) {
+        const row = rows.find((r) => r.rolname === role);
+        assert.ok(row, `${role} must exist`);
+        assert.equal(row.rolcanlogin, false, `${role} must be NOLOGIN`);
+      }
+      // Measured NOINHERIT set (the app group and the two provider-ish
+      // defaults keep INHERIT; asserted where the design pins it).
+      const noinherit = [
+        "ponte_owner",
+        "ponte_anchor_transition",
+        "ponte_anchor_operator",
+        "ponte_anchor_confirm",
+        "ponte_anchor_confirmer",
+        "ponte_rewrap_operator",
+      ];
+      for (const role of noinherit) {
+        const { rolinherit } = await one<{ rolinherit: boolean }>(
+          db,
+          "SELECT rolinherit FROM pg_roles WHERE rolname = $1",
+          [role],
+        );
+        assert.equal(rolinherit, false, `${role} must be NOINHERIT`);
+      }
+      for (const role of ["ponte_app_login", "ponte_migrator"]) {
+        const { rolinherit } = await one<{ rolinherit: boolean }>(
+          db,
+          "SELECT rolinherit FROM pg_roles WHERE rolname = $1",
+          [role],
+        );
+        assert.equal(rolinherit, true, `${role} must be INHERIT`);
+      }
+    });
+  });
+
+  test("membership graph: the six approved rows with exact options, and SET ROLE walls", async () => {
+    await withAdmin(async (db) => {
+      const { rows } = await db.query<{
+        member: string;
+        granted_role: string;
+        inherit_option: boolean;
+        set_option: boolean;
+        admin_option: boolean;
+      }>(
+        `SELECT m.rolname AS member, g.rolname AS granted_role,
+                am.inherit_option, am.set_option, am.admin_option
+           FROM pg_auth_members am
+           JOIN pg_roles m ON m.oid = am.member
+           JOIN pg_roles g ON g.oid = am.roleid
+          WHERE m.rolname = ANY($1) OR g.rolname = ANY($1)`,
+        [[...MANAGED_ROLES]],
+      );
+      const key = (r: { member: string; granted_role: string }) =>
+        `${r.member}->${r.granted_role}`;
+      const expected: Array<{
+        member: string;
+        granted_role: string;
+        inherit_option: boolean;
+        set_option: boolean;
+      }> = [
+        { member: "ponte_app_login", granted_role: "ponte_app", inherit_option: true, set_option: false },
+        { member: "ponte_migrator", granted_role: "ponte_owner", inherit_option: false, set_option: true },
+        { member: "ponte_owner", granted_role: "ponte_anchor_confirm", inherit_option: false, set_option: true },
+        { member: "ponte_owner", granted_role: "ponte_anchor_operator", inherit_option: false, set_option: true },
+        { member: "ponte_owner", granted_role: "ponte_anchor_transition", inherit_option: false, set_option: true },
+        { member: "ponte_owner", granted_role: "ponte_routing_lock", inherit_option: false, set_option: true },
+      ];
+      for (const want of expected) {
+        const found = rows.find(
+          (r) => key(r) === `${want.member}->${want.granted_role}`,
+        );
+        assert.ok(
+          found,
+          `membership ${want.member}->${want.granted_role} must exist`,
+        );
+        assert.equal(found.inherit_option, want.inherit_option, `${key(want)} inherit`);
+        assert.equal(found.set_option, want.set_option, `${key(want)} set`);
+        assert.equal(found.admin_option, false, `${key(want)} admin`);
+      }
+      // No membership may hand the application identities SET or USAGE reach
+      // into any privileged identity (the measured D1 walls).
+      const walls: Array<[string, string]> = [
+        ["ponte_app", "ponte_owner"],
+        ["ponte_app", "ponte_anchor_transition"],
+        ["ponte_app", "ponte_anchor_confirm"],
+        ["ponte_app", "ponte_anchor_operator"],
+        ["ponte_app_login", "ponte_owner"],
+        ["ponte_app_login", "ponte_anchor_transition"],
+        ["ponte_app_login", "ponte_anchor_confirm"],
+        ["ponte_app_login", "ponte_anchor_operator"],
+        ["ponte_anchor_confirmer", "ponte_owner"],
+        ["ponte_anchor_confirmer", "ponte_anchor_transition"],
+        ["ponte_anchor_confirmer", "ponte_anchor_confirm"],
+        ["ponte_anchor_operator", "ponte_anchor_confirm"],
+        ["ponte_anchor_operator", "ponte_owner"],
+        ["ponte_anchor_transition", "ponte_anchor_confirm"],
+      ];
+      for (const [from, to] of walls) {
+        for (const mode of ["SET", "USAGE"] as const) {
+          const { reachable } = await one<{ reachable: boolean }>(
+            db,
+            "SELECT pg_has_role($1::name, $2::name, $3::text) AS reachable",
+            [from, to, mode],
+          );
+          assert.equal(
+            reachable,
+            false,
+            `${from} must not reach ${to} with ${mode}`,
+          );
+        }
+      }
+      // The administrative path stays intact: migrator -> owner -> anchors.
+      for (const [from, to] of [
+        ["ponte_migrator", "ponte_owner"],
+        ["ponte_owner", "ponte_anchor_transition"],
+        ["ponte_owner", "ponte_anchor_operator"],
+        ["ponte_owner", "ponte_anchor_confirm"],
+        ["ponte_owner", "ponte_routing_lock"],
+      ] as const) {
+        const { reachable } = await one<{ reachable: boolean }>(
+          db,
+          "SELECT pg_has_role($1::name, $2::name, 'SET') AS reachable",
+          [from, to],
+        );
+        assert.equal(reachable, true, `${from} must SET ROLE to ${to}`);
+      }
+    });
+  });
+
+  test("schema and database: CREATE/TEMP denied for every runtime identity", async () => {
+    await withAdmin(async (db) => {
+      const runtime = [
+        "ponte_app",
+        "ponte_app_login",
+        "ponte_migrator",
+        "ponte_rewrap_operator",
+        "ponte_anchor_transition",
+        "ponte_anchor_operator",
+        "ponte_anchor_confirm",
+        "ponte_anchor_confirmer",
+      ];
+      for (const role of runtime) {
+        const { usage, create } = await one<{ usage: boolean; create: boolean }>(
+          db,
+          `SELECT has_schema_privilege($1::name, 'public', 'USAGE') AS usage,
+                  has_schema_privilege($1::name, 'public', 'CREATE') AS create`,
+          [role],
+        );
+        assert.equal(usage, true, `${role} needs schema USAGE`);
+        assert.equal(create, false, `${role} must not hold schema CREATE`);
+        const { canCreate, canTemp } = await one<{
+          canCreate: boolean;
+          canTemp: boolean;
+        }>(
+          db,
+          `SELECT has_database_privilege($1::name, current_database(), 'CREATE') AS "canCreate",
+                  has_database_privilege($1::name, current_database(), 'TEMP') AS "canTemp"`,
+          [role],
+        );
+        assert.equal(canCreate, false, `${role} must not hold database CREATE`);
+        assert.equal(canTemp, false, `${role} must not hold database TEMP`);
+      }
+      // TEMP is denied for EVERY managed role — including the owner (the
+      // measured matrix: only the bootstrap superuser may create temp
+      // objects). This is the writer-with-CREATE residual's precondition.
+      for (const role of MANAGED_ROLES) {
+        const { canTemp } = await one<{ canTemp: boolean }>(
+          db,
+          `SELECT has_database_privilege($1::name, current_database(), 'TEMP') AS "canTemp"`,
+          [role],
+        );
+        assert.equal(canTemp, false, `${role} must not hold database TEMP`);
+      }
+    });
+  });
+
+  test("audit table: exact column-INSERT grants to the four writers, nothing else", async () => {
+    await withAdmin(async (db) => {
+      const { owner } = await one<{ owner: string }>(
+        db,
+        `SELECT c.relowner::regrole::text AS owner
+           FROM pg_class c
+          WHERE c.oid = 'evidence_outbox_audit'::regclass`,
+      );
+      assert.equal(owner, "ponte_owner", "the audit table must be owner-owned");
+
+      for (const role of WRITERS) {
+        for (const col of AUDIT_COLS) {
+          const { insert } = await one<{ insert: boolean }>(
+            db,
+            `SELECT has_column_privilege($1::name, 'evidence_outbox_audit'::regclass, $2::text, 'INSERT') AS insert`,
+            [role, col],
+          );
+          assert.equal(insert, true, `${role} must hold INSERT on ${col}`);
+        }
+      }
+      // The three column-grant writers hold INSERT and nothing more.
+      for (const role of WRITERS.filter((r) => r !== "ponte_owner")) {
+        for (const col of AUDIT_COLS) {
+          for (const priv of ["SELECT", "UPDATE", "REFERENCES"] as const) {
+            const { has } = await one<{ has: boolean }>(
+              db,
+              `SELECT has_column_privilege($1::name, 'evidence_outbox_audit'::regclass, $2::text, $3::text) AS has`,
+              [role, col, priv],
+            );
+            assert.equal(
+              has,
+              false,
+              `${role} must not hold ${priv} on ${col}`,
+            );
+          }
+        }
+        const { tableLevel } = await one<{ tableLevel: boolean }>(
+          db,
+          `SELECT has_table_privilege($1::name, 'evidence_outbox_audit'::regclass, 'INSERT')
+                  OR has_table_privilege($1::name, 'evidence_outbox_audit'::regclass, 'SELECT')
+                  OR has_table_privilege($1::name, 'evidence_outbox_audit'::regclass, 'UPDATE')
+                  OR has_table_privilege($1::name, 'evidence_outbox_audit'::regclass, 'DELETE')
+                  AS "tableLevel"`,
+          [role],
+        );
+        assert.equal(
+          tableLevel,
+          false,
+          `${role} must hold only column-scoped privileges`,
+        );
+      }
+      // Untrusted identities hold nothing at all — not even column INSERT.
+      for (const role of NON_WRITERS) {
+        for (const col of AUDIT_COLS) {
+          for (const priv of ["INSERT", "SELECT", "UPDATE", "REFERENCES"] as const) {
+            const { has } = await one<{ has: boolean }>(
+              db,
+              `SELECT has_column_privilege($1::name, 'evidence_outbox_audit'::regclass, $2::text, $3::text) AS has`,
+              [role, col, priv],
+            );
+            assert.equal(has, false, `${role} must not hold ${priv} on ${col}`);
+          }
+        }
+      }
+      // No PUBLIC column ACL entry anywhere on the table.
+      const { publicEntries } = await one<{ publicEntries: number }>(
+        db,
+        `SELECT count(*)::int AS "publicEntries"
+           FROM pg_attribute att
+           JOIN pg_class c ON c.oid = att.attrelid,
+           LATERAL aclexplode(att.attacl) acl
+          WHERE c.oid = 'evidence_outbox_audit'::regclass
+            AND acl.grantee = 0`,
+      );
+      assert.equal(publicEntries, 0, "PUBLIC must hold no audit column ACL");
+
+      // The application login's direct object surface is EXACTLY the
+      // approved audit INSERT — no table-level grants, no function grants,
+      // no sequence grants, nothing on any other relation.
+      const { directTables } = await one<{ directTables: number }>(
+        db,
+        `SELECT count(*)::int AS "directTables"
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace,
+           LATERAL aclexplode(c.relacl) acl
+          WHERE n.nspname = 'public'
+            AND c.relkind IN ('r','v','p','m','f','S')
+            AND acl.grantee = to_regrole('ponte_app_login')`,
+      );
+      assert.equal(
+        directTables,
+        0,
+        "ponte_app_login must hold no table/sequence-level ACL rows",
+      );
+      const { directFns } = await one<{ directFns: number }>(
+        db,
+        `SELECT count(*)::int AS "directFns"
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace,
+           LATERAL aclexplode(p.proacl) acl
+          WHERE n.nspname = 'public'
+            AND acl.grantee = to_regrole('ponte_app_login')`,
+      );
+      assert.equal(
+        directFns,
+        0,
+        "ponte_app_login must hold no direct function EXECUTE (the digest grant goes to the group)",
+      );
+      const { auditCols, privs } = await one<{ auditCols: number; privs: string }>(
+        db,
+        `SELECT count(*)::int AS "auditCols",
+                string_agg(DISTINCT acl.privilege_type, ',' ORDER BY acl.privilege_type) AS privs
+           FROM pg_attribute att
+           JOIN pg_class c ON c.oid = att.attrelid,
+           LATERAL aclexplode(att.attacl) acl
+          WHERE c.oid = 'evidence_outbox_audit'::regclass
+            AND acl.grantee = to_regrole('ponte_app_login')`,
+      );
+      assert.equal(
+        auditCols,
+        AUDIT_COLS.length,
+        `ponte_app_login's direct audit surface must be exactly the ${AUDIT_COLS.length} approved INSERT columns (found ${auditCols})`,
+      );
+      assert.equal(
+        auditCols === AUDIT_COLS.length && privs === "INSERT",
+        true,
+        `the login's audit ACL entries must all be INSERT (found ${privs})`,
+      );
+    });
+  });
+
+  test("digest helper: exact EXECUTE ACL, invoker mode, pinned search_path, IMMUTABLE", async () => {
+    await withAdmin(async (db) => {
+      const { count, grantees, grantable } = await one<{
+        count: number;
+        grantees: string;
+        grantable: boolean;
+      }>(
+        db,
+        `SELECT count(*)::int AS count,
+                string_agg(a.grantee::regrole::text, ',' ORDER BY a.grantee::regrole::text) AS grantees,
+                bool_or(a.is_grantable) AS grantable
+           FROM pg_proc p,
+                LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+          WHERE p.oid = to_regprocedure('ponte_evidence_outbox_digest(jsonb)')`,
+      );
+      assert.equal(count, 4, `digest ACL must have exactly4 entries (got ${count})`);
+      assert.equal(
+        grantees,
+        "ponte_anchor_confirm,ponte_anchor_transition,ponte_app,ponte_owner",
+        `digest EXECUTE grantees must be owner+app+transition+confirm (got ${grantees})`,
+      );
+      assert.equal(grantable, false, "no grant option on the digest helper");
+      const { publicExec } = await one<{ publicExec: number }>(
+        db,
+        `SELECT count(*)::int AS "publicExec"
+           FROM pg_proc p,
+                LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+          WHERE p.oid = to_regprocedure('ponte_evidence_outbox_digest(jsonb)')
+            AND a.grantee = 0`,
+      );
+      assert.equal(publicExec, 0, "PUBLIC must not EXECUTE the digest helper");
+
+      // Effective EXECUTE for the writers (the login inherits via the group),
+      // denial for every non-writer.
+      for (const role of [
+        "ponte_app",
+        "ponte_app_login",
+        "ponte_anchor_transition",
+        "ponte_anchor_confirm",
+        "ponte_owner",
+      ]) {
+        const { can } = await one<{ can: boolean }>(
+          db,
+          `SELECT has_function_privilege($1::name, 'ponte_evidence_outbox_digest(jsonb)', 'EXECUTE') AS can`,
+          [role],
+        );
+        assert.equal(can, true, `${role} must EXECUTE the digest helper`);
+      }
+      // The application GROUP is a digest grantee by design (the login
+      // inherits through it), so it is excluded from the denial list; every
+      // other non-writer identity must be unable to execute the helper.
+      for (const role of NON_WRITERS.filter((r) => r !== "ponte_app")) {
+        const { can } = await one<{ can: boolean }>(
+          db,
+          `SELECT has_function_privilege($1::name, 'ponte_evidence_outbox_digest(jsonb)', 'EXECUTE') AS can`,
+          [role],
+        );
+        assert.equal(can, false, `${role} must not EXECUTE the digest helper`);
+      }
+
+      for (const fn of [
+        "ponte_evidence_outbox_digest(jsonb)",
+        "audit_outbox_row()",
+        "enforce_evidence_outbox_audit_insert()",
+      ]) {
+        const props = await one<{
+          owner: string;
+          prosecdef: boolean;
+          proconfig: string[] | null;
+        }>(
+          db,
+          `SELECT p.proowner::regrole::text AS owner,
+                  p.prosecdef,
+                  p.proconfig
+             FROM pg_proc p
+            WHERE p.oid = to_regprocedure($1)`,
+          [fn],
+        );
+        assert.equal(props.owner, "ponte_owner", `${fn} must be owner-owned`);
+        assert.equal(
+          props.prosecdef,
+          false,
+          `${fn} must be SECURITY INVOKER`,
+        );
+        assert.deepEqual(
+          props.proconfig,
+          ["search_path=pg_catalog, public, pg_temp"],
+          `${fn} must carry the pinned search_path`,
+        );
+      }
+      const { volatility } = await one<{ volatility: string }>(
+        db,
+        `SELECT provolatile AS volatility
+           FROM pg_proc WHERE oid = to_regprocedure('ponte_evidence_outbox_digest(jsonb)')`,
+      );
+      assert.equal(volatility, "i", "the digest helper must be IMMUTABLE");
+      const { triggerVolatility } = await one<{ triggerVolatility: string }>(
+        db,
+        `SELECT string_agg(DISTINCT provolatile::text, '' ORDER BY provolatile::text) AS "triggerVolatility"
+           FROM pg_proc
+          WHERE oid IN (
+            to_regprocedure('audit_outbox_row()'),
+            to_regprocedure('enforce_evidence_outbox_audit_insert()')
+          )`,
+      );
+      assert.equal(triggerVolatility, "v", "audit trigger functions must be VOLATILE");
+    });
+  });
+
+  test("trigger functions: PUBLIC EXECUTE revoked, owner-only ACL", async () => {
+    await withAdmin(async (db) => {
+      for (const fn of ["audit_outbox_row()", "enforce_evidence_outbox_audit_insert()"]) {
+        const { count, grantees, grantable } = await one<{
+          count: number;
+          grantees: string;
+          grantable: boolean;
+        }>(
+          db,
+          `SELECT count(*)::int AS count,
+                  string_agg(a.grantee::regrole::text, ',' ORDER BY a.grantee::regrole::text) AS grantees,
+                  bool_or(a.is_grantable) AS grantable
+             FROM pg_proc p,
+                  LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+            WHERE p.oid = to_regprocedure($1)`,
+          [fn],
+        );
+        assert.equal(count, 1, `${fn} ACL must be owner-only`);
+        assert.equal(grantees, "ponte_owner", `${fn} ACL must be owner-only`);
+        assert.equal(grantable, false, `${fn}: no grant option`);
+        const { canExecute } = await one<{ canExecute: boolean }>(
+          db,
+          `SELECT has_function_privilege('ponte_app', $1::text, 'EXECUTE') AS "canExecute"`,
+          [fn],
+        );
+        assert.equal(
+          canExecute,
+          false,
+          `no application identity may EXECUTE ${fn} directly`,
+        );
+      }
+    });
+  });
+
+  test("trigger definitions: capture AFTER-row trigger and BEFORE-INSERT guard", async () => {
+    await withAdmin(async (db) => {
+      const capture = await one<{
+        tgtype: number;
+        tgenabled: string;
+        tgfname: string;
+      }>(
+        db,
+        `SELECT t.tgtype, t.tgenabled, p.proname AS tgfname
+           FROM pg_trigger t
+           JOIN pg_proc p ON p.oid = t.tgfoid
+          WHERE t.tgrelid = 'evidence_outbox'::regclass
+            AND t.tgname = 'audit_outbox_row'
+            AND NOT t.tgisinternal`,
+      );
+      // Measured encoding: AFTER carries no bit (absence of BEFORE), so
+      // ROW|AFTER|INSERT|UPDATE|DELETE = 1 + 4 + 8 + 16 = 29.
+      assert.equal(capture.tgtype, 29, "capture trigger must be AFTER ROW INSERT/UPDATE/DELETE");
+      assert.notEqual(capture.tgenabled, "D", "capture trigger must be enabled");
+      assert.equal(capture.tgfname, "audit_outbox_row");
+
+      const guard = await one<{
+        tgtype: number;
+        tgenabled: string;
+        tgfname: string;
+      }>(
+        db,
+        `SELECT t.tgtype, t.tgenabled, p.proname AS tgfname
+           FROM pg_trigger t
+           JOIN pg_proc p ON p.oid = t.tgfoid
+          WHERE t.tgrelid = 'evidence_outbox_audit'::regclass
+            AND t.tgname = 'enforce_evidence_outbox_audit_insert'
+            AND NOT t.tgisinternal`,
+      );
+      // ROW|BEFORE|INSERT = 1 + 2 + 4.
+      assert.equal(guard.tgtype, 7, "guard trigger must be BEFORE ROW INSERT");
+      assert.notEqual(guard.tgenabled, "D", "guard trigger must be enabled");
+      assert.equal(guard.tgfname, "enforce_evidence_outbox_audit_insert");
+
+      // The guard source still carries both halves of the strong guard.
+      const { source } = await one<{ source: string }>(
+        db,
+        `SELECT pg_get_functiondef(oid) AS source
+           FROM pg_proc WHERE oid = to_regprocedure('enforce_evidence_outbox_audit_insert()')`,
+      );
+      assert.ok(source.includes("pg_trigger_depth()"), "guard must check depth");
+      assert.ok(
+        source.includes("ponte_app_login") && source.includes("ponte_owner"),
+        "guard must check the writer whitelist",
+      );
+    });
+  });
+
+  test("default ACLs: no PUBLIC default grant is handed to new objects", async () => {
+    await withAdmin(async (db) => {
+      const { publicDefaults } = await one<{ publicDefaults: number }>(
+        db,
+        `SELECT count(*)::int AS "publicDefaults"
+           FROM pg_default_acl d,
+                LATERAL aclexplode(d.defaclacl) a
+          WHERE a.grantee = 0`,
+      );
+      assert.equal(
+        publicDefaults,
+        0,
+        "no ALTER DEFAULT PRIVILEGES entry may grant PUBLIC anything",
+      );
+      // The hardening itself (a ponte_owner default with PUBLIC EXECUTE
+      // revoked) is applied by Phase 1; here only the invariant that matters
+      // is asserted: no default ACL entry anywhere grants PUBLIC anything.
+      // The presence of the Phase 1 row is environment-dependent (a database
+      // provisioned before that step has no row at all), so it is not pinned.
+    });
+  });
+
+  test("outbox mutation privileges are unchanged by the audit work", async () => {
+    await withAdmin(async (db) => {
+      // Application: INSERT (id, evidence_record_id) only, no SELECT/UPDATE.
+      for (const priv of ["SELECT", "UPDATE", "DELETE"] as const) {
+        const { can } = await one<{ can: boolean }>(
+          db,
+          `SELECT has_table_privilege('ponte_app_login', 'evidence_outbox'::regclass, $1::text) AS can`,
+          [priv],
+        );
+        assert.equal(can, false, `app must hold no table-level ${priv} on the outbox`);
+      }
+      for (const col of ["id", "evidence_record_id"]) {
+        const { can } = await one<{ can: boolean }>(
+          db,
+          `SELECT has_column_privilege('ponte_app_login'::name, 'evidence_outbox'::regclass, $1::text, 'INSERT') AS can`,
+          [col],
+        );
+        assert.equal(can, true, `app must INSERT outbox.${col}`);
+      }
+      const { stateInsert } = await one<{ stateInsert: boolean }>(
+        db,
+        `SELECT has_column_privilege('ponte_app_login'::name, 'evidence_outbox'::regclass, 'submission_state', 'INSERT') AS "stateInsert"`,
+      );
+      assert.equal(
+        stateInsert,
+        false,
+        "the app must still be unable to INSERT submission_state directly",
+      );
+      // Operator stays SELECT-only on the outbox.
+      for (const priv of ["INSERT", "UPDATE", "DELETE"] as const) {
+        const { can } = await one<{ can: boolean }>(
+          db,
+          `SELECT has_table_privilege('ponte_anchor_operator', 'evidence_outbox'::regclass, $1::text) AS can`,
+          [priv],
+        );
+        assert.equal(can, false, `operator must hold no ${priv} on the outbox`);
+      }
+    });
+  });
+});

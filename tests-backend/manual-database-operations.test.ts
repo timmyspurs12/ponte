@@ -752,7 +752,13 @@ test("the migration CLI keeps local seeding but refuses it when hosted", () => {
 
 test("migration SQL files contain no destructive or seeding statements", () => {
   for (const file of readdirSync("migrations")) {
-    const sql = readFileSync(`migrations/${file}`, "utf8").toUpperCase();
+    // Single-quoted SQL literals are stripped first: a migration may name a
+    // privilege type (e.g. has_table_privilege(..., 'TRUNCATE')) or quote a
+    // forbidden phrase inside a RAISE message without ever executing it.
+    // Statements and comments remain fully scanned.
+    const sql = readFileSync(`migrations/${file}`, "utf8")
+      .toUpperCase()
+      .replace(/'[^']*'/g, "''");
     for (const statement of ["DROP TABLE", "TRUNCATE"]) {
       assert.equal(
         sql.includes(statement),
