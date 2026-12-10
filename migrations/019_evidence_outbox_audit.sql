@@ -521,6 +521,7 @@ DECLARE
   v_enabled text;
   v_actual text;
   v_expected text;
+  v_foid oid;
 BEGIN
   v_relid := to_regclass('evidence_outbox_audit');
   IF v_relid IS NULL THEN
@@ -555,23 +556,27 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- Exact column-scoped INSERT for the four writers: the nine approved
-  -- columns and nothing else — the COMPLETE column ACL entry set per writer
-  -- must equal the approved set (presence-only checks would allow extras).
+  -- Exact column-scoped INSERT for the three runtime writers: the nine
+  -- approved columns, each WITHOUT the grant option, and nothing else — the
+  -- COMPLETE column ACL entry set per writer (including
+  -- aclexplode().is_grantable) must equal the approved set (presence-only
+  -- checks would allow extras or a leaked grant option).
   v_col := ARRAY[
     'evidence_id', 'operation', 'session_user_name', 'current_user_name',
     'trigger_depth', 'before_state', 'after_state', 'before_digest',
     'after_digest'
   ];
-  SELECT string_agg(u.col || ':INSERT', ',' ORDER BY u.col)
+  SELECT string_agg(u.col || ':INSERT:false', ',' ORDER BY u.col)
     INTO v_expected
     FROM unnest(v_col) AS u(col);
   FOREACH v_role IN ARRAY ARRAY[
     'ponte_app_login', 'ponte_anchor_transition',
-    'ponte_anchor_confirm', 'ponte_owner'
+    'ponte_anchor_confirm'
   ] LOOP
-    SELECT string_agg(att.attname || ':' || acl.privilege_type,
-                      ',' ORDER BY att.attname, acl.privilege_type)
+    SELECT string_agg(att.attname || ':' || acl.privilege_type || ':'
+                             || acl.is_grantable::text,
+                      ',' ORDER BY att.attname, acl.privilege_type,
+                                   acl.is_grantable)
       INTO v_actual
       FROM pg_attribute att
       JOIN pg_class c ON c.oid = att.attrelid,
@@ -580,10 +585,30 @@ BEGIN
        AND acl.grantee = to_regrole(v_role);
     IF v_actual IS DISTINCT FROM v_expected THEN
       RAISE EXCEPTION
-        'audit verification: % column ACL set must be exactly the approved INSERT set (got %, want %)',
+        'audit verification: % column ACL set must be exactly the approved non-grantable INSERT set (got %, want %)',
         v_role, COALESCE(v_actual, '<none>'), v_expected;
     END IF;
   END LOOP;
+  -- ponte_owner is handled separately: the trusted table owner's EXPLICIT
+  -- column grants must be exactly the nine approved INSERT entries, but its
+  -- inherent ownership capabilities are not ordinary runtime grants, so
+  -- grantability is deliberately not asserted for the owner here.
+  SELECT string_agg(u.col || ':INSERT', ',' ORDER BY u.col)
+    INTO v_expected
+    FROM unnest(v_col) AS u(col);
+  SELECT string_agg(att.attname || ':' || acl.privilege_type,
+                    ',' ORDER BY att.attname, acl.privilege_type)
+    INTO v_actual
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE c.oid = v_relid
+     AND acl.grantee = to_regrole('ponte_owner');
+  IF v_actual IS DISTINCT FROM v_expected THEN
+    RAISE EXCEPTION
+      'audit verification: ponte_owner explicit column ACL set must be exactly the approved INSERT set (got %, want %)',
+      COALESCE(v_actual, '<none>'), v_expected;
+  END IF;
   -- The three column-grant writers must hold nothing beyond INSERT.
   -- (`ponte_owner` is excluded: it owns the table and inherently holds every
   -- privilege on it — an explicit self-grant does not narrow ownership.)
@@ -646,8 +671,10 @@ BEGIN
 
   -- Capture trigger present, enabled in the ordinary 'O' state (not merely
   -- "not D": 'R' would fire only in replica mode), AFTER+ROW+INSERT/UPDATE/
-  -- DELETE, pointing at the capture function.
-  SELECT t.tgtype, t.tgenabled::text INTO v_tgtype, v_enabled
+  -- DELETE, and referencing exactly the capture function (tgfoid identity —
+  -- name/event matching alone would accept a re-pointed trigger).
+  SELECT t.tgtype, t.tgenabled::text, t.tgfoid
+    INTO v_tgtype, v_enabled, v_foid
     FROM pg_trigger t
    WHERE t.tgrelid = 'evidence_outbox'::regclass
      AND t.tgname = 'audit_outbox_row'
@@ -669,10 +696,19 @@ BEGIN
       'audit verification: audit_outbox_row tgenabled is % (want O)',
       v_enabled;
   END IF;
+  IF v_foid IS DISTINCT FROM to_regprocedure('audit_outbox_row()') THEN
+    SELECT p.oid::regprocedure::text INTO v_src
+      FROM pg_proc p WHERE p.oid = v_foid;
+    RAISE EXCEPTION
+      'audit verification: audit_outbox_row trigger references % (want audit_outbox_row())',
+      COALESCE(v_src, '<unresolvable function oid>');
+  END IF;
 
   -- Guard trigger present, enabled in the ordinary 'O' state,
-  -- BEFORE+ROW+INSERT (tgtype =1+2+4 =7).
-  SELECT t.tgtype, t.tgenabled::text INTO v_tgtype, v_enabled
+  -- BEFORE+ROW+INSERT (tgtype =1+2+4 =7), and referencing exactly the
+  -- guard function (tgfoid identity).
+  SELECT t.tgtype, t.tgenabled::text, t.tgfoid
+    INTO v_tgtype, v_enabled, v_foid
     FROM pg_trigger t
    WHERE t.tgrelid = v_relid
      AND t.tgname = 'enforce_evidence_outbox_audit_insert'
@@ -690,6 +726,14 @@ BEGIN
     RAISE EXCEPTION
       'audit verification: enforce_evidence_outbox_audit_insert tgenabled is % (want O)',
       v_enabled;
+  END IF;
+  IF v_foid IS DISTINCT FROM
+     to_regprocedure('enforce_evidence_outbox_audit_insert()') THEN
+    SELECT p.oid::regprocedure::text INTO v_src
+      FROM pg_proc p WHERE p.oid = v_foid;
+    RAISE EXCEPTION
+      'audit verification: enforce_evidence_outbox_audit_insert trigger references % (want enforce_evidence_outbox_audit_insert())',
+      COALESCE(v_src, '<unresolvable function oid>');
   END IF;
 
   -- Function ownership, invoker mode, pinned search_path, volatility.

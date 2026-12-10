@@ -123,6 +123,44 @@ async function one<T extends Record<string, unknown>>(
   return result.rows[0];
 }
 
+/**
+ * Extract the committed migration019 verification block (the file holds
+ * exactly one DO block; the function bodies are $function$-delimited).
+ */
+function loadMigrationVerify(): string {
+  const migration019 = readFileSync(
+    new URL("../migrations/019_evidence_outbox_audit.sql", import.meta.url),
+    "utf8",
+  );
+  const verifyDo = migration019.match(/DO \$\$[\s\S]*?\$\$;/)?.[0];
+  assert.ok(verifyDo, "migration019 verification block must be extractable");
+  return verifyDo;
+}
+
+/**
+ * The complete column ACL entry set for one grantee on the audit table,
+ * encoded per entry as `attname:privilege_type:is_grantable`.
+ */
+async function auditColumnAclSet(
+  db: Client | PoolClient,
+  role: string,
+): Promise<string | null> {
+  const { actualSet } = await one<{ actualSet: string | null }>(
+    db,
+    `SELECT string_agg(att.attname || ':' || acl.privilege_type || ':'
+                             || acl.is_grantable::text,
+                      ',' ORDER BY att.attname, acl.privilege_type,
+                                   acl.is_grantable) AS "actualSet"
+       FROM pg_attribute att
+       JOIN pg_class c ON c.oid = att.attrelid,
+       LATERAL aclexplode(att.attacl) acl
+      WHERE c.oid = 'evidence_outbox_audit'::regclass
+        AND acl.grantee = to_regrole($1::text)`,
+    [role],
+  );
+  return actualSet;
+}
+
 describe("audit privileges (independent catalogue checks)", { skip: !provisioned }, () => {
   test("managed role attributes: hardened, exact LOGIN/NOLOGIN split", async () => {
     await withAdmin(async (db) => {
@@ -355,31 +393,47 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
           );
           assert.equal(insert, true, `${role} must hold INSERT on ${col}`);
         }
-        // The COMPLETE column-grant set must equal the approved nine-column
-        // INSERT set — presence-only checks would allow extra column grants
-        // (such as the retired `captured_at` grant).
-        const { actualSet } = await one<{ actualSet: string | null }>(
-          db,
-          `SELECT string_agg(att.attname || ':' || acl.privilege_type,
+      }
+      // The three runtime writers: the COMPLETE column-grant set must equal
+      // the approved nine-column INSERT set with NO grant option —
+      // presence-only checks would allow extra column grants (such as the
+      // retired `captured_at` grant) or a leaked grant option.
+      const expectedRuntimeSet = [...AUDIT_COLS]
+        .sort()
+        .map((c) => `${c}:INSERT:false`)
+        .join(",");
+      for (const role of WRITERS.filter((r) => r !== "ponte_owner")) {
+        const actualSet = await auditColumnAclSet(db, role);
+        assert.equal(
+          actualSet,
+          expectedRuntimeSet,
+          `${role}'s complete audit column ACL must be exactly the approved non-grantable INSERT set`,
+        );
+      }
+      // ponte_owner is handled separately: its EXPLICIT column grants must
+      // be exactly the approved nine INSERT entries — inherent ownership
+      // capabilities are not ordinary runtime grants, so grantability is
+      // not asserted for the owner here.
+      const { ownerSet } = await one<{ ownerSet: string | null }>(
+        db,
+        `SELECT string_agg(att.attname || ':' || acl.privilege_type,
                              ',' ORDER BY att.attname, acl.privilege_type)
-                    AS "actualSet"
+                    AS "ownerSet"
              FROM pg_attribute att
              JOIN pg_class c ON c.oid = att.attrelid,
              LATERAL aclexplode(att.attacl) acl
             WHERE c.oid = 'evidence_outbox_audit'::regclass
-              AND acl.grantee = to_regrole($1::text)`,
-          [role],
-        );
-        const expectedSet = [...AUDIT_COLS]
-          .sort()
-          .map((c) => `${c}:INSERT`)
-          .join(",");
-        assert.equal(
-          actualSet,
-          expectedSet,
-          `${role}'s complete audit column ACL must be exactly the approved INSERT set`,
-        );
-      }
+              AND acl.grantee = to_regrole('ponte_owner')`,
+      );
+      const expectedOwnerSet = [...AUDIT_COLS]
+        .sort()
+        .map((c) => `${c}:INSERT`)
+        .join(",");
+      assert.equal(
+        ownerSet,
+        expectedOwnerSet,
+        "ponte_owner's explicit audit column ACL must be exactly the approved INSERT set",
+      );
       // The three column-grant writers hold INSERT and nothing more.
       for (const role of WRITERS.filter((r) => r !== "ponte_owner")) {
         for (const col of AUDIT_COLS) {
@@ -650,9 +704,11 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
         tgtype: number;
         tgenabled: string;
         tgfname: string;
+        linked: boolean;
       }>(
         db,
-        `SELECT t.tgtype, t.tgenabled, p.proname AS tgfname
+        `SELECT t.tgtype, t.tgenabled, p.proname AS tgfname,
+                t.tgfoid = to_regprocedure('audit_outbox_row()') AS linked
            FROM pg_trigger t
            JOIN pg_proc p ON p.oid = t.tgfoid
           WHERE t.tgrelid = 'evidence_outbox'::regclass
@@ -665,14 +721,26 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
       // Exactly 'O' — 'R' (replica-only) and 'D' (disabled) are both wrong.
       assert.equal(capture.tgenabled, "O", "capture trigger must be tgenabled='O'");
       assert.equal(capture.tgfname, "audit_outbox_row");
+      // Exact trigger-to-function linkage: tgfoid must be the identity of
+      // audit_outbox_row() — a re-pointed or same-named-different-schema
+      // function would not match.
+      assert.equal(
+        capture.linked,
+        true,
+        "capture trigger must reference exactly audit_outbox_row()",
+      );
 
       const guard = await one<{
         tgtype: number;
         tgenabled: string;
         tgfname: string;
+        linked: boolean;
       }>(
         db,
-        `SELECT t.tgtype, t.tgenabled, p.proname AS tgfname
+        `SELECT t.tgtype, t.tgenabled, p.proname AS tgfname,
+                t.tgfoid
+                  = to_regprocedure('enforce_evidence_outbox_audit_insert()')
+                  AS linked
            FROM pg_trigger t
            JOIN pg_proc p ON p.oid = t.tgfoid
           WHERE t.tgrelid = 'evidence_outbox_audit'::regclass
@@ -684,6 +752,12 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
       // Exactly 'O' — 'R' (replica-only) and 'D' (disabled) are both wrong.
       assert.equal(guard.tgenabled, "O", "guard trigger must be tgenabled='O'");
       assert.equal(guard.tgfname, "enforce_evidence_outbox_audit_insert");
+      // Exact trigger-to-function linkage for the guard as well.
+      assert.equal(
+        guard.linked,
+        true,
+        "guard trigger must reference exactly enforce_evidence_outbox_audit_insert()",
+      );
 
       // The guard source still carries both halves of the strong guard.
       const { source } = await one<{ source: string }>(
@@ -785,14 +859,7 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
     if (!adminUrl) {
       throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
     }
-    // Extract the committed migration's verification block (the file holds
-    // exactly one DO block; the function bodies are $function$-delimited).
-    const migration019 = readFileSync(
-      new URL("../migrations/019_evidence_outbox_audit.sql", import.meta.url),
-      "utf8",
-    );
-    const verifyDo = migration019.match(/DO \$\$[\s\S]*?\$\$;/)?.[0];
-    assert.ok(verifyDo, "migration019 verification block must be extractable");
+    const verifyDo = loadMigrationVerify();
 
     // Baseline: the committed verification passes against the live state.
     await withAdmin(async (db) => {
@@ -894,6 +961,239 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
     assert.deepEqual(restored, ["O", "O"], "both triggers must be 'O' again");
     await withAdmin(async (db) => {
       await db.query(verifyDo);
+    });
+  });
+
+  test("audit verification rejects swapped trigger-function linkage, then recovers", async () => {
+    if (!adminUrl) {
+      throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
+    }
+    const verifyDo = loadMigrationVerify();
+
+    // Baseline: the committed verification passes against the live state.
+    await withAdmin(async (db) => {
+      await db.query(verifyDo);
+    });
+
+    // Each case re-points one trigger at the OTHER audit trigger function
+    // (a compatible zero-argument trigger function) while keeping the
+    // original event specification, so tgtype and tgenabled stay exactly as
+    // approved and only the tgfoid linkage is wrong.
+    const cases = [
+      {
+        table: "evidence_outbox",
+        trigger: "audit_outbox_row",
+        wrong: "enforce_evidence_outbox_audit_insert",
+        events:
+          "AFTER INSERT OR UPDATE OR DELETE ON evidence_outbox FOR EACH ROW",
+      },
+      {
+        table: "evidence_outbox_audit",
+        trigger: "enforce_evidence_outbox_audit_insert",
+        wrong: "audit_outbox_row",
+        events: "BEFORE INSERT ON evidence_outbox_audit FOR EACH ROW",
+      },
+    ] as const;
+
+    // PostgreSQL has no `ALTER TRIGGER ... FUNCTION`; DROP + CREATE (as the
+    // table owner, same event spec) re-points the trigger and leaves it in
+    // the ordinary enabled 'O' state.
+    const rePoint = async (
+      table: string,
+      trigger: string,
+      events: string,
+      fn: string,
+    ): Promise<void> => {
+      await withAdmin(async (db) => {
+        await db.query("BEGIN");
+        try {
+          await db.query("SET LOCAL ROLE ponte_owner");
+          await db.query(`DROP TRIGGER ${trigger} ON ${table}`);
+          await db.query(
+            `CREATE TRIGGER ${trigger} ${events} EXECUTE FUNCTION ${fn}()`,
+          );
+          await db.query("COMMIT");
+        } catch (error) {
+          await db.query("ROLLBACK");
+          throw error;
+        }
+      });
+    };
+
+    for (const { table, trigger, wrong, events } of cases) {
+      const label = `${trigger} -> ${wrong}()`;
+      await rePoint(table, trigger, events, wrong);
+      try {
+        // The migration verification must reject the swapped linkage...
+        await withAdmin(async (db) => {
+          await assert.rejects(
+            () => db.query(verifyDo),
+            (error: unknown) =>
+              error instanceof Error &&
+              error.message.includes("trigger references"),
+            `${label}: migration019 verification must reject the swapped linkage`,
+          );
+        });
+        // ...and so must the bootstrap-gated Phase2 audit-objects:verify.
+        const bootstrap = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+        if (!bootstrap) {
+          throw new Error(
+            "PONTE_BOOTSTRAP_DATABASE_URL is required for the phase2 rejection check",
+          );
+        }
+        const pool = safePool({ connectionString: bootstrap, max: 1 });
+        try {
+          await assert.rejects(
+            () =>
+              provisionDatabasePhase2(pool, {
+                allowScratchSchemaCreates: true,
+              }),
+            (error: unknown) =>
+              error instanceof Error &&
+              error.message.includes("trigger references"),
+            `${label}: phase2 audit-objects:verify must reject the swapped linkage`,
+          );
+        } finally {
+          await pool.end();
+        }
+      } finally {
+        // Restore the original trigger unconditionally: drop the swapped
+        // one and re-create it against its own function (in both cases the
+        // original function name equals the trigger name).
+        await rePoint(table, trigger, events, trigger);
+      }
+    }
+
+    // Recovery: both triggers reference their own function again...
+    for (const { table, trigger } of cases) {
+      const linked = await withAdmin(async (db) => {
+        const { linked } = await one<{ linked: boolean }>(
+          db,
+          `SELECT t.tgfoid = to_regprocedure($1::text) AS linked
+             FROM pg_trigger t
+            WHERE t.tgrelid = $2::regclass
+              AND t.tgname = $3
+              AND NOT t.tgisinternal`,
+          [`${trigger}()`, table, trigger],
+        );
+        return linked;
+      });
+      assert.equal(
+        linked,
+        true,
+        `${trigger} must reference exactly ${trigger}() again`,
+      );
+    }
+    // ...and the committed verification passes again.
+    await withAdmin(async (db) => {
+      await db.query(verifyDo);
+    });
+  });
+
+  test("audit verification rejects a grant option on a runtime writer's column grant, then recovers", async () => {
+    if (!adminUrl) {
+      throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
+    }
+    const verifyDo = loadMigrationVerify();
+    // ponte_anchor_transition is used as the target writer: unlike
+    // ponte_app_login it has no blanket table revoke anywhere in the Phase2
+    // plan, so an introduced grant option reaches audit-objects:verify
+    // un-repaired and the verifier itself is what must reject it.
+    const role = "ponte_anchor_transition";
+    const col = "evidence_id";
+    const runtimeWriters = WRITERS.filter((r) => r !== "ponte_owner");
+    const expectedRuntimeSet = [...AUDIT_COLS]
+      .sort()
+      .map((c) => `${c}:INSERT:false`)
+      .join(",");
+
+    // Baseline: the committed verification passes against the live state.
+    await withAdmin(async (db) => {
+      await db.query(verifyDo);
+    });
+
+    // Introduce an unexpected grant option on one approved column (owner,
+    // committed): the privilege itself is unchanged; only the grantable bit
+    // flips, which a presence-only comparison would never notice.
+    await withAdmin(async (db) => {
+      await db.query("BEGIN");
+      try {
+        await db.query("SET LOCAL ROLE ponte_owner");
+        await db.query(
+          `GRANT INSERT (${col}) ON evidence_outbox_audit TO ${role} WITH GRANT OPTION`,
+        );
+        await db.query("COMMIT");
+      } catch (error) {
+        await db.query("ROLLBACK");
+        throw error;
+      }
+    });
+    try {
+      // The migration verification must reject the grant option...
+      await withAdmin(async (db) => {
+        await assert.rejects(
+          () => db.query(verifyDo),
+          (error: unknown) =>
+            error instanceof Error &&
+            error.message.includes(role) &&
+            error.message.includes("non-grantable"),
+          `migration019 verification must reject the grant option on ${role}.${col}`,
+        );
+      });
+      // ...and so must the bootstrap-gated Phase2 audit-objects:verify.
+      const bootstrap = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+      if (!bootstrap) {
+        throw new Error(
+          "PONTE_BOOTSTRAP_DATABASE_URL is required for the phase2 rejection check",
+        );
+      }
+      const pool = safePool({ connectionString: bootstrap, max: 1 });
+      try {
+        await assert.rejects(
+          () =>
+            provisionDatabasePhase2(pool, {
+              allowScratchSchemaCreates: true,
+            }),
+          (error: unknown) =>
+            error instanceof Error &&
+            error.message.includes(role) &&
+            error.message.includes("non-grantable"),
+          `phase2 audit-objects:verify must reject the grant option on ${role}.${col}`,
+        );
+      } finally {
+        await pool.end();
+      }
+    } finally {
+      // Revoke the test grant option (the privilege itself stays granted);
+      // this restores is_grantable = false on the existing entry.
+      await withAdmin(async (db) => {
+        await db.query("BEGIN");
+        try {
+          await db.query("SET LOCAL ROLE ponte_owner");
+          await db.query(
+            `REVOKE GRANT OPTION FOR INSERT (${col}) ON evidence_outbox_audit FROM ${role}`,
+          );
+          await db.query("COMMIT");
+        } catch (error) {
+          await db.query("ROLLBACK");
+          throw error;
+        }
+      });
+    }
+
+    // Recovery: the committed verification passes again, and every runtime
+    // writer's complete column ACL is exactly the nine non-grantable
+    // INSERT entries.
+    await withAdmin(async (db) => {
+      await db.query(verifyDo);
+      for (const writer of runtimeWriters) {
+        const actualSet = await auditColumnAclSet(db, writer);
+        assert.equal(
+          actualSet,
+          expectedRuntimeSet,
+          `${writer}'s column ACL must be restored to the approved non-grantable set`,
+        );
+      }
     });
   });
 });
