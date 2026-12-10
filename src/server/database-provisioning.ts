@@ -4109,7 +4109,10 @@ BEGIN
     END LOOP;
   END LOOP;
 
-  -- Every non-writer managed identity holds nothing at all.
+  -- Every non-writer managed identity holds ZERO column ACL entries across
+  -- the complete inventory of actual user columns (not just the nine
+  -- approved writer columns): a privilege on id or captured_at must be
+  -- rejected too.
   FOREACH v_role IN ARRAY ARRAY[
     ${[
       APP_ROLE,
@@ -4123,15 +4126,39 @@ BEGIN
       .map((r) => `'${r}'`)
       .join(", ")}
   ] LOOP
-    FOREACH v_one IN ARRAY v_cols LOOP
-      IF has_column_privilege(v_role::name, v_relid, v_one, 'INSERT')
-         OR has_column_privilege(v_role::name, v_relid, v_one, 'SELECT')
-         OR has_column_privilege(v_role::name, v_relid, v_one, 'UPDATE')
-         OR has_column_privilege(v_role::name, v_relid, v_one, 'REFERENCES') THEN
-        RAISE EXCEPTION 'audit verify: non-writer % holds privileges on %.%', v_role, '${AUDIT_TABLE}', v_one;
-      END IF;
-    END LOOP;
+    SELECT count(*) INTO v_count
+      FROM pg_attribute att
+      JOIN pg_class c ON c.oid = att.attrelid
+     CROSS JOIN LATERAL aclexplode(att.attacl) acl
+     WHERE c.oid = v_relid
+       AND att.attnum > 0
+       AND NOT att.attisdropped
+       AND acl.grantee = to_regrole(v_role);
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'audit verify: non-writer % holds % column ACL entries on ${AUDIT_TABLE} (want0)', v_role, v_count;
+    END IF;
   END LOOP;
+
+  -- The complete set of column-ACL grantees on the audit table is exactly
+  -- the four approved writer identities — no unexpected role may hold any
+  -- column privilege.
+  SELECT string_agg(g, ',' ORDER BY g) INTO v_actual
+    FROM (
+      SELECT DISTINCT CASE WHEN acl.grantee =0 THEN '<PUBLIC>'
+                           ELSE acl.grantee::regrole::text END AS g
+        FROM pg_attribute att
+        JOIN pg_class c ON c.oid = att.attrelid
+       CROSS JOIN LATERAL aclexplode(att.attacl) acl
+       WHERE c.oid = v_relid
+    ) s;
+  IF v_actual IS DISTINCT FROM
+     '${[ANCHOR_CONFIRM_ROLE, ANCHOR_TRANSITION_ROLE, APP_LOGIN_ROLE, OWNER_ROLE]
+       .sort()
+       .join(",")}' THEN
+    RAISE EXCEPTION
+      'audit verify: audit column ACL grantees must be exactly the four approved writers (got %)',
+      COALESCE(v_actual, '<none>');
+  END IF;
 
   -- No PUBLIC column ACL entry on the table.
   SELECT count(*) INTO v_count

@@ -465,19 +465,49 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
           `${role} must hold only column-scoped privileges`,
         );
       }
-      // Untrusted identities hold nothing at all — not even column INSERT.
+      // Untrusted identities hold ZERO column ACL entries across the
+      // complete inventory of actual user columns — a privilege on `id` or
+      // `captured_at` (outside the nine approved writer columns) must be
+      // rejected too, for every privilege type, not just INSERT/SELECT.
       for (const role of NON_WRITERS) {
-        for (const col of AUDIT_COLS) {
-          for (const priv of ["INSERT", "SELECT", "UPDATE", "REFERENCES"] as const) {
-            const { has } = await one<{ has: boolean }>(
-              db,
-              `SELECT has_column_privilege($1::name, 'evidence_outbox_audit'::regclass, $2::text, $3::text) AS has`,
-              [role, col, priv],
-            );
-            assert.equal(has, false, `${role} must not hold ${priv} on ${col}`);
-          }
-        }
+        const { entries } = await one<{ entries: number }>(
+          db,
+          `SELECT count(*)::int AS entries
+             FROM pg_attribute att
+             JOIN pg_class c ON c.oid = att.attrelid
+            CROSS JOIN LATERAL aclexplode(att.attacl) acl
+            WHERE c.oid = 'evidence_outbox_audit'::regclass
+              AND att.attnum > 0
+              AND NOT att.attisdropped
+              AND acl.grantee = to_regrole($1::text)`,
+          [role],
+        );
+        assert.equal(
+          entries,
+          0,
+          `${role} must hold zero column ACL entries on the audit table`,
+        );
       }
+      // The complete set of column-ACL grantees is exactly the four
+      // approved writer identities — no unexpected role may hold any
+      // column privilege.
+      const { grantees } = await one<{ grantees: string | null }>(
+        db,
+        `SELECT string_agg(g, ',' ORDER BY g) AS grantees
+           FROM (
+             SELECT DISTINCT CASE WHEN acl.grantee =0 THEN '<PUBLIC>'
+                                  ELSE acl.grantee::regrole::text END AS g
+               FROM pg_attribute att
+               JOIN pg_class c ON c.oid = att.attrelid
+              CROSS JOIN LATERAL aclexplode(att.attacl) acl
+              WHERE c.oid = 'evidence_outbox_audit'::regclass
+           ) s`,
+      );
+      assert.equal(
+        grantees,
+        "ponte_anchor_confirm,ponte_anchor_transition,ponte_app_login,ponte_owner",
+        "the audit column ACL grantees must be exactly the four approved writers",
+      );
       // No PUBLIC column ACL entry anywhere on the table.
       const { publicEntries } = await one<{ publicEntries: number }>(
         db,
@@ -1192,6 +1222,140 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
           actualSet,
           expectedRuntimeSet,
           `${writer}'s column ACL must be restored to the approved non-grantable set`,
+        );
+      }
+    });
+  });
+
+  test("audit verification rejects a column privilege on an omitted column for an untrusted identity, then recovers", async () => {
+    if (!adminUrl) {
+      throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
+    }
+    const verifyDo = loadMigrationVerify();
+    // ponte_anchor_operator is the deliberate-state identity: unlike
+    // ponte_app / ponte_app_login / ponte_rewrap_operator it is never
+    // covered by a blanket REVOKE ALL ON ALL TABLES anywhere in the
+    // Phase2 plan, so the introduced column grant reaches
+    // audit-objects:verify un-repaired (confirmed live — the entry
+    // survived a full phase2 run) and the verifiers themselves must
+    // reject it.
+    const role = "ponte_anchor_operator";
+    const col = "captured_at";
+    const runtimeWriters = WRITERS.filter((r) => r !== "ponte_owner");
+    const expectedRuntimeSet = [...AUDIT_COLS]
+      .sort()
+      .map((c) => `${c}:INSERT:false`)
+      .join(",");
+    const expectedGrantees =
+      "ponte_anchor_confirm,ponte_anchor_transition,ponte_app_login,ponte_owner";
+
+    // Baseline: the committed verification passes.
+    await withAdmin(async (db) => {
+      await db.query(verifyDo);
+    });
+
+    // Introduce a column-level privilege on an omitted column (committed).
+    await withAdmin(async (db) => {
+      await db.query("BEGIN");
+      try {
+        await db.query("SET LOCAL ROLE ponte_owner");
+        await db.query(
+          `GRANT SELECT (${col}) ON evidence_outbox_audit TO ${role}`,
+        );
+        await db.query("COMMIT");
+      } catch (error) {
+        await db.query("ROLLBACK");
+        throw error;
+      }
+    });
+    try {
+      // 1. Migration019 verification rejects the untrusted column grant.
+      await withAdmin(async (db) => {
+        await assert.rejects(
+          () => db.query(verifyDo),
+          (error: unknown) =>
+            error instanceof Error && error.message.includes(role),
+          "migration019 verification must reject the untrusted column privilege",
+        );
+      });
+      // 2. Phase2 audit-objects:verify rejects it too (no self-heal).
+      const bootstrap = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+      if (!bootstrap) {
+        throw new Error(
+          "PONTE_BOOTSTRAP_DATABASE_URL is required for the phase2 rejection check",
+        );
+      }
+      const pool = safePool({ connectionString: bootstrap, max: 1 });
+      try {
+        await assert.rejects(
+          () =>
+            provisionDatabasePhase2(pool, { allowScratchSchemaCreates: true }),
+          (error: unknown) =>
+            error instanceof Error && error.message.includes(role),
+          "phase2 audit-objects:verify must reject the untrusted column privilege",
+        );
+      } finally {
+        await pool.end();
+      }
+    } finally {
+      // 3. The temporary grant is revoked unconditionally.
+      await withAdmin(async (db) => {
+        await db.query("BEGIN");
+        try {
+          await db.query("SET LOCAL ROLE ponte_owner");
+          await db.query(
+            `REVOKE SELECT (${col}) ON evidence_outbox_audit FROM ${role}`,
+          );
+          await db.query("COMMIT");
+        } catch (error) {
+          await db.query("ROLLBACK");
+          throw error;
+        }
+      });
+    }
+
+    // 4. Migration verification passes again, and 5. the exact nine-column
+    // writer grants and all other audit ACLs are restored.
+    await withAdmin(async (db) => {
+      await db.query(verifyDo);
+      const { entries } = await one<{ entries: number }>(
+        db,
+        `SELECT count(*)::int AS entries
+           FROM pg_attribute att
+           JOIN pg_class c ON c.oid = att.attrelid
+          CROSS JOIN LATERAL aclexplode(att.attacl) acl
+          WHERE c.oid = 'evidence_outbox_audit'::regclass
+            AND acl.grantee = to_regrole($1::text)`,
+        [role],
+      );
+      assert.equal(
+        entries,
+        0,
+        `${role} must hold zero column ACL entries after recovery`,
+      );
+      const { grantees } = await one<{ grantees: string | null }>(
+        db,
+        `SELECT string_agg(g, ',' ORDER BY g) AS grantees
+           FROM (
+             SELECT DISTINCT CASE WHEN acl.grantee =0 THEN '<PUBLIC>'
+                                  ELSE acl.grantee::regrole::text END AS g
+               FROM pg_attribute att
+               JOIN pg_class c ON c.oid = att.attrelid
+              CROSS JOIN LATERAL aclexplode(att.attacl) acl
+              WHERE c.oid = 'evidence_outbox_audit'::regclass
+           ) s`,
+      );
+      assert.equal(
+        grantees,
+        expectedGrantees,
+        "all other audit ACLs must be restored",
+      );
+      for (const writer of runtimeWriters) {
+        const actualSet = await auditColumnAclSet(db, writer);
+        assert.equal(
+          actualSet,
+          expectedRuntimeSet,
+          `${writer}'s column ACL must be restored to the approved nine-column set`,
         );
       }
     });
