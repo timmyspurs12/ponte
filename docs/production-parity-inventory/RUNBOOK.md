@@ -193,8 +193,11 @@ The test (14 tests):
 4. **Stage refusals**: without the GUC the run rejects with
    `unrecognized configuration parameter "ponte.inventory_stage"`; with
    `ponte.inventory_stage='auto'` it rejects with the allowed-values error.
-5. **Ledger fixtures** (each on a disposable `TEMPLATE ponte` copy, dropped
-   afterwards): a dropped `schema_migrations` → `LEDGER-02` =
+5. **Ledger fixtures** (each on a disposable copy of the admin database,
+   dropped afterwards; creating the copy needs `CREATEDB`, so it runs
+   through `PONTE_BOOTSTRAP_DATABASE_URL` when set — the CI convention —
+   else through an admin URL whose role holds `CREATEDB`, and skips when
+   neither exists — managed roles are `NOCREATEDB`, ROLE-02): a dropped `schema_migrations` → `LEDGER-02` =
    `<ledger missing>` blocking (with `MIG-01` = `<missing>`); a deleted
    entry → `LEDGER-02` = `missing: 007_evidence_outbox_pending_default`
    blocking; an inserted `020_future_thing` row → `LEDGER-02` =

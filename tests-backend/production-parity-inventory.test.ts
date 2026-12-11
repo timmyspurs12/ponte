@@ -239,19 +239,79 @@ function rowOf(rows: ReportRow[], id: string): ReportRow {
 // afterwards. No production or external target is ever touched.
 // ---------------------------------------------------------------------------
 
+// Disposable-database setup needs CREATEDB: CI's
+// PONTE_TEST_ADMIN_DATABASE_URL is the NOCREATEDB `ponte_migrator`, so the
+// fixtures use the bootstrap superuser when present (repo convention —
+// PONTE_BOOTSTRAP_DATABASE_URL, as the provisioning suites do) and fall
+// back to the admin URL in dev environments where it is a superuser.
+function fixtureAdminUrl(): string {
+  return process.env.PONTE_BOOTSTRAP_DATABASE_URL ?? adminUrl;
+}
+
 function urlForDb(dbName: string): string {
-  return adminUrl.replace(/\/[^/?]+$/, `/${dbName}`);
+  return fixtureAdminUrl().replace(/\/[^/?]+$/, `/${dbName}`);
+}
+
+function dbNameOf(url: string): string {
+  const name = url.match(/\/([^/?]+)(?:\?|$)/)?.[1] ?? '';
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw new Error(`cannot derive database name from fixture admin URL`);
+  }
+  return name;
+}
+
+// The fixtures need a role with CREATEDB: the bootstrap superuser when
+// PONTE_BOOTSTRAP_DATABASE_URL is set (the CI convention), otherwise an
+// admin URL whose role holds CREATEDB. Without either capability they skip,
+// matching how the provisioning suites gate on the bootstrap URL.
+let fixturesCapability: Promise<boolean> | undefined;
+function fixturesCapable(): Promise<boolean> {
+  fixturesCapability ??= (async () => {
+    if (process.env.PONTE_BOOTSTRAP_DATABASE_URL) return true;
+    if (adminUrl === '') return false;
+    try {
+      const probe = new Client({ connectionString: adminUrl });
+      await probe.connect();
+      try {
+        const result = await probe.query(
+          'SELECT rolcreatedb FROM pg_roles WHERE rolname = current_user',
+        );
+        return result.rows[0]?.rolcreatedb === true;
+      } finally {
+        await probe.end();
+      }
+    } catch {
+      return false;
+    }
+  })();
+  return fixturesCapability;
 }
 
 async function withTemplateCopy<T>(
   name: string,
   fn: (client: Client) => Promise<T>,
 ): Promise<T> {
+  const template = dbNameOf(fixtureAdminUrl());
   const admin = new Client({ connectionString: urlForDb('postgres') });
   await admin.connect();
   try {
     await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-    await admin.query(`CREATE DATABASE ${name} TEMPLATE ponte`);
+    // TEMPLATE needs the source database free of connections; the sequential
+    // test runner normally leaves it idle, but retry the transient
+    // "source database is being accessed by other users" conflict briefly.
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        await admin.query(`CREATE DATABASE ${name} TEMPLATE ${template}`);
+        lastError = undefined;
+        break;
+      } catch (err) {
+        lastError = err;
+        if ((err as { code?: string }).code !== '55006') throw err;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+    if (lastError) throw lastError;
     // CREATE DATABASE does not copy the source's database ACL (the new
     // database starts with the NULL/default datacl), so re-apply the same
     // Phase 1 database steps provisioning applied to the reference database:
@@ -418,7 +478,7 @@ test('refuses an invalid stage value', async () => {
 });
 
 test('missing ledger blocks: LEDGER-02 reports <ledger missing>', async () => {
-  if (adminUrl === '') return;
+  if (!(await fixturesCapable())) return;
   await withTemplateCopy('ponte_inv_nolerger', async (client) => {
     await client.query('DROP TABLE schema_migrations');
     const rows = await runInventory(client, 'post');
@@ -441,7 +501,7 @@ test('missing ledger blocks: LEDGER-02 reports <ledger missing>', async () => {
 });
 
 test('incomplete migration history blocks: a missing entry is reported exactly', async () => {
-  if (adminUrl === '') return;
+  if (!(await fixturesCapable())) return;
   await withTemplateCopy('ponte_inv_gap', async (client) => {
     await client.query(
       "DELETE FROM schema_migrations WHERE name = '007_evidence_outbox_pending_default'",
@@ -462,7 +522,7 @@ test('incomplete migration history blocks: a missing entry is reported exactly',
 });
 
 test('an unexpected later migration blocks: unfamiliar entries are reported exactly', async () => {
-  if (adminUrl === '') return;
+  if (!(await fixturesCapable())) return;
   await withTemplateCopy('ponte_inv_later', async (client) => {
     await client.query(
       "INSERT INTO schema_migrations(name) VALUES ('020_future_thing')",
@@ -483,7 +543,7 @@ test('an unexpected later migration blocks: unfamiliar entries are reported exac
 });
 
 test('orphaned migration-019 functions, sequence and trigger block in pre-stage', async () => {
-  if (adminUrl === '') return;
+  if (!(await fixturesCapable())) return;
   await withTemplateCopy('ponte_inv_orphan', async (client) => {
     // A pre-stage ledger (001-018) with the audit table reverted, but with
     // orphaned 019 residue left behind: the three functions, the identity
@@ -528,7 +588,7 @@ test('orphaned migration-019 functions, sequence and trigger block in pre-stage'
 });
 
 test('genuine healthy pre-019 profile on an isolated disposable database', async () => {
-  if (adminUrl === '') return;
+  if (!(await fixturesCapable())) return;
   await withTemplateCopy('ponte_inv_pre', async (client) => {
     // Migration 019 is purely additive (no ALTER of existing objects), so
     // reverting exactly its objects from a copy of the provisioned database
