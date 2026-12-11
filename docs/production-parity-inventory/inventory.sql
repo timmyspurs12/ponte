@@ -1248,6 +1248,162 @@ WITH checks AS (
                  END AS actual) t
 
   UNION ALL
+  -- SEQ-02/SEQ-03 and PK-01/IDX-01 pin the *shape* migration 019 gives the
+  -- audit table: the id column's identity attribute, the catalogue link that
+  -- makes evidence_outbox_audit_id_seq its identity sequence, the primary
+  -- key over id, and the evidence_id index. Names and owners alone prove
+  -- nothing — pg_attribute and pg_depend carry the relationships.
+  SELECT 40, 'SEQ-02', 'sequence',
+         CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN 'N/A'
+              WHEN t.actual = 'attidentity=a' THEN 'OK' ELSE 'MISMATCH' END,
+         CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN '-'
+              ELSE 'BLOCKS' END,
+         'pg_attribute.attidentity of evidence_outbox_audit.id is ''a'' (GENERATED ALWAYS AS IDENTITY, as migration 019 declares)',
+         t.actual,
+         'Without the identity attribute the column is an ordinary bigint with no sequence default: inserts could supply id by hand and audit rows would stop drawing from evidence_outbox_audit_id_seq'
+    FROM (SELECT CASE WHEN to_regclass('evidence_outbox_audit') IS NULL
+                        THEN '<table missing>'
+                      WHEN (SELECT attnum FROM pg_attribute
+                             WHERE attrelid = to_regclass('evidence_outbox_audit')
+                               AND attname = 'id' AND NOT attisdropped) IS NULL
+                        THEN '<id column missing>'
+                      ELSE 'attidentity=' || COALESCE(
+                             NULLIF((SELECT attidentity::text FROM pg_attribute
+                                      WHERE attrelid = to_regclass('evidence_outbox_audit')
+                                        AND attname = 'id'), ''),
+                             '<empty>')
+                 END AS actual) t
+
+  UNION ALL
+  SELECT 40, 'SEQ-03', 'sequence',
+         CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN 'N/A'
+              WHEN t.actual = 'identity sequence owned by evidence_outbox_audit.id'
+                THEN 'OK' ELSE 'MISMATCH' END,
+         CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN '-'
+              ELSE 'BLOCKS' END,
+         'a pg_depend row links evidence_outbox_audit_id_seq to evidence_outbox_audit.id (classid and refclassid pg_class, refobjsubid = the id column''s attnum, deptype auto or internal) — the identity relationship itself, not the name',
+         t.actual,
+         'Sequence name and owner alone are insufficient: a detached sequence keeping both would pass while no longer being the column''s identity sequence, so every audit INSERT would draw from the wrong source'
+    FROM (SELECT CASE WHEN to_regclass('evidence_outbox_audit') IS NULL
+                        THEN '<table missing>'
+                      WHEN to_regclass('evidence_outbox_audit_id_seq') IS NULL
+                        THEN '<sequence missing>'
+                      WHEN (SELECT attnum FROM pg_attribute
+                             WHERE attrelid = to_regclass('evidence_outbox_audit')
+                               AND attname = 'id' AND NOT attisdropped) IS NULL
+                        THEN '<id column missing>'
+                      WHEN EXISTS (SELECT 1 FROM pg_depend d
+                                    WHERE d.classid = 'pg_class'::regclass
+                                      AND d.objid = to_regclass('evidence_outbox_audit_id_seq')
+                                      AND d.refclassid = 'pg_class'::regclass
+                                      AND d.refobjid = to_regclass('evidence_outbox_audit')
+                                      AND d.refobjsubid = (SELECT attnum FROM pg_attribute
+                                                            WHERE attrelid = to_regclass('evidence_outbox_audit')
+                                                              AND attname = 'id')
+                                      AND d.deptype IN ('a', 'i'))
+                        THEN 'identity sequence owned by evidence_outbox_audit.id'
+                      ELSE 'no pg_depend link from evidence_outbox_audit_id_seq to evidence_outbox_audit.id'
+                 END AS actual) t
+
+  UNION ALL
+  SELECT 40, 'PK-01', 'migration',
+         CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN 'N/A'
+              WHEN t.actual = 'evidence_outbox_audit_pkey on id (valid)' THEN 'OK'
+              ELSE 'MISMATCH' END,
+         CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN '-'
+              ELSE 'BLOCKS' END,
+         'primary-key constraint evidence_outbox_audit_pkey on evidence_outbox_audit(id): the constraint exists, its backing index exists, is valid, and its key is exactly the id column',
+         t.actual,
+         'The primary key is what makes audit id unique and addressable; a missing constraint or an invalid or misaligned backing index silently drops that guarantee while every other row still reports OK'
+    FROM (SELECT CASE WHEN to_regclass('evidence_outbox_audit') IS NULL
+                        THEN '<table missing>'
+                      WHEN id_attnum IS NULL THEN '<id column missing>'
+                      WHEN conname IS NULL THEN '<primary key missing>'
+                      WHEN conkey IS DISTINCT FROM ARRAY[id_attnum]
+                        THEN 'primary key applies to attnums ' || conkey::text || ': ' || conname
+                      WHEN index_valid IS DISTINCT FROM TRUE
+                        THEN 'invalid backing index: ' || conname
+                      WHEN indnkeyatts IS DISTINCT FROM 1
+                        THEN 'backing index has ' || indnkeyatts::text || ' key columns: ' || conname
+                      WHEN indkey0 IS DISTINCT FROM id_attnum
+                        THEN 'backing index key attnum ' || COALESCE(indkey0::text, '<none>')
+                             || ' != id (' || id_attnum::text || '): ' || conname
+                      ELSE conname || ' on id (valid)'
+                 END AS actual
+            FROM (SELECT (SELECT attnum FROM pg_attribute
+                           WHERE attrelid = to_regclass('evidence_outbox_audit')
+                             AND attname = 'id' AND NOT attisdropped) AS id_attnum,
+                         (SELECT c.conname FROM pg_constraint c
+                           WHERE c.conrelid = to_regclass('evidence_outbox_audit')
+                             AND c.contype = 'p') AS conname,
+                         (SELECT c.conkey FROM pg_constraint c
+                           WHERE c.conrelid = to_regclass('evidence_outbox_audit')
+                             AND c.contype = 'p') AS conkey,
+                         (SELECT i.indisvalid FROM pg_constraint c
+                           JOIN pg_index i ON i.indexrelid = c.conindid
+                          WHERE c.conrelid = to_regclass('evidence_outbox_audit')
+                            AND c.contype = 'p') AS index_valid,
+                         (SELECT i.indnkeyatts FROM pg_constraint c
+                           JOIN pg_index i ON i.indexrelid = c.conindid
+                          WHERE c.conrelid = to_regclass('evidence_outbox_audit')
+                            AND c.contype = 'p') AS indnkeyatts,
+                         (SELECT i.indkey[0] FROM pg_constraint c
+                           JOIN pg_index i ON i.indexrelid = c.conindid
+                          WHERE c.conrelid = to_regclass('evidence_outbox_audit')
+                            AND c.contype = 'p') AS indkey0
+                  ) k
+          ) t
+
+  UNION ALL
+  SELECT 40, 'IDX-01', 'migration',
+         CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN 'N/A'
+              WHEN t.actual = 'evidence_outbox_audit_evidence_id_idx on evidence_id (btree, valid)'
+                THEN 'OK' ELSE 'MISMATCH' END,
+         CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN '-'
+              ELSE 'BLOCKS' END,
+         'index evidence_outbox_audit_evidence_id_idx on evidence_outbox_audit(evidence_id): exists, valid, key exactly the evidence_id column, method btree (as migration 019 creates it)',
+         t.actual,
+         'The evidence_id index carries every lookup by audited row; a missing, invalid, misaligned or non-btree index breaks or degrades that access path while the rest of the report stays clean'
+    FROM (SELECT CASE WHEN to_regclass('evidence_outbox_audit') IS NULL
+                        THEN '<table missing>'
+                      WHEN idx_valid IS NULL THEN '<index missing>'
+                      WHEN ev_attnum IS NULL THEN '<evidence_id column missing>'
+                      WHEN idx_valid IS DISTINCT FROM TRUE
+                        THEN 'evidence_outbox_audit_evidence_id_idx (invalid)'
+                      WHEN idx_nkeys IS DISTINCT FROM 1
+                        THEN 'evidence_outbox_audit_evidence_id_idx has '
+                             || idx_nkeys::text || ' key columns'
+                      WHEN idx_key0 IS DISTINCT FROM ev_attnum
+                        THEN 'evidence_outbox_audit_evidence_id_idx keys attnum '
+                             || COALESCE(idx_key0::text, '<none>')
+                             || ' != evidence_id (' || ev_attnum::text || ')'
+                      WHEN idx_method IS DISTINCT FROM 'btree'
+                        THEN 'evidence_outbox_audit_evidence_id_idx on evidence_id ('
+                             || COALESCE(idx_method, '<unknown>') || ', valid)'
+                      ELSE 'evidence_outbox_audit_evidence_id_idx on evidence_id (btree, valid)'
+                 END AS actual
+            FROM (SELECT (SELECT attnum FROM pg_attribute
+                           WHERE attrelid = to_regclass('evidence_outbox_audit')
+                             AND attname = 'evidence_id' AND NOT attisdropped) AS ev_attnum,
+                         (SELECT i.indisvalid FROM pg_class c
+                           JOIN pg_index i ON i.indexrelid = c.oid
+                          WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')
+                            AND i.indrelid = to_regclass('evidence_outbox_audit')) AS idx_valid,
+                         (SELECT i.indnkeyatts FROM pg_class c
+                           JOIN pg_index i ON i.indexrelid = c.oid
+                          WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')
+                            AND i.indrelid = to_regclass('evidence_outbox_audit')) AS idx_nkeys,
+                         (SELECT i.indkey[0] FROM pg_class c
+                           JOIN pg_index i ON i.indexrelid = c.oid
+                          WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')
+                            AND i.indrelid = to_regclass('evidence_outbox_audit')) AS idx_key0,
+                         (SELECT am.amname FROM pg_class c
+                           JOIN pg_am am ON am.oid = c.relam
+                          WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')) AS idx_method
+                  ) k
+          ) t
+
+  UNION ALL
   SELECT 41, 'DIR-01', 'direct-surface',
          CASE WHEN t.actual = '0' THEN 'OK' ELSE 'MISMATCH' END,
          'BLOCKS',

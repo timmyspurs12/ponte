@@ -33,7 +33,7 @@ exposed. Everything below is pending an authorized run of this runbook.
 | B7 | The *identity* behind automatic `ADMIN OPTION` membership rows | Provisioning recognizes its own rows via `current_user` at run time; a later inventory can only match the shape (`admin=t,inherit=f,set=f`, non-managed member). A forged row with that shape is indistinguishable from the provisioner's | Compare the member role against your change records / provider console during sign-off |
 | B8 | Mismatch paths exercised against live drifted state | Creating drift requires writes, which this pass prohibits; validation covered structure, execution, graceful-degradation probes and expression-level shape logic only | Before first production use, rehearse the script against a disposable provisioned database with a few deliberate (then reverted) drifts, or rely on the repository's own failing-verifies tests which cover the same predicates |
 | B9 | That the pinned expected migration sequence in `inventory.sql` matches the repository's `migrations/*.sql` **at run time** | `LEDGER-02` enforces completeness against the list *as pinned in the script's checkout* — a target migrated by a newer checkout (an unfamiliar later migration) blocks as `unexpected: …`, and a stale script would pin a stale list | The validation test pins the list against `migrations/*.sql`; when adding a migration, update the script's expected list (and the test's pin) in the same change — the inventory then blocks cleanly on version skew instead of passing silently |
-| B10 | *(closed this pass)* The healthy **pre-stage profile** was executed on an isolated disposable database: a `TEMPLATE ponte` copy with migration 019's purely-additive objects reverted (table, identity sequence, index, CHECKs, both triggers, three functions, ledger row) → `0 blocking / 0 total mismatches of 69 checks (40 OK, 10 INFO, 19 N/A)`, `SUMMARY = OK` | What this does **not** cover: a database where migrations 001–018 were applied *fresh* (rather than the provisioned reference minus 019), and drift-created states — see B8 | For first production use, optionally rehearse against a database built by `db:migrate` stopping at 018 (or an authorized pre-019 target) and confirm the same `SUMMARY = OK`; the conflict, ledger and orphan paths are already exercised by the suite |
+| B10 | *(closed this pass)* The healthy **pre-stage profile** was executed on an isolated disposable database: a `TEMPLATE ponte` copy with migration 019's purely-additive objects reverted (table, identity sequence, index, CHECKs, both triggers, three functions, ledger row) → `0 blocking / 0 total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)`, `SUMMARY = OK` | What this does **not** cover: a database where migrations 001–018 were applied *fresh* (rather than the provisioned reference minus 019), and drift-created states — see B8 | For first production use, optionally rehearse against a database built by `db:migrate` stopping at 018 (or an authorized pre-019 target) and confirm the same `SUMMARY = OK`; the conflict, ledger and orphan paths are already exercised by the suite |
 
 ## 3. Unverifiable by any catalogue inspection (inherent limits)
 
@@ -69,8 +69,8 @@ the login's zero-direct-surface property.
 ---
 
 **Sign-off summary:** with `SUMMARY = OK` from an authorized run *in the
-stage the target is actually in* (post: `58 OK, 11 INFO, 0 N/A`; genuine
-pre-019: `40 OK, 10 INFO, 19 N/A` — the latter executed on a disposable
+stage the target is actually in* (post: `62 OK, 11 INFO, 0 N/A`; genuine
+pre-019: `40 OK, 10 INFO, 23 N/A` — the latter executed on a disposable
 copy), all catalogue-verifiable parity assumptions for PR #61 hold —
 including full migration-ledger completeness for the stage (`LEDGER-02`)
 and the absence of every migration-019 object in pre (`MIG-02`, `ABS-01`–

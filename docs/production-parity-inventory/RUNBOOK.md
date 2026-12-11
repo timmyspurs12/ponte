@@ -139,25 +139,25 @@ One row per check plus a final `SUMMARY` row:
   (selected stage and ledger, superusers present, database name,
   scratch-CREATE state, default-ACL row, GUC settings).
 
-Expected healthy output (**70 rows** = **69 checks** + `SUMMARY`), pinned by
+Expected healthy output (**74 rows** = **73 checks** + `SUMMARY`), pinned by
 executions against the local reference database and its disposable copies:
 
 - **stage `post`, healthy** (the CI-validated state):
-  `0 blocking / 0 total mismatches of 69 checks (58 OK, 11 INFO, 0 N/A)` —
+  `0 blocking / 0 total mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)` —
   `SUMMARY = OK`, zero mismatches of any kind. With the documented Aiven
   control-plane row, `MEM-05` reports `INFO` instead of `OK`
-  (`57 OK, 12 INFO, 0 N/A`).
+  (`61 OK, 12 INFO, 0 N/A`).
 - **stage `pre` against a post-019 database** (what the validation test
   asserts — the conflict path): mismatches exactly
   `{LEDGER-02, MIG-01, MIG-02, ABS-01, ABS-02, ABS-03, TRG-05}` →
-  `7 blocking / 7 total mismatches of 69 checks (33 OK, 10 INFO, 19 N/A)`,
+  `7 blocking / 7 total mismatches of 73 checks (33 OK, 10 INFO, 23 N/A)`,
   `SUMMARY = MISMATCH`. This run is *expected* to conflict; it demonstrates
-  that the19 audit checks report `N/A` instead of false mismatches while the
+  that the23 audit checks report `N/A` instead of false mismatches while the
   ledger/orphan checks block on the 019 state.
 - **stage `pre` against a genuine pre-019 database** (executed on an
   isolated disposable copy with migration 019's objects reverted — 019 is
   purely additive, so this is the true pre-019 state): all rows clean →
-  `0 blocking / 0 total mismatches of 69 checks (40 OK, 10 INFO, 19 N/A)`,
+  `0 blocking / 0 total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)`,
   `SUMMARY = OK`.
 
 ##4. Validation method
@@ -168,28 +168,28 @@ node --import tsx --test tests-backend/production-parity-inventory.test.ts
 
 (Or simply `npm run test:backend` — the file is auto-discovered.)
 
-The test (14 tests):
+The test (19 tests):
 
 1. **Structure, no database needed**: `BEGIN` first, `COMMIT` last, exactly
    one `SET TRANSACTION READ ONLY`, statement timeout present, every
    statement head allow-listed (`BEGIN/SET/SELECT/WITH/COMMIT`), only the
    permitted `SET` forms, no mutation vocabulary after comment/string
    stripping, no `SET ROLE`, no URLs/passwords anywhere, the stage GUC
-   validated without any default (an unset stage must abort), the exact 69
+   validated without any default (an unset stage must abort), the exact 73
    check ids pinned in source order, and the expected migration sequence
    pinned in source (editing either requires a deliberate test update).
 2. **`stage=post` execution** (when `PONTE_TEST_ADMIN_DATABASE_URL` is set —
    always in CI and in the provisioned dev environment): runs the script,
-   asserts the exact 70-row report, the exact `INFO` set (11 ids incl.
-   `LEDGER-01`), zero `N/A`, zero mismatches, 58 `OK` checks, the exact
+   asserts the exact 74-row report, the exact `INFO` set (11 ids incl.
+   `LEDGER-01`), zero `N/A`, zero mismatches, 62 `OK` checks, the exact
    `LEDGER-01`/`LEDGER-02` actual strings, and `SUMMARY = OK` with
-   `0 blocking / 0 total mismatches of 69 checks (58 OK, 11 INFO, 0 N/A)`.
+   `0 blocking / 0 total mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)`.
 3. **`stage=pre` execution** against the same post-019 database: asserts the
    mismatches are exactly `{LEDGER-02, MIG-01, MIG-02, ABS-01, ABS-02,
-   ABS-03, TRG-05}` (all `BLOCKS`), the `N/A` set is exactly the 19
+   ABS-03, TRG-05}` (all `BLOCKS`), the `N/A` set is exactly the 23
    migration-019 checks (blocking `-`), the exact `INFO` set (10 ids),
    33 `OK` checks, and `SUMMARY = MISMATCH` with
-   `7 blocking / 7 total mismatches of 69 checks (33 OK, 10 INFO, 19 N/A)`.
+   `7 blocking / 7 total mismatches of 73 checks (33 OK, 10 INFO, 23 N/A)`.
 4. **Stage refusals**: without the GUC the run rejects with
    `unrecognized configuration parameter "ponte.inventory_stage"`; with
    `ponte.inventory_stage='auto'` it rejects with the allowed-values error.
@@ -208,7 +208,18 @@ The test (14 tests):
    `{ABS-01, ABS-02, ABS-03, TRG-05}` blocking, ledger/MIG rows still `OK`.
 7. **Genuine healthy pre-019 profile**: disposable copy with migration
    019's objects reverted → `SUMMARY = OK` with
-   `0 blocking / 0 total mismatches of 69 checks (40 OK, 10 INFO, 19 N/A)`.
+   `0 blocking / 0 total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)`.
+8. **Shape-defect fixtures** (each on a disposable copy, stage `post`):
+   dropping the `id` identity (`DROP IDENTITY`) → `{ABS-01, SEQ-01, SEQ-02,
+   SEQ-03}` blocking with `SEQ-02` = `attidentity=<empty>`; severing only
+   the `pg_depend` link while name, owner and `attidentity='a'` stay intact
+   → exactly `SEQ-03` = `no pg_depend link …` blocking (proves SEQ-03 reads
+   the catalogue relationship, not the name); dropping
+   `evidence_outbox_audit_pkey` → exactly `PK-01` = `<primary key missing>`;
+   dropping `evidence_outbox_audit_evidence_id_idx` → exactly `IDX-01` =
+   `<index missing>`; flipping `pg_index.indisvalid` off → exactly `IDX-01`
+   = `evidence_outbox_audit_evidence_id_idx (invalid)` — each with the
+   exact pinned `SUMMARY` string.
 
 This is the same database state migration 019 and Phase 2 verify, so a green
 test demonstrates the script both executes and correctly recognises the
@@ -226,8 +237,9 @@ ponte_routing_lock`. All queries are in `inventory.sql` under the stated
 check id; “query” below names the catalogue mechanism.
 
 **Stage-exempt checks (status `N/A` in stage `pre`, strict in stage `post`)**
-— the 19 objects created by migration 019: `AUD-01`–`AUD-10`, `SEQ-01`,
-`TRG-01`, `TRG-02`, `FN-01`, `FN-02`, `FN-04`–`FN-07`. Their rows below
+— the 23 checks over objects created by migration 019: `AUD-01`–`AUD-10`,
+`IDX-01`, `PK-01`, `SEQ-01`, `SEQ-02`, `SEQ-03`, `TRG-01`, `TRG-02`,
+`FN-01`, `FN-02`, `FN-04`–`FN-07`. Their rows below
 describe the post-stage expectation; in the pre stage they print
 `blocking = -` and their computed `actual` (e.g. `<audit table missing>` on a
 genuine pre-019 target) without ever blocking. Everything else is strict in
@@ -279,7 +291,11 @@ both stages.
 | 37 | `OUT-07` | TRUNCATE denied on the outbox for the ten non-owner identities (3 runtime writers + 7 untrusted); **the table-level `relacl` holds no grantee other than `ponte_owner` (inherent-equivalent) and `ponte_anchor_transition`, and the transition entry is exactly `SELECT` non-grantable** (the sole table-level grant in the provisioning matrix) | `has_table_privilege(…,'TRUNCATE')` loop + `aclexplode(relacl)` grantee/shape assertions | TRUNCATE does not fire the row capture trigger; any other relacl row is an unapproved blanket projection (e.g. a table SELECT on a role that must be column-scoped) that the per-role effective checks cannot all see | **Yes** |
 | 38 | `OUT-08` | zero PUBLIC table-level or column-level entries on the outbox, **and the complete column-ACL grantee set limited to `ponte_app`, `ponte_anchor_transition`, `ponte_anchor_operator`, `ponte_anchor_confirm` (plus `ponte_owner`, inherent)** | `aclexplode` grantee = 0 over relacl + attacl, plus an anti-join of column grantees against the five allowed roles | PUBLIC can touch submission state; a fifth column grantee is a write/read surface outside the grant matrix | **Yes** |
 | 39 | `OUT-09` | *(INFO)* raw `relacl` + full column-ACL inventory of the outbox | `relacl::text` + `aclexplode(attacl)` listing | n/a — owner table-rights encoding is version-dependent (MAINTAIN bit) and never asserted literally | No |
+| 39a | `IDX-01` | stage-aware: `pre` → N/A; `post` → index `evidence_outbox_audit_evidence_id_idx` on `evidence_outbox_audit(evidence_id)`: exists, `indisvalid`, key exactly `evidence_id` (`indnkeyatts=1`, `indkey[0]` = the column's attnum), method `btree` | `pg_class`/`pg_index`/`pg_am` joins over `to_regclass` | The evidence_id lookup path is missing, invalid, misaligned or on another method — by-audited-row access breaks or degrades while every other row reports OK | **Yes** |
+| 39b | `PK-01` | stage-aware: `pre` → N/A; `post` → primary-key constraint `evidence_outbox_audit_pkey` on `(id)`: constraint exists, its backing index exists, `indisvalid`, key exactly `id` | `pg_constraint` (`contype='p'`) + `pg_index` on `conindid` | Audit id uniqueness/addressability is gone (or the backing index is invalid/misaligned) while every other row still reports OK | **Yes** |
 | 40 | `SEQ-01` | `evidence_outbox_audit_id_seq` exists, owned by `ponte_owner`, zero ACL entries for any other grantee | `pg_class` + `aclexplode(relacl)` | An unapproved sequence grant (no identity needs one — the identity default runs under the table INSERT) | **Yes** |
+| 40a | `SEQ-02` | stage-aware: `pre` → N/A; `post` → `pg_attribute.attidentity` of `evidence_outbox_audit.id` = `'a'` (GENERATED ALWAYS AS IDENTITY) | `pg_attribute` on the `id` column | The column is an ordinary bigint — inserts could supply id by hand and audit rows stop drawing from the sequence | **Yes** |
+| 40b | `SEQ-03` | stage-aware: `pre` → N/A; `post` → a `pg_depend` row links `evidence_outbox_audit_id_seq` to `evidence_outbox_audit.id` (`classid`/`refclassid` `pg_class`, `refobjsubid` = id's attnum, `deptype` auto/internal) — the relationship itself, not the name | `pg_depend` join between sequence and column | A detached sequence keeping name and owner would pass name/owner checks while no longer being the column's identity sequence | **Yes** |
 | 41 | `DIR-01` | `ponte_app_login` holds zero table/sequence-level ACL rows on **any** relation in `public` | `aclexplode(relacl)` grantee = login | A direct relacl row bypassed the group projection and the drift revokes | **Yes** |
 | 42 | `DIR-02` | `ponte_app_login` holds zero direct function ACL rows in `public` | `aclexplode(proacl)` grantee = login | A direct function grant on the login is reported drift (the digest grant goes to the group) | **Yes** |
 | 43 | `CONF-01` | `ponte_anchor_confirm`: zero table-level rows anywhere in `public`; zero column rows outside `evidence_outbox` / `route_decision_evidence` / `evidence_outbox_audit` | two `aclexplode` counts with relation filter | The confirmation function owner escaped its column-scoped boundary (Phase 2 (H)) | **Yes** |
@@ -304,7 +320,7 @@ both stages.
 | 62 | `BOOT-03` | *(INFO)* database owner (`datdba`) | `pg_database.datdba` | n/a — Phase 1 database steps need the admin to be owner or superuser | No |
 | 63 | `BOOT-04` | *(INFO)* database name — confirm the endpoint out of band (the script prints no host) | `current_database()` | n/a — verify you inspected the intended target | No |
 | 64 | `BOOT-05` | *(INFO)* cluster session defaults for `bytea_output`, `DateStyle`, `TimeZone` — function pins (FN-02) are authoritative | `current_setting` ×3 | n/a — context only | No |
-| — | `SUMMARY` | healthy: `0 blocking / 0 total mismatches of 69 checks (… OK, … INFO, … N/A)` → `OK`; the `N/A` count is included | aggregate over the report | Non-zero blocking count = not production-parity | **Yes** (roll-up) |
+| — | `SUMMARY` | healthy: `0 blocking / 0 total mismatches of 73 checks (… OK, … INFO, … N/A)` → `OK`; the `N/A` count is included | aggregate over the report | Non-zero blocking count = not production-parity | **Yes** (roll-up) |
 
 ##6. Notes and caveats
 

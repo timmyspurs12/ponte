@@ -19,8 +19,8 @@ const provisioned = adminUrl !== '' && process.env.PONTE_INVENTORY_PROVISIONED =
 // orphaned migration-019 objects (sequence, functions, triggers) in pre.
 // ---------------------------------------------------------------------------
 
-// The69 check ids in report order (LEDGER-01/02 first, ABS-01..03 after the
-// MIG rows), plus the SUMMARY row =70 rows total. Pinned so a reordering or
+// The73 check ids in report order (LEDGER-01/02 first, ABS-01..03 after the
+// MIG rows), plus the SUMMARY row =74 rows total. Pinned so a reordering or
 // a dropped check is caught here, not by reading the report by hand.
 const EXPECTED_CHECK_IDS = [
   'LEDGER-01', 'LEDGER-02', 'PG-01', 'MIG-01', 'MIG-02',
@@ -32,21 +32,24 @@ const EXPECTED_CHECK_IDS = [
   'AUD-08', 'AUD-09', 'AUD-10',
   'OUT-01', 'OUT-02', 'OUT-03', 'OUT-04', 'OUT-05', 'OUT-06', 'OUT-07',
   'OUT-08', 'OUT-09',
-  'SEQ-01', 'DIR-01', 'DIR-02', 'CONF-01', 'CONF-02',
+  'IDX-01', 'PK-01', 'SEQ-01', 'SEQ-02', 'SEQ-03',
+  'DIR-01', 'DIR-02', 'CONF-01', 'CONF-02',
   'TRG-01', 'TRG-02', 'TRG-03', 'TRG-04', 'TRG-05',
   'FN-01', 'FN-02', 'FN-03', 'FN-04', 'FN-05', 'FN-06', 'FN-07', 'FN-08',
   'DEF-01', 'DEF-02',
   'BOOT-01', 'BOOT-02', 'BOOT-03', 'BOOT-04', 'BOOT-05',
 ] as const;
 
-const TOTAL_ROWS = EXPECTED_CHECK_IDS.length + 1; // + SUMMARY row =70
+const TOTAL_ROWS = EXPECTED_CHECK_IDS.length + 1; // + SUMMARY row =74
 
-// The19 checks whose objects are created by migration 019: N/A in the pre
+// The23 checks whose objects are created by migration 019: N/A in the pre
 // stage (never blocking mismatches), strict and blocking in the post stage.
 // Their *presence* in the pre stage is what ABS-01..03/MIG-02/TRG-05 block.
 const NA_IN_PRE = [
   'AUD-01', 'AUD-02', 'AUD-03', 'AUD-04', 'AUD-05', 'AUD-06', 'AUD-07',
-  'AUD-08', 'AUD-09', 'AUD-10', 'SEQ-01', 'TRG-01', 'TRG-02',
+  'AUD-08', 'AUD-09', 'AUD-10',
+  'IDX-01', 'PK-01', 'SEQ-01', 'SEQ-02', 'SEQ-03',
+  'TRG-01', 'TRG-02',
   'FN-01', 'FN-02', 'FN-04', 'FN-05', 'FN-06', 'FN-07',
 ] as const;
 
@@ -68,17 +71,23 @@ const PRE_CONFLICT_IDS = [
 ] as const;
 
 const POST_SUMMARY =
-  '0 blocking / 0 total mismatches of 69 checks (58 OK, 11 INFO, 0 N/A)';
+  '0 blocking / 0 total mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)';
 const PRE_SUMMARY =
-  '7 blocking / 7 total mismatches of 69 checks (33 OK, 10 INFO, 19 N/A)';
+  '7 blocking / 7 total mismatches of 73 checks (33 OK, 10 INFO, 23 N/A)';
 const HEALTHY_PRE_SUMMARY =
-  '0 blocking / 0 total mismatches of 69 checks (40 OK, 10 INFO, 19 N/A)';
+  '0 blocking / 0 total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)';
 const MISSING_LEDGER_SUMMARY =
-  '2 blocking / 2 total mismatches of 69 checks (56 OK, 11 INFO, 0 N/A)';
+  '2 blocking / 2 total mismatches of 73 checks (60 OK, 11 INFO, 0 N/A)';
 const ONE_LEDGER_ROW_SUMMARY =
-  '1 blocking / 1 total mismatches of 69 checks (57 OK, 11 INFO, 0 N/A)';
+  '1 blocking / 1 total mismatches of 73 checks (61 OK, 11 INFO, 0 N/A)';
 const ORPHAN_SUMMARY =
-  '4 blocking / 4 total mismatches of 69 checks (36 OK, 10 INFO, 19 N/A)';
+  '4 blocking / 4 total mismatches of 73 checks (36 OK, 10 INFO, 23 N/A)';
+// Shape-defect fixtures (stage=post on a disposable copy): each pins the
+// exact checks the new identity/PK/index rows detect.
+const MISSING_IDENTITY_SUMMARY =
+  '4 blocking / 4 total mismatches of 73 checks (58 OK, 11 INFO, 0 N/A)';
+const ONE_SHAPE_ROW_SUMMARY =
+  '1 blocking / 1 total mismatches of 73 checks (61 OK, 11 INFO, 0 N/A)';
 const POST_LEDGER =
   'stage=post, applied=19, latest=019_evidence_outbox_audit,019=applied';
 const PRE_LEDGER =
@@ -142,7 +151,7 @@ test('inventory script: check ids and order are pinned', () => {
     assert.ok(inventorySql.includes(`'${id}'`), `missing check ${id}`);
   }
   assert.ok(inventorySql.includes("'SUMMARY'"));
-  assert.equal(EXPECTED_CHECK_IDS.length, 69);
+  assert.equal(EXPECTED_CHECK_IDS.length, 73);
   // The expected migration sequence is pinned to the repository's
   // migrations/*.sql list (001_foundation … 019_evidence_outbox_audit).
   assert.ok(inventorySql.includes('001_foundation,002_audit_metadata,'));
@@ -367,7 +376,7 @@ test('stage=post against the provisioned database: exact clean report', async ()
     );
     assert.equal(
       rows.filter((r) => r.status === 'OK' && r.check_id !== 'SUMMARY').length,
-      58,
+      62,
     );
 
     const ledger1 = rowOf(rows, 'LEDGER-01');
@@ -636,5 +645,138 @@ test('genuine healthy pre-019 profile on an isolated disposable database', async
     assert.equal(summary.check_id, 'SUMMARY');
     assert.equal(summary.status, 'OK');
     assert.equal(summary.actual, HEALTHY_PRE_SUMMARY);
+  });
+});
+
+test('dropped identity blocks: SEQ-02/SEQ-03 detect the missing identity relationship', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_noident', async (client) => {
+    // DROP IDENTITY removes attidentity and the owned sequence together:
+    // the identity attribute check, the pg_depend link check, SEQ-01's
+    // existence pin and ABS-01's post-stage presence pin all fire.
+    await client.query(
+      'ALTER TABLE evidence_outbox_audit ALTER COLUMN id DROP IDENTITY',
+    );
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+
+    assert.equal(rowOf(rows, 'SEQ-02').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'SEQ-02').blocking, 'BLOCKS');
+    assert.equal(rowOf(rows, 'SEQ-02').actual, 'attidentity=<empty>');
+    assert.equal(rowOf(rows, 'SEQ-03').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'SEQ-03').actual, '<sequence missing>');
+    assert.equal(rowOf(rows, 'SEQ-01').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'SEQ-01').actual, '<sequence missing>');
+    assert.equal(rowOf(rows, 'ABS-01').status, 'MISMATCH');
+
+    assert.deepEqual(
+      mismatchesOf(rows).map((r) => r.check_id),
+      ['ABS-01', 'SEQ-01', 'SEQ-02', 'SEQ-03'],
+    );
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.status, 'MISMATCH');
+    assert.equal(summary.actual, MISSING_IDENTITY_SUMMARY);
+  });
+});
+
+test('detached identity sequence blocks: SEQ-03 requires the pg_depend link, not name and owner', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_detach', async (client) => {
+    // Sever only the catalogue link: the sequence keeps its name, its
+    // ponte_owner ownership and its ACL, and the column keeps
+    // attidentity='a' — only the pg_depend relationship disappears, so a
+    // name/owner-based check would wrongly pass.
+    await client.query(
+      `DELETE FROM pg_depend
+        WHERE classid = 'pg_class'::regclass
+          AND objid = 'evidence_outbox_audit_id_seq'::regclass
+          AND refclassid = 'pg_class'::regclass
+          AND refobjid = 'evidence_outbox_audit'::regclass
+          AND refobjsubid = (SELECT attnum FROM pg_attribute
+                              WHERE attrelid = 'evidence_outbox_audit'::regclass
+                                AND attname = 'id')
+          AND deptype IN ('a', 'i')`,
+    );
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+
+    assert.equal(rowOf(rows, 'SEQ-01').status, 'OK');
+    assert.equal(rowOf(rows, 'SEQ-02').status, 'OK');
+    assert.equal(rowOf(rows, 'SEQ-02').actual, 'attidentity=a');
+    assert.equal(rowOf(rows, 'SEQ-03').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'SEQ-03').blocking, 'BLOCKS');
+    assert.equal(
+      rowOf(rows, 'SEQ-03').actual,
+      'no pg_depend link from evidence_outbox_audit_id_seq to evidence_outbox_audit.id',
+    );
+
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['SEQ-03']);
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.status, 'MISMATCH');
+    assert.equal(summary.actual, ONE_SHAPE_ROW_SUMMARY);
+  });
+});
+
+test('missing primary key blocks: PK-01 detects the dropped constraint', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_nopk', async (client) => {
+    await client.query(
+      'ALTER TABLE evidence_outbox_audit DROP CONSTRAINT evidence_outbox_audit_pkey',
+    );
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+
+    assert.equal(rowOf(rows, 'PK-01').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'PK-01').blocking, 'BLOCKS');
+    assert.equal(rowOf(rows, 'PK-01').actual, '<primary key missing>');
+
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['PK-01']);
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.status, 'MISMATCH');
+    assert.equal(summary.actual, ONE_SHAPE_ROW_SUMMARY);
+  });
+});
+
+test('missing evidence_id index blocks: IDX-01 detects the dropped index', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_noidx', async (client) => {
+    await client.query('DROP INDEX evidence_outbox_audit_evidence_id_idx');
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+
+    assert.equal(rowOf(rows, 'IDX-01').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'IDX-01').blocking, 'BLOCKS');
+    assert.equal(rowOf(rows, 'IDX-01').actual, '<index missing>');
+
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['IDX-01']);
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.status, 'MISMATCH');
+    assert.equal(summary.actual, ONE_SHAPE_ROW_SUMMARY);
+  });
+});
+
+test('invalid evidence_id index blocks: IDX-01 detects indisvalid = false', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_badidx', async (client) => {
+    // An invalid index still exists by name — only the validity bit gives
+    // it away (as after a failed REINDEX CONCURRENTLY).
+    await client.query(
+      `UPDATE pg_index SET indisvalid = false
+        WHERE indexrelid = 'evidence_outbox_audit_evidence_id_idx'::regclass`,
+    );
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+
+    assert.equal(rowOf(rows, 'IDX-01').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'IDX-01').blocking, 'BLOCKS');
+    assert.equal(
+      rowOf(rows, 'IDX-01').actual,
+      'evidence_outbox_audit_evidence_id_idx (invalid)',
+    );
+
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['IDX-01']);
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.status, 'MISMATCH');
+    assert.equal(summary.actual, ONE_SHAPE_ROW_SUMMARY);
   });
 });

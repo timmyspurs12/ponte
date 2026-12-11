@@ -10,26 +10,27 @@ each line only when the corresponding report row is `OK` (or `INFO` reviewed).
 run. `LEDGER-01` (first row) records the stage plus `schema_migrations`
 facts; `MIG-01`/`MIG-02` block on any stage/ledger disagreement.
 
-**Stage-exempt checks.** In the `pre` stage these 19 checks report `N/A`
+**Stage-exempt checks.** In the `pre` stage these 23 checks report `N/A`
 (`blocking = -`, never a mismatch) because migration 019 creates their
-objects: `AUD-01`–`AUD-10`, `SEQ-01`, `TRG-01`, `TRG-02`, `FN-01`, `FN-02`,
-`FN-04`–`FN-07`. Tick them only in the `post` stage (in `pre` they are
-exempt, not satisfied). Every other check is strict in both stages.
+objects: `AUD-01`–`AUD-10`, `IDX-01`, `PK-01`, `SEQ-01`, `SEQ-02`,
+`SEQ-03`, `TRG-01`, `TRG-02`, `FN-01`, `FN-02`, `FN-04`–`FN-07`. Tick them
+only in the `post` stage (in `pre` they are exempt, not satisfied). Every
+other check is strict in both stages.
 
-Reference counts (**70 rows = 69 checks + `SUMMARY`**), pinned by executions
+Reference counts (**74 rows = 73 checks + `SUMMARY`**), pinned by executions
 against the local reference database and its disposable copies:
 
-- **stage `post`, healthy**: `0 blocking / 0 total mismatches of 69 checks
-  (58 OK, 11 INFO, 0 N/A)` → `SUMMARY OK`; or `57 OK, 12 INFO` when the
+- **stage `post`, healthy**: `0 blocking / 0 total mismatches of 73 checks
+  (62 OK, 11 INFO, 0 N/A)` → `SUMMARY OK`; or `61 OK, 12 INFO` when the
   documented Aiven control-plane row makes `MEM-05` report `INFO`.
 - **stage `pre` against a post-019 database** (validation-test conflict
   path): mismatches exactly `{LEDGER-02, MIG-01, MIG-02, ABS-01, ABS-02,
-  ABS-03, TRG-05}` → `7 blocking / 7 total mismatches of 69 checks
-  (33 OK, 10 INFO, 19 N/A)` → `SUMMARY MISMATCH` — expected; the19 audit
+  ABS-03, TRG-05}` → `7 blocking / 7 total mismatches of 73 checks
+  (33 OK, 10 INFO, 23 N/A)` → `SUMMARY MISMATCH` — expected; the23 audit
   checks are `N/A`, not mismatches, while the ledger/orphan checks block.
 - **stage `pre` against a genuine pre-019 database** (executed on an
   isolated disposable copy with 019's objects reverted): `0 blocking / 0
-  total mismatches of 69 checks (40 OK, 10 INFO, 19 N/A)` → `SUMMARY OK`.
+  total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)` → `SUMMARY OK`.
 
 Either way: **0 blocking mismatches in the stage the target is actually in.**
 
@@ -209,10 +210,19 @@ tick only in `post`.*
       (plus `ponte_owner`, inherent).
 - [ ] `OUT-09` *(INFO)* — raw `relacl` + full column inventory recorded.
 
-## G. Sequence & direct surfaces
+## G. Sequence, identity, index & direct surfaces
 
+- [ ] `IDX-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_evidence_id_idx`
+      exists, is valid, keys exactly `evidence_id`, method `btree`.
+- [ ] `PK-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_pkey` on `(id)`:
+      constraint and backing index exist, index valid, key exactly `id`.
 - [ ] `SEQ-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_id_seq` exists,
       owner `ponte_owner`, zero ACL entries for any other grantee.
+- [ ] `SEQ-02` *(pre-stage: `N/A`)* — `evidence_outbox_audit.id` has
+      `attidentity = 'a'` (GENERATED ALWAYS AS IDENTITY).
+- [ ] `SEQ-03` *(pre-stage: `N/A`)* — a `pg_depend` row links the sequence
+      to `evidence_outbox_audit.id` (`refobjsubid` = id's attnum, `deptype`
+      auto/internal) — the relationship, not name or owner.
 - [ ] `DIR-01` — `ponte_app_login`: zero table/sequence-level ACL rows on
       any relation in `public`.
 - [ ] `DIR-02` — `ponte_app_login`: zero direct function ACL rows in
@@ -305,10 +315,10 @@ two pre-019 trigger functions VOLATILE).*
 ## M. Roll-up
 
 - [ ] `SUMMARY` — stage `post` healthy: `OK` with `0 blocking / 0 total
-      mismatches of 69 checks (58 OK, 11 INFO, 0 N/A)` (or `57 OK, 12 INFO`
+      mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)` (or `61 OK, 12 INFO`
       when `MEM-05` reports the documented Aiven row); stage `pre` on a
       genuine pre-019 database: `OK` with `0 blocking / 0 total mismatches
-      of 69 checks (40 OK, 10 INFO, 19 N/A)`. Every `INFO` row reviewed and
+      of 73 checks (40 OK, 10 INFO, 23 N/A)`. Every `INFO` row reviewed and
       recorded; `N/A` rows exempt by stage, not waived; any blocking
       `LEDGER-02`/`ABS-*` row resolved before sign-off.
 - [ ] Gaps in `UNVERIFIED_ASSUMPTIONS.md` reviewed and closed (or waived in
