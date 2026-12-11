@@ -204,10 +204,14 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
         assert.ok(row, `${role} must exist`);
         assert.equal(row.rolcanlogin, false, `${role} must be NOLOGIN`);
       }
-      // Measured NOINHERIT set (the app group and the two provider-ish
-      // defaults keep INHERIT; asserted where the design pins it).
+      // Measured NOINHERIT set, derived from the Phase 1 `alter-role:*`
+      // steps in database-provisioning (owner, app, and the anchor roles all
+      // get explicit NOINHERIT): seven roles including `ponte_app`. The
+      // remaining four managed roles (app_login, migrator, routing_lock,
+      // dek_rewrap) keep the INHERIT default and are asserted below.
       const noinherit = [
         "ponte_owner",
+        "ponte_app",
         "ponte_anchor_transition",
         "ponte_anchor_operator",
         "ponte_anchor_confirm",
@@ -222,7 +226,12 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
         );
         assert.equal(rolinherit, false, `${role} must be NOINHERIT`);
       }
-      for (const role of ["ponte_app_login", "ponte_migrator"]) {
+      for (const role of [
+        "ponte_app_login",
+        "ponte_migrator",
+        "ponte_routing_lock",
+        "ponte_dek_rewrap",
+      ]) {
         const { rolinherit } = await one<{ rolinherit: boolean }>(
           db,
           "SELECT rolinherit FROM pg_roles WHERE rolname = $1",
