@@ -1281,9 +1281,9 @@ WITH checks AS (
                 THEN 'OK' ELSE 'MISMATCH' END,
          CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN '-'
               ELSE 'BLOCKS' END,
-         'a pg_depend row links evidence_outbox_audit_id_seq to evidence_outbox_audit.id (classid and refclassid pg_class, refobjsubid = the id column''s attnum, deptype auto or internal) — the identity relationship itself, not the name',
+         'a pg_depend row links evidence_outbox_audit_id_seq to evidence_outbox_audit.id (classid and refclassid pg_class, refobjsubid = the id column''s attnum, deptype = ''i'' internal) — the identity relationship itself, not the name and not a looser dependency type',
          t.actual,
-         'Sequence name and owner alone are insufficient: a detached sequence keeping both would pass while no longer being the column''s identity sequence, so every audit INSERT would draw from the wrong source'
+         'Sequence name and owner alone are insufficient: a detached sequence keeping both, or a dependency downgraded to another deptype, would pass those while PostgreSQL no longer treats the sequence as this column''s identity sequence'
     FROM (SELECT CASE WHEN to_regclass('evidence_outbox_audit') IS NULL
                         THEN '<table missing>'
                       WHEN to_regclass('evidence_outbox_audit_id_seq') IS NULL
@@ -1292,18 +1292,40 @@ WITH checks AS (
                              WHERE attrelid = to_regclass('evidence_outbox_audit')
                                AND attname = 'id' AND NOT attisdropped) IS NULL
                         THEN '<id column missing>'
-                      WHEN EXISTS (SELECT 1 FROM pg_depend d
-                                    WHERE d.classid = 'pg_class'::regclass
-                                      AND d.objid = to_regclass('evidence_outbox_audit_id_seq')
-                                      AND d.refclassid = 'pg_class'::regclass
-                                      AND d.refobjid = to_regclass('evidence_outbox_audit')
-                                      AND d.refobjsubid = (SELECT attnum FROM pg_attribute
-                                                            WHERE attrelid = to_regclass('evidence_outbox_audit')
-                                                              AND attname = 'id')
-                                      AND d.deptype IN ('a', 'i'))
+                      WHEN link_i
                         THEN 'identity sequence owned by evidence_outbox_audit.id'
-                      ELSE 'no pg_depend link from evidence_outbox_audit_id_seq to evidence_outbox_audit.id'
-                 END AS actual) t
+                      WHEN NOT link_any
+                        THEN 'no pg_depend link from evidence_outbox_audit_id_seq to evidence_outbox_audit.id'
+                      ELSE 'identity dependency deptype=' || link_deptype || ' (want i)'
+                 END AS actual
+            FROM (SELECT EXISTS (SELECT 1 FROM pg_depend d
+                                  WHERE d.classid = 'pg_class'::regclass
+                                    AND d.objid = to_regclass('evidence_outbox_audit_id_seq')
+                                    AND d.refclassid = 'pg_class'::regclass
+                                    AND d.refobjid = to_regclass('evidence_outbox_audit')
+                                    AND d.refobjsubid = (SELECT attnum FROM pg_attribute
+                                                          WHERE attrelid = to_regclass('evidence_outbox_audit')
+                                                            AND attname = 'id')
+                                    AND d.deptype = 'i') AS link_i,
+                         EXISTS (SELECT 1 FROM pg_depend d
+                                  WHERE d.classid = 'pg_class'::regclass
+                                    AND d.objid = to_regclass('evidence_outbox_audit_id_seq')
+                                    AND d.refclassid = 'pg_class'::regclass
+                                    AND d.refobjid = to_regclass('evidence_outbox_audit')
+                                    AND d.refobjsubid = (SELECT attnum FROM pg_attribute
+                                                          WHERE attrelid = to_regclass('evidence_outbox_audit')
+                                                            AND attname = 'id')) AS link_any,
+                         (SELECT COALESCE(string_agg(DISTINCT d.deptype::text, ','), '<none>')
+                            FROM pg_depend d
+                           WHERE d.classid = 'pg_class'::regclass
+                             AND d.objid = to_regclass('evidence_outbox_audit_id_seq')
+                             AND d.refclassid = 'pg_class'::regclass
+                             AND d.refobjid = to_regclass('evidence_outbox_audit')
+                             AND d.refobjsubid = (SELECT attnum FROM pg_attribute
+                                                   WHERE attrelid = to_regclass('evidence_outbox_audit')
+                                                     AND attname = 'id')) AS link_deptype
+                  ) k
+          ) t
 
   UNION ALL
   SELECT 40, 'PK-01', 'migration',
@@ -1361,9 +1383,9 @@ WITH checks AS (
                 THEN 'OK' ELSE 'MISMATCH' END,
          CASE WHEN current_setting('ponte.inventory_stage') = 'pre' THEN '-'
               ELSE 'BLOCKS' END,
-         'index evidence_outbox_audit_evidence_id_idx on evidence_outbox_audit(evidence_id): exists, valid, key exactly the evidence_id column, method btree (as migration 019 creates it)',
+         'index evidence_outbox_audit_evidence_id_idx on evidence_outbox_audit(evidence_id): exists, valid, key exactly the evidence_id column, exactly one column total (no INCLUDE), not partial, not expression-based, method btree (as migration 019 creates it)',
          t.actual,
-         'The evidence_id index carries every lookup by audited row; a missing, invalid, misaligned or non-btree index breaks or degrades that access path while the rest of the report stays clean'
+         'The evidence_id index carries every lookup by audited row; a missing, invalid, misaligned, INCLUDE-carrying, partial, expression-based or non-btree index is not the plain B-tree index migration 019 declares and breaks or degrades that access path while the rest of the report stays clean'
     FROM (SELECT CASE WHEN to_regclass('evidence_outbox_audit') IS NULL
                         THEN '<table missing>'
                       WHEN idx_valid IS NULL THEN '<index missing>'
@@ -1377,6 +1399,13 @@ WITH checks AS (
                         THEN 'evidence_outbox_audit_evidence_id_idx keys attnum '
                              || COALESCE(idx_key0::text, '<none>')
                              || ' != evidence_id (' || ev_attnum::text || ')'
+                      WHEN idx_natts IS DISTINCT FROM 1
+                        THEN 'evidence_outbox_audit_evidence_id_idx has '
+                             || idx_natts::text || ' columns (want 1: no INCLUDE)'
+                      WHEN idx_pred IS NOT NULL
+                        THEN 'evidence_outbox_audit_evidence_id_idx is partial (indpred present)'
+                      WHEN idx_exprs IS NOT NULL
+                        THEN 'evidence_outbox_audit_evidence_id_idx is expression-based (indexprs present)'
                       WHEN idx_method IS DISTINCT FROM 'btree'
                         THEN 'evidence_outbox_audit_evidence_id_idx on evidence_id ('
                              || COALESCE(idx_method, '<unknown>') || ', valid)'
@@ -1397,6 +1426,18 @@ WITH checks AS (
                            JOIN pg_index i ON i.indexrelid = c.oid
                           WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')
                             AND i.indrelid = to_regclass('evidence_outbox_audit')) AS idx_key0,
+                         (SELECT i.indnatts FROM pg_class c
+                           JOIN pg_index i ON i.indexrelid = c.oid
+                          WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')
+                            AND i.indrelid = to_regclass('evidence_outbox_audit')) AS idx_natts,
+                         (SELECT i.indpred FROM pg_class c
+                           JOIN pg_index i ON i.indexrelid = c.oid
+                          WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')
+                            AND i.indrelid = to_regclass('evidence_outbox_audit')) AS idx_pred,
+                         (SELECT i.indexprs FROM pg_class c
+                           JOIN pg_index i ON i.indexrelid = c.oid
+                          WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')
+                            AND i.indrelid = to_regclass('evidence_outbox_audit')) AS idx_exprs,
                          (SELECT am.amname FROM pg_class c
                            JOIN pg_am am ON am.oid = c.relam
                           WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')) AS idx_method

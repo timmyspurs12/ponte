@@ -168,7 +168,7 @@ node --import tsx --test tests-backend/production-parity-inventory.test.ts
 
 (Or simply `npm run test:backend` — the file is auto-discovered.)
 
-The test (19 tests):
+The test (22 tests):
 
 1. **Structure, no database needed**: `BEGIN` first, `COMMIT` last, exactly
    one `SET TRANSACTION READ ONLY`, statement timeout present, every
@@ -218,8 +218,15 @@ The test (19 tests):
    `evidence_outbox_audit_pkey` → exactly `PK-01` = `<primary key missing>`;
    dropping `evidence_outbox_audit_evidence_id_idx` → exactly `IDX-01` =
    `<index missing>`; flipping `pg_index.indisvalid` off → exactly `IDX-01`
-   = `evidence_outbox_audit_evidence_id_idx (invalid)` — each with the
-   exact pinned `SUMMARY` string.
+   = `evidence_outbox_audit_evidence_id_idx (invalid)`; downgrading only
+   the dependency row's `deptype` from `'i'` to `'a'` (sequence, name,
+   ownership, `attidentity` and `refobjsubid` all intact) → exactly
+   `SEQ-03` = `identity dependency deptype=a (want i)`; rebuilding the
+   index with `INCLUDE (operation)` → exactly `IDX-01` =
+   `… has 2 columns (want 1: no INCLUDE)`; rebuilding it partial
+   (`WHERE operation = 'INSERT'`) → exactly `IDX-01` =
+   `… is partial (indpred present)` — each with the exact pinned
+   `SUMMARY` string.
 
 This is the same database state migration 019 and Phase 2 verify, so a green
 test demonstrates the script both executes and correctly recognises the
@@ -291,11 +298,11 @@ both stages.
 | 37 | `OUT-07` | TRUNCATE denied on the outbox for the ten non-owner identities (3 runtime writers + 7 untrusted); **the table-level `relacl` holds no grantee other than `ponte_owner` (inherent-equivalent) and `ponte_anchor_transition`, and the transition entry is exactly `SELECT` non-grantable** (the sole table-level grant in the provisioning matrix) | `has_table_privilege(…,'TRUNCATE')` loop + `aclexplode(relacl)` grantee/shape assertions | TRUNCATE does not fire the row capture trigger; any other relacl row is an unapproved blanket projection (e.g. a table SELECT on a role that must be column-scoped) that the per-role effective checks cannot all see | **Yes** |
 | 38 | `OUT-08` | zero PUBLIC table-level or column-level entries on the outbox, **and the complete column-ACL grantee set limited to `ponte_app`, `ponte_anchor_transition`, `ponte_anchor_operator`, `ponte_anchor_confirm` (plus `ponte_owner`, inherent)** | `aclexplode` grantee = 0 over relacl + attacl, plus an anti-join of column grantees against the five allowed roles | PUBLIC can touch submission state; a fifth column grantee is a write/read surface outside the grant matrix | **Yes** |
 | 39 | `OUT-09` | *(INFO)* raw `relacl` + full column-ACL inventory of the outbox | `relacl::text` + `aclexplode(attacl)` listing | n/a — owner table-rights encoding is version-dependent (MAINTAIN bit) and never asserted literally | No |
-| 39a | `IDX-01` | stage-aware: `pre` → N/A; `post` → index `evidence_outbox_audit_evidence_id_idx` on `evidence_outbox_audit(evidence_id)`: exists, `indisvalid`, key exactly `evidence_id` (`indnkeyatts=1`, `indkey[0]` = the column's attnum), method `btree` | `pg_class`/`pg_index`/`pg_am` joins over `to_regclass` | The evidence_id lookup path is missing, invalid, misaligned or on another method — by-audited-row access breaks or degrades while every other row reports OK | **Yes** |
+| 39a | `IDX-01` | stage-aware: `pre` → N/A; `post` → index `evidence_outbox_audit_evidence_id_idx` on `evidence_outbox_audit(evidence_id)`: exists, `indisvalid`, key exactly `evidence_id` (`indnkeyatts=1`, `indkey[0]` = the column's attnum), `indnatts=1` (no INCLUDE), `indpred IS NULL` (not partial), `indexprs IS NULL` (not expression-based), method `btree` | `pg_class`/`pg_index`/`pg_am` joins over `to_regclass` | The evidence_id lookup path is missing, invalid, misaligned, INCLUDE-carrying, partial, expression-based or on another method — it is not the plain B-tree index migration 019 declares, and by-audited-row access breaks or degrades while every other row reports OK | **Yes** |
 | 39b | `PK-01` | stage-aware: `pre` → N/A; `post` → primary-key constraint `evidence_outbox_audit_pkey` on `(id)`: constraint exists, its backing index exists, `indisvalid`, key exactly `id` | `pg_constraint` (`contype='p'`) + `pg_index` on `conindid` | Audit id uniqueness/addressability is gone (or the backing index is invalid/misaligned) while every other row still reports OK | **Yes** |
 | 40 | `SEQ-01` | `evidence_outbox_audit_id_seq` exists, owned by `ponte_owner`, zero ACL entries for any other grantee | `pg_class` + `aclexplode(relacl)` | An unapproved sequence grant (no identity needs one — the identity default runs under the table INSERT) | **Yes** |
 | 40a | `SEQ-02` | stage-aware: `pre` → N/A; `post` → `pg_attribute.attidentity` of `evidence_outbox_audit.id` = `'a'` (GENERATED ALWAYS AS IDENTITY) | `pg_attribute` on the `id` column | The column is an ordinary bigint — inserts could supply id by hand and audit rows stop drawing from the sequence | **Yes** |
-| 40b | `SEQ-03` | stage-aware: `pre` → N/A; `post` → a `pg_depend` row links `evidence_outbox_audit_id_seq` to `evidence_outbox_audit.id` (`classid`/`refclassid` `pg_class`, `refobjsubid` = id's attnum, `deptype` auto/internal) — the relationship itself, not the name | `pg_depend` join between sequence and column | A detached sequence keeping name and owner would pass name/owner checks while no longer being the column's identity sequence | **Yes** |
+| 40b | `SEQ-03` | stage-aware: `pre` → N/A; `post` → a `pg_depend` row links `evidence_outbox_audit_id_seq` to `evidence_outbox_audit.id` (`classid`/`refclassid` `pg_class`, `refobjsubid` = id's attnum, `deptype = 'i'` exactly — `'a'` is rejected) — the relationship itself, not the name | `pg_depend` join between sequence and column | A detached sequence keeping name and owner, or a dependency downgraded to another `deptype`, would pass looser checks while PostgreSQL no longer treats the sequence as the column's identity sequence | **Yes** |
 | 41 | `DIR-01` | `ponte_app_login` holds zero table/sequence-level ACL rows on **any** relation in `public` | `aclexplode(relacl)` grantee = login | A direct relacl row bypassed the group projection and the drift revokes | **Yes** |
 | 42 | `DIR-02` | `ponte_app_login` holds zero direct function ACL rows in `public` | `aclexplode(proacl)` grantee = login | A direct function grant on the login is reported drift (the digest grant goes to the group) | **Yes** |
 | 43 | `CONF-01` | `ponte_anchor_confirm`: zero table-level rows anywhere in `public`; zero column rows outside `evidence_outbox` / `route_decision_evidence` / `evidence_outbox_audit` | two `aclexplode` counts with relation filter | The confirmation function owner escaped its column-scoped boundary (Phase 2 (H)) | **Yes** |

@@ -780,3 +780,98 @@ test('invalid evidence_id index blocks: IDX-01 detects indisvalid = false', asyn
     assert.equal(summary.actual, ONE_SHAPE_ROW_SUMMARY);
   });
 });
+
+test('downgraded dependency deptype blocks: SEQ-03 requires deptype = i exactly', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_deptype', async (client) => {
+    // Change only the dependency type: the sequence keeps its name, its
+    // ponte_owner ownership and ACL, the column keeps attidentity='a', and
+    // the pg_depend row still links the same two objects with the same
+    // refobjsubid — only deptype moves off PostgreSQL's internal identity
+    // marker, so a link that merely exists would wrongly pass.
+    await client.query(
+      `UPDATE pg_depend SET deptype = 'a'
+        WHERE classid = 'pg_class'::regclass
+          AND objid = 'evidence_outbox_audit_id_seq'::regclass
+          AND refclassid = 'pg_class'::regclass
+          AND refobjid = 'evidence_outbox_audit'::regclass
+          AND refobjsubid = (SELECT attnum FROM pg_attribute
+                              WHERE attrelid = 'evidence_outbox_audit'::regclass
+                                AND attname = 'id')
+          AND deptype = 'i'`,
+    );
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+
+    assert.equal(rowOf(rows, 'SEQ-01').status, 'OK');
+    assert.equal(rowOf(rows, 'SEQ-02').status, 'OK');
+    assert.equal(rowOf(rows, 'SEQ-02').actual, 'attidentity=a');
+    assert.equal(rowOf(rows, 'SEQ-03').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'SEQ-03').blocking, 'BLOCKS');
+    assert.equal(
+      rowOf(rows, 'SEQ-03').actual,
+      'identity dependency deptype=a (want i)',
+    );
+
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['SEQ-03']);
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.status, 'MISMATCH');
+    assert.equal(summary.actual, ONE_SHAPE_ROW_SUMMARY);
+  });
+});
+
+test('INCLUDE column blocks: IDX-01 rejects an extra non-key column', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_include', async (client) => {
+    // An otherwise valid B-tree index on evidence_id with an INCLUDE
+    // column: key checks still pass (one key column, evidence_id) but
+    // indnatts = 2 — not the plain index migration 019 declares.
+    await client.query('DROP INDEX evidence_outbox_audit_evidence_id_idx');
+    await client.query(
+      `CREATE INDEX evidence_outbox_audit_evidence_id_idx
+         ON evidence_outbox_audit (evidence_id) INCLUDE (operation)`,
+    );
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+
+    assert.equal(rowOf(rows, 'IDX-01').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'IDX-01').blocking, 'BLOCKS');
+    assert.equal(
+      rowOf(rows, 'IDX-01').actual,
+      'evidence_outbox_audit_evidence_id_idx has 2 columns (want 1: no INCLUDE)',
+    );
+
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['IDX-01']);
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.status, 'MISMATCH');
+    assert.equal(summary.actual, ONE_SHAPE_ROW_SUMMARY);
+  });
+});
+
+test('partial index blocks: IDX-01 requires an unpredicated index', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_partial', async (client) => {
+    // An otherwise valid B-tree index on evidence_id with a WHERE clause:
+    // indnatts = 1 and the key is right, but indpred is present, so the
+    // index does not cover every audited row.
+    await client.query('DROP INDEX evidence_outbox_audit_evidence_id_idx');
+    await client.query(
+      `CREATE INDEX evidence_outbox_audit_evidence_id_idx
+         ON evidence_outbox_audit (evidence_id) WHERE operation = 'INSERT'`,
+    );
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+
+    assert.equal(rowOf(rows, 'IDX-01').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'IDX-01').blocking, 'BLOCKS');
+    assert.equal(
+      rowOf(rows, 'IDX-01').actual,
+      'evidence_outbox_audit_evidence_id_idx is partial (indpred present)',
+    );
+
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['IDX-01']);
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.status, 'MISMATCH');
+    assert.equal(summary.actual, ONE_SHAPE_ROW_SUMMARY);
+  });
+});

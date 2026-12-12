@@ -213,7 +213,8 @@ tick only in `post`.*
 ## G. Sequence, identity, index & direct surfaces
 
 - [ ] `IDX-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_evidence_id_idx`
-      exists, is valid, keys exactly `evidence_id`, method `btree`.
+      exists, is valid, keys exactly `evidence_id`, `indnatts=1` (no
+      INCLUDE), `indpred IS NULL`, `indexprs IS NULL`, method `btree`.
 - [ ] `PK-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_pkey` on `(id)`:
       constraint and backing index exist, index valid, key exactly `id`.
 - [ ] `SEQ-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_id_seq` exists,
@@ -222,7 +223,8 @@ tick only in `post`.*
       `attidentity = 'a'` (GENERATED ALWAYS AS IDENTITY).
 - [ ] `SEQ-03` *(pre-stage: `N/A`)* — a `pg_depend` row links the sequence
       to `evidence_outbox_audit.id` (`refobjsubid` = id's attnum, `deptype`
-      auto/internal) — the relationship, not name or owner.
+      = `'i'` exactly, `'a'` rejected) — the relationship, not name or
+      owner.
 - [ ] `DIR-01` — `ponte_app_login`: zero table/sequence-level ACL rows on
       any relation in `public`.
 - [ ] `DIR-02` — `ponte_app_login`: zero direct function ACL rows in
