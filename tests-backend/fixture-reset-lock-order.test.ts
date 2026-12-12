@@ -52,6 +52,9 @@ const WAIT_INTERVAL_MS = 25;
 const WAIT_TIMEOUT_MS = 10_000;
 const RDE = "route_decision_evidence";
 const EO = "evidence_outbox";
+// PR-E1 (migration 019): the audit trail sits directly after the outbox in
+// both fixture-reset lists.
+const AUDIT = "evidence_outbox_audit";
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -70,10 +73,22 @@ test("both fixture-reset helpers truncate route_decision_evidence before evidenc
   for (const { name, tables } of lists) {
     const rde = tables.indexOf(RDE);
     const eo = tables.indexOf(EO);
+    const audit = tables.indexOf(AUDIT);
     assert.ok(rde !== -1 && eo !== -1, `${name}: both tables must be listed`);
     assert.ok(
       rde < eo,
       `${name}: ${RDE} (index ${rde}) must precede ${EO} (index ${eo})`,
+    );
+    // PR-E1: the audit trail must be listed, immediately after the outbox, so
+    // it is emptied together with the rows it describes and never inverts the
+    // established rde -> eo lock order.
+    assert.ok(
+      audit !== -1,
+      `${name}: ${AUDIT} must be listed (audit begins at migration 019)`,
+    );
+    assert.ok(
+      eo < audit,
+      `${name}: ${EO} (index ${eo}) must precede ${AUDIT} (index ${audit})`,
     );
   }
 });
@@ -246,5 +261,129 @@ test(
     for (const { label, statement } of scenarios) {
       await t.test(label, async () => runLockOrderScenario(statement, label));
     }
+  },
+);
+
+/**
+ * The discriminating half of the regression: the SAME scenario run against an
+ * `evidence_outbox`-first (wrong) TRUNCATE order must reproduce the deadlock
+ * this test exists to prevent — one of the two sessions is aborted with
+ * SQLSTATE 40P01. This proves the approved-order assertions above are
+ * load-bearing rather than vacuous.
+ */
+async function runInvertedLockOrderScenario(label: string): Promise<void> {
+  const { adminUrl } = testDatabaseIdentities();
+  if (!adminUrl)
+    throw new Error(
+      "PONTE_TEST_ADMIN_DATABASE_URL is required for the fixture-reset lock-order test",
+    );
+
+  const reader = new Client({ connectionString: adminUrl });
+  const reset = new Client({ connectionString: adminUrl });
+  const observer = new Client({ connectionString: adminUrl });
+  let truncation: Promise<unknown> | undefined;
+  let deadlockError: Error | undefined;
+
+  try {
+    await Promise.all([reader.connect(), reset.connect(), observer.connect()]);
+    const pidOf = async (client: Client): Promise<number> => {
+      const { rows } = await client.query<{ pid: number }>(
+        "SELECT pg_backend_pid() AS pid",
+      );
+      return rows[0].pid;
+    };
+    const readerPid = await pidOf(reader);
+    const resetPid = await pidOf(reset);
+
+    // Session A holds ACCESS SHARE on route_decision_evidence.
+    await reader.query("BEGIN");
+    await reader.query("SET LOCAL ROLE ponte_owner");
+    await reader.query(`SELECT id FROM ${RDE} LIMIT 1`);
+
+    // Session B truncates in the WRONG order: evidence_outbox first. It takes
+    // ACCESS EXCLUSIVE on evidence_outbox immediately, then queues on
+    // route_decision_evidence behind session A.
+    await reset.query("BEGIN");
+    await reset.query("SET LOCAL ROLE ponte_owner");
+    truncation = reset
+      .query(`TRUNCATE ${EO}, ${AUDIT}, ${RDE}`)
+      .then(
+        (result) => result,
+        (error: Error) => {
+          deadlockError = error;
+          throw error;
+        },
+      );
+    truncation.catch(() => {}); // observed below; never left unhandled
+
+    // Synchronize: session B waits on route_decision_evidence while holding
+    // ACCESS EXCLUSIVE on evidence_outbox.
+    const deadline = Date.now() + WAIT_TIMEOUT_MS;
+    for (;;) {
+      const { rows } = await observer.query<{
+        waiting: number;
+        holds_outbox: number;
+      }>(
+        `SELECT count(*) FILTER (
+           WHERE c.relname = $2
+             AND l.mode = 'AccessExclusiveLock'
+             AND l.granted = false
+         )::int AS waiting,
+         count(*) FILTER (
+           WHERE c.relname = $3
+             AND l.mode = 'AccessExclusiveLock'
+             AND l.granted = true
+         )::int AS holds_outbox
+       FROM pg_locks l
+       JOIN pg_class c ON c.oid = l.relation
+       WHERE l.pid = $1`,
+        [resetPid, RDE, EO],
+      );
+      if (rows[0].waiting === 1 && rows[0].holds_outbox === 1) break;
+      if (Date.now() > deadline)
+        throw new Error(
+          `${label}: timed out waiting for the inverted TRUNCATE to queue on ${RDE} while holding ${EO} (waiting=${rows[0].waiting}, holds_outbox=${rows[0].holds_outbox})`,
+        );
+      await new Promise((resolve) => setTimeout(resolve, WAIT_INTERVAL_MS));
+    }
+
+    // Session A now requests ACCESS SHARE on evidence_outbox — blocked by
+    // session B — completing the wait cycle: A waits for B, B waits for A.
+    // PostgreSQL's deadlock detector must abort one of them with 40P01.
+    let readerError: Error | undefined;
+    await reader.query(`SELECT id FROM ${EO} LIMIT 1`).catch((error: Error) => {
+      readerError = error;
+    });
+    await truncation.catch(() => {});
+
+    const codes = [deadlockError, readerError]
+      .filter((error): error is Error => Boolean(error))
+      .map((error) => (error as { code?: string }).code);
+    assert.ok(
+      codes.includes("40P01"),
+      `${label}: the inverted lock order must reproduce a40P01 deadlock, got: ` +
+        [
+          deadlockError
+            ? `reset=${(deadlockError as { code?: string }).code}: ${deadlockError.message}`
+            : "reset=ok",
+          readerError
+            ? `reader=${(readerError as { code?: string }).code}: ${readerError.message}`
+            : "reader=ok",
+        ].join("; "),
+    );
+  } finally {
+    await reader.query("ROLLBACK").catch(() => {});
+    await truncation?.catch(() => {});
+    await reset.query("ROLLBACK").catch(() => {});
+    await Promise.all(
+      [reader, reset, observer].map((client) => client.end().catch(() => {})),
+    );
+  }
+}
+
+test(
+  "an evidence_outbox-first fixture-reset order still deadlocks with 40P01",
+  async () => {
+    await runInvertedLockOrderScenario("inverted evidence_outbox-first order");
   },
 );

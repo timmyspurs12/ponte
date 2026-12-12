@@ -545,6 +545,15 @@ export const TRIGGER_FUNCTIONS = [
   // Migration 017: the irreversible-consumption guard on the approval table —
   // also invoker-mode and owner-owned; its body only compares NEW/OLD.
   "enforce_anchor_artifact_clearance_immutable()",
+  // PR-E1 (migration 019): SECURITY INVOKER capture trigger on
+  // evidence_outbox. Its body CALLS `ponte_evidence_outbox_digest`, so that
+  // helper keeps EXECUTE for the writer identities (granted by Phase 2) —
+  // PUBLIC still never receives it.
+  "audit_outbox_row()",
+  // PR-E1 (migration 019): the depth-plus-identity guard on the audit table —
+  // invoker-mode, owner-owned; its body only checks pg_trigger_depth() and
+  // current_user.
+  "enforce_evidence_outbox_audit_insert()",
 ] as const;
 
 /**
@@ -629,6 +638,11 @@ export const EXPECTED_TABLES = [
   // column-specific (six SELECT / fourteen INSERT / consumed_at UPDATE), not
   // the blanket append-only projection.
   "anchor_artifact_clearance",
+  // PR-E1 (migration 019): the audit trail for evidence_outbox mutations.
+  // Not in APPEND_ONLY_TABLES: its only grants are the column-scoped INSERT
+  // writer surface (AUDIT_INSERT_COLUMNS / AUDIT_WRITER_ROLES), never a
+  // blanket table-level projection.
+  "evidence_outbox_audit",
 ] as const;
 
 /**
@@ -718,6 +732,47 @@ export const OUTBOX_INSERT_COLUMNS = ["id", "evidence_record_id"] as const;
 
 /** `rate_limits` is small enough that every column is app-owned and app-read. */
 export const RATE_LIMIT_COLUMNS = ["identity", "window_start", "hits"] as const;
+
+/**
+ * PR-E1 (migration 019): the evidence-outbox audit table and its approved
+ * surface.
+ *
+ * The audit table is owned by `ponte_owner`. Its only privileges are
+ * column-scoped `INSERT` grants to the four approved writer identities
+ * (`AUDIT_WRITER_ROLES`): the capture trigger runs SECURITY INVOKER, so the
+ * mutating identity must hold the grant, while the depth-plus-identity guard
+ * on the table keeps that grant from being a direct-write surface. `ponte_app`
+ * receives no privilege on the table; the application login is the legitimate
+ * direct writer. The digest helper is EXECUTE-granted to the application
+ * *group* (so `ponte_app_login` inherits it without a direct function ACL —
+ * direct function grants on the login are reported as drift) plus the two
+ * anchor roles; `ponte_owner` owns it.
+ */
+export const AUDIT_TABLE = "evidence_outbox_audit";
+/** Every column of the audit table; the INSERT grant covers exactly these. */
+export const AUDIT_INSERT_COLUMNS = [
+  "evidence_id",
+  "operation",
+  "session_user_name",
+  "current_user_name",
+  "trigger_depth",
+  "before_state",
+  "after_state",
+  "before_digest",
+  "after_digest",
+] as const;
+/** The DB-side PONTE_EVIDENCE_OUTBOX_AUDIT_V1 digest helper. */
+export const AUDIT_DIGEST_FUNCTION = {
+  name: "ponte_evidence_outbox_digest",
+  args: "p_state jsonb",
+} as const;
+/** The four identities allowed to mutate `evidence_outbox` (guard whitelist). */
+export const AUDIT_WRITER_ROLES = [
+  APP_LOGIN_ROLE,
+  ANCHOR_TRANSITION_ROLE,
+  ANCHOR_CONFIRM_ROLE,
+  OWNER_ROLE,
+] as const;
 
 export type ProvisioningStep = {
   /** Stable identifier, safe to print in a CI log. */
@@ -2308,6 +2363,48 @@ END $$;`,
       `REVOKE EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${fn} FROM PUBLIC;`,
     );
   }
+  // (10b) PR-E1 (migration 019): the evidence-outbox audit surface. The
+  // blanket table/sequence revokes at the top of this block cleared the
+  // application's direct audit INSERT grant (and any drift on it), so the
+  // approved writer grants are re-applied here, after the revokes. The digest
+  // helper drift-revokes run per-function (owner-owned): PUBLIC and every
+  // non-writer managed role first, then exactly the approved EXECUTE grantees.
+  // `ponte_owner` is never revoked from — it owns the helper and must keep
+  // its implicit EXECUTE.
+  ownerInner.push(
+    `REVOKE ALL ON FUNCTION ${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(${AUDIT_DIGEST_FUNCTION.args}) FROM PUBLIC;`,
+  );
+  for (const role of [
+    APP_ROLE,
+    APP_LOGIN_ROLE,
+    REWRAP_OPERATOR_ROLE,
+    ANCHOR_OPERATOR_ROLE,
+    ANCHOR_TRANSITION_ROLE,
+    ANCHOR_CONFIRM_ROLE,
+    ANCHOR_CONFIRMER_ROLE,
+    MIGRATOR_ROLE,
+    ROUTING_LOCK_ROLE,
+    DEK_REWRAP_ROLE,
+  ]) {
+    ownerInner.push(
+      `REVOKE ALL ON FUNCTION ${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(${AUDIT_DIGEST_FUNCTION.args}) FROM ${role};`,
+    );
+  }
+  ownerInner.push(
+    `GRANT EXECUTE ON FUNCTION ${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(${AUDIT_DIGEST_FUNCTION.args}) TO ${app}, ${ANCHOR_TRANSITION_ROLE}, ${ANCHOR_CONFIRM_ROLE};`,
+  );
+  for (const role of AUDIT_WRITER_ROLES) {
+    // Clear any retired column grant (the former `captured_at` INSERT from
+    // an earlier revision) before applying the approved nine-column set.
+    // This is deliberately a COLUMN-scoped revoke: a table-level
+    // `REVOKE ALL ... FROM ponte_owner` would record an explicit empty ACL
+    // (relacl = '{}') and strip the owner's implicit table rights, which
+    // live only while relacl IS NULL — breaking every owner-elevated read.
+    ownerInner.push(
+      `REVOKE INSERT (captured_at) ON TABLE ${PONTE_SCHEMA}.${AUDIT_TABLE} FROM ${role};`,
+      `GRANT INSERT (${AUDIT_INSERT_COLUMNS.join(", ")}) ON ${PONTE_SCHEMA}.${AUDIT_TABLE} TO ${role};`,
+    );
+  }
   // (11) Evidence-column and sidecar privileges for the DEK function owner.
   //      `ponte_owner` owns `route_decision_evidence` and
   //      `dek_wrapping_revision`, so these grants run in the `ponte_owner`
@@ -3493,7 +3590,8 @@ END $$;`,
   //      catalogue and fails explicitly on any deviation — including a
   //      PUBLIC or application EXECUTE on `ponte_anchor_confirm(...)`, a
   //      non-owner ACL entry, a column grant outside the exact
-  //      confirmation matrix, any table privilege for the confirmer, a
+  //      confirmation matrix and the PR-E1 audit INSERT surface, any table
+  //      privilege for the confirmer, a
   //      membership on the confirmer in either direction, a missing
   //      SET-enabled transfer hop, or a reachable path from either
   //      application identity to a confirmation role.
@@ -3811,10 +3909,25 @@ BEGIN
     JOIN pg_namespace ns ON ns.oid = c.relnamespace,
     LATERAL aclexplode(att.attacl) acl
    WHERE ns.nspname = '${PONTE_SCHEMA}'
-     AND c.relname NOT IN ('evidence_outbox', 'route_decision_evidence')
+     AND c.relname NOT IN ('evidence_outbox', 'route_decision_evidence', '${AUDIT_TABLE}')
      AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}');
   IF v_count <> 0 THEN
-    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} holds column privileges outside the two confirmation tables (% entries)', v_count;
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} holds column privileges outside the confirmation tables and the audit table (% entries)', v_count;
+  END IF;
+  -- PR-E1: on the audit table this identity is one of the four approved
+  -- writers — exactly the nine INSERT entries (the capture trigger supplies
+  -- the columns explicitly and captured_at takes its DEFAULT) and nothing
+  -- else (verified per-column by the audit-objects:verify step as well).
+  SELECT COUNT(*) INTO v_count
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE ns.nspname = '${PONTE_SCHEMA}'
+     AND c.relname = '${AUDIT_TABLE}'
+     AND acl.grantee = to_regrole('${ANCHOR_CONFIRM_ROLE}');
+  IF v_count <> 9 THEN
+    RAISE EXCEPTION '${ANCHOR_CONFIRM_ROLE} must hold exactly 9 column privilege entries on ${AUDIT_TABLE} (found %)', v_count;
   END IF;
   -- No table-level (or sequence-level) ACL entry for the function owner
   -- anywhere: its access is column-scoped by construction.
@@ -3878,6 +3991,383 @@ BEGIN
   IF has_schema_privilege('${ANCHOR_CONFIRMER_ROLE}', '${PONTE_SCHEMA}', 'CREATE') THEN
     RAISE EXCEPTION '${ANCHOR_CONFIRMER_ROLE} must not have CREATE on schema ${PONTE_SCHEMA}';
   END IF;
+END $$;`,
+  });
+
+  // (PR-E1) Audit-object verification: the approved evidence_outbox_audit
+  // surface exactly as migration 019 created it, re-read after every grant in
+  // this plan has run. Any drift — a widened privilege, a lost writer grant, a
+  // re-enabled PUBLIC EXECUTE, a swapped trigger, a weakened guard — fails
+  // the provisioning run explicitly.
+  steps.push({
+    id: "audit-objects:verify",
+    sql: `DO $$
+DECLARE
+  v_relid oid;
+  v_owner text;
+  v_count integer;
+  v_grantees text;
+  v_grantable boolean;
+  v_config text[];
+  v_mode boolean;
+  v_role text;
+  v_one text;
+  v_src text;
+  v_tgtype integer;
+  v_enabled text;
+  v_actual text;
+  v_expected text;
+  v_foid oid;
+  v_cols CONSTANT text[] := ARRAY[${AUDIT_INSERT_COLUMNS.map((c) => `'${c}'`).join(", ")}];
+BEGIN
+  v_relid := to_regclass('${PONTE_SCHEMA}.${AUDIT_TABLE}');
+  IF v_relid IS NULL THEN
+    RAISE EXCEPTION 'audit verify: ${AUDIT_TABLE} is missing (run db:migrate before Phase 2)';
+  END IF;
+
+  SELECT c.relowner::regrole::text INTO v_owner
+    FROM pg_class c WHERE c.oid = v_relid;
+  IF v_owner <> '${OWNER_ROLE}' THEN
+    RAISE EXCEPTION 'audit verify: ${AUDIT_TABLE} must be owned by ${OWNER_ROLE} (got %)', v_owner;
+  END IF;
+
+  -- No table-level privilege on the audit table for any managed identity
+  -- (ponte_owner excluded: it owns the table and inherently holds every
+  -- privilege on it — ownership is not an ACL grant).
+  FOREACH v_role IN ARRAY ARRAY[
+    ${[APP_ROLE, APP_LOGIN_ROLE, ANCHOR_TRANSITION_ROLE, ANCHOR_CONFIRM_ROLE, ANCHOR_OPERATOR_ROLE, REWRAP_OPERATOR_ROLE, ANCHOR_CONFIRMER_ROLE, MIGRATOR_ROLE, ROUTING_LOCK_ROLE, DEK_REWRAP_ROLE]
+      .map((r) => `'${r}'`)
+      .join(", ")}
+  ] LOOP
+    IF has_table_privilege(v_role, v_relid, 'SELECT')
+       OR has_table_privilege(v_role, v_relid, 'INSERT')
+       OR has_table_privilege(v_role, v_relid, 'UPDATE')
+       OR has_table_privilege(v_role, v_relid, 'DELETE')
+       OR has_table_privilege(v_role, v_relid, 'TRUNCATE') THEN
+      RAISE EXCEPTION 'audit verify: % holds a table-level privilege on ${AUDIT_TABLE}', v_role;
+    END IF;
+  END LOOP;
+
+  -- The four writers hold the column-scoped INSERT (for ponte_owner that
+  -- falls out of ownership); the three column-grant writers must hold nothing
+  -- beyond INSERT.
+  -- The COMPLETE column ACL entry set per runtime writer (including
+  -- aclexplode().is_grantable) must equal the approved nine-column INSERT
+  -- set WITHOUT any grant option — presence-only checks would allow extras
+  -- (such as the retired captured_at grant) or a leaked grant option.
+  SELECT string_agg(u.col || ':INSERT:false', ',' ORDER BY u.col)
+    INTO v_expected
+    FROM unnest(v_cols) AS u(col);
+  FOREACH v_role IN ARRAY ARRAY[${[APP_LOGIN_ROLE, ANCHOR_TRANSITION_ROLE, ANCHOR_CONFIRM_ROLE]
+    .map((r) => `'${r}'`)
+    .join(", ")}] LOOP
+    SELECT string_agg(att.attname || ':' || acl.privilege_type || ':'
+                             || acl.is_grantable::text,
+                      ',' ORDER BY att.attname, acl.privilege_type,
+                                   acl.is_grantable)
+      INTO v_actual
+      FROM pg_attribute att
+      JOIN pg_class c ON c.oid = att.attrelid,
+      LATERAL aclexplode(att.attacl) acl
+     WHERE c.oid = v_relid
+       AND acl.grantee = to_regrole(v_role);
+    IF v_actual IS DISTINCT FROM v_expected THEN
+      RAISE EXCEPTION
+        'audit verify: % column ACL set must be exactly the approved non-grantable INSERT set (got %, want %)',
+        v_role, COALESCE(v_actual, '<none>'), v_expected;
+    END IF;
+  END LOOP;
+  -- ${OWNER_ROLE} is handled separately: the trusted table owner's EXPLICIT
+  -- column grants must be exactly the approved nine INSERT entries, but its
+  -- inherent ownership capabilities are not ordinary runtime grants, so
+  -- grantability is deliberately not asserted for the owner here.
+  SELECT string_agg(u.col || ':INSERT', ',' ORDER BY u.col)
+    INTO v_expected
+    FROM unnest(v_cols) AS u(col);
+  SELECT string_agg(att.attname || ':' || acl.privilege_type,
+                    ',' ORDER BY att.attname, acl.privilege_type)
+    INTO v_actual
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE c.oid = v_relid
+     AND acl.grantee = to_regrole('${OWNER_ROLE}');
+  IF v_actual IS DISTINCT FROM v_expected THEN
+    RAISE EXCEPTION
+      'audit verify: ${OWNER_ROLE} explicit column ACL set must be exactly the approved INSERT set (got %, want %)',
+      COALESCE(v_actual, '<none>'), v_expected;
+  END IF;
+  FOREACH v_role IN ARRAY ARRAY[${[APP_LOGIN_ROLE, ANCHOR_TRANSITION_ROLE, ANCHOR_CONFIRM_ROLE]
+    .map((r) => `'${r}'`)
+    .join(", ")}] LOOP
+    FOREACH v_one IN ARRAY v_cols LOOP
+      IF has_column_privilege(v_role::name, v_relid, v_one, 'SELECT')
+         OR has_column_privilege(v_role::name, v_relid, v_one, 'UPDATE')
+         OR has_column_privilege(v_role::name, v_relid, v_one, 'REFERENCES') THEN
+        RAISE EXCEPTION 'audit verify: % must hold INSERT only on %.%', v_role, '${AUDIT_TABLE}', v_one;
+      END IF;
+    END LOOP;
+  END LOOP;
+
+  -- Every non-writer managed identity holds ZERO column ACL entries across
+  -- the complete inventory of actual user columns (not just the nine
+  -- approved writer columns): a privilege on id or captured_at must be
+  -- rejected too.
+  FOREACH v_role IN ARRAY ARRAY[
+    ${[
+      APP_ROLE,
+      ANCHOR_OPERATOR_ROLE,
+      REWRAP_OPERATOR_ROLE,
+      ANCHOR_CONFIRMER_ROLE,
+      MIGRATOR_ROLE,
+      ROUTING_LOCK_ROLE,
+      DEK_REWRAP_ROLE,
+    ]
+      .map((r) => `'${r}'`)
+      .join(", ")}
+  ] LOOP
+    SELECT count(*) INTO v_count
+      FROM pg_attribute att
+      JOIN pg_class c ON c.oid = att.attrelid
+     CROSS JOIN LATERAL aclexplode(att.attacl) acl
+     WHERE c.oid = v_relid
+       AND att.attnum > 0
+       AND NOT att.attisdropped
+       AND acl.grantee = to_regrole(v_role);
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'audit verify: non-writer % holds % column ACL entries on ${AUDIT_TABLE} (want0)', v_role, v_count;
+    END IF;
+  END LOOP;
+
+  -- The complete set of column-ACL grantees on the audit table is exactly
+  -- the four approved writer identities — no unexpected role may hold any
+  -- column privilege.
+  SELECT string_agg(g, ',' ORDER BY g) INTO v_actual
+    FROM (
+      SELECT DISTINCT CASE WHEN acl.grantee =0 THEN '<PUBLIC>'
+                           ELSE acl.grantee::regrole::text END AS g
+        FROM pg_attribute att
+        JOIN pg_class c ON c.oid = att.attrelid
+       CROSS JOIN LATERAL aclexplode(att.attacl) acl
+       WHERE c.oid = v_relid
+    ) s;
+  IF v_actual IS DISTINCT FROM
+     '${[ANCHOR_CONFIRM_ROLE, ANCHOR_TRANSITION_ROLE, APP_LOGIN_ROLE, OWNER_ROLE]
+       .sort()
+       .join(",")}' THEN
+    RAISE EXCEPTION
+      'audit verify: audit column ACL grantees must be exactly the four approved writers (got %)',
+      COALESCE(v_actual, '<none>');
+  END IF;
+
+  -- No PUBLIC column ACL entry on the table.
+  SELECT count(*) INTO v_count
+    FROM pg_attribute att
+    JOIN pg_class c ON c.oid = att.attrelid,
+    LATERAL aclexplode(att.attacl) acl
+   WHERE c.oid = v_relid AND acl.grantee = 0;
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION 'audit verify: PUBLIC holds % column entries on ${AUDIT_TABLE}', v_count;
+  END IF;
+
+  -- The three CHECK constraints are present.
+  SELECT count(*) INTO v_count
+    FROM pg_constraint
+   WHERE conrelid = v_relid AND contype = 'c'
+     AND conname IN (
+       'evidence_outbox_audit_operation_check',
+       'evidence_outbox_audit_shape_check',
+       'evidence_outbox_audit_digest_check'
+     );
+  IF v_count <> 3 THEN
+    RAISE EXCEPTION 'audit verify: expected3 CHECK constraints, found %', v_count;
+  END IF;
+
+  -- Capture trigger: present, enabled in the ordinary 'O' state (not merely
+  -- "not D": 'R' would fire only in replica mode), AFTER+ROW+INSERT/UPDATE/
+  -- DELETE, and referencing exactly the capture function (tgfoid identity —
+  -- name/event matching alone would accept a re-pointed trigger). Measured
+  -- tgtype encoding: AFTER carries no bit (absence of BEFORE), so
+  -- ROW|AFTER|INSERT|UPDATE|DELETE = 1+4+8+16 = 29.
+  SELECT t.tgtype, t.tgenabled::text, t.tgfoid
+    INTO v_tgtype, v_enabled, v_foid
+    FROM pg_trigger t
+   WHERE t.tgrelid = '${PONTE_SCHEMA}.evidence_outbox'::regclass
+     AND t.tgname = 'audit_outbox_row' AND NOT t.tgisinternal;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'audit verify: audit_outbox_row trigger missing on evidence_outbox';
+  END IF;
+  IF v_tgtype <> 29 THEN
+    RAISE EXCEPTION 'audit verify: audit_outbox_row tgtype % (want29)', v_tgtype;
+  END IF;
+  IF v_enabled <> 'O' THEN
+    RAISE EXCEPTION 'audit verify: audit_outbox_row tgenabled % (want O)', v_enabled;
+  END IF;
+  IF v_foid IS DISTINCT FROM
+     to_regprocedure('${PONTE_SCHEMA}.audit_outbox_row()') THEN
+    SELECT p.oid::regprocedure::text INTO v_src
+      FROM pg_proc p WHERE p.oid = v_foid;
+    RAISE EXCEPTION
+      'audit verify: audit_outbox_row trigger references % (want ${PONTE_SCHEMA}.audit_outbox_row())',
+      COALESCE(v_src, '<unresolvable function oid>');
+  END IF;
+
+  -- Guard trigger: present, enabled in the ordinary 'O' state,
+  -- BEFORE+ROW+INSERT (7), and referencing exactly the guard function
+  -- (tgfoid identity).
+  SELECT t.tgtype, t.tgenabled::text, t.tgfoid
+    INTO v_tgtype, v_enabled, v_foid
+    FROM pg_trigger t
+   WHERE t.tgrelid = v_relid
+     AND t.tgname = 'enforce_evidence_outbox_audit_insert'
+     AND NOT t.tgisinternal;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'audit verify: enforce_evidence_outbox_audit_insert trigger missing';
+  END IF;
+  IF v_tgtype <> 7 THEN
+    RAISE EXCEPTION 'audit verify: guard trigger tgtype % (want7)', v_tgtype;
+  END IF;
+  IF v_enabled <> 'O' THEN
+    RAISE EXCEPTION 'audit verify: enforce_evidence_outbox_audit_insert tgenabled % (want O)', v_enabled;
+  END IF;
+  IF v_foid IS DISTINCT FROM
+     to_regprocedure('${PONTE_SCHEMA}.enforce_evidence_outbox_audit_insert()') THEN
+    SELECT p.oid::regprocedure::text INTO v_src
+      FROM pg_proc p WHERE p.oid = v_foid;
+    RAISE EXCEPTION
+      'audit verify: enforce_evidence_outbox_audit_insert trigger references % (want ${PONTE_SCHEMA}.enforce_evidence_outbox_audit_insert())',
+      COALESCE(v_src, '<unresolvable function oid>');
+  END IF;
+
+  -- No runtime identity holds direct TRUNCATE on evidence_outbox: the
+  -- row-level capture trigger does not fire for TRUNCATE, so a direct
+  -- TRUNCATE would silently destroy rows without an audit record.
+  -- ponte_owner is excluded — the trusted-owner boundary is documented,
+  -- and the fixture reset truncates both tables together by design.
+  FOREACH v_role IN ARRAY ARRAY[
+    '${APP_ROLE}', '${APP_LOGIN_ROLE}', '${ANCHOR_TRANSITION_ROLE}',
+    '${ANCHOR_CONFIRM_ROLE}', '${ANCHOR_OPERATOR_ROLE}',
+    '${ANCHOR_CONFIRMER_ROLE}', '${REWRAP_OPERATOR_ROLE}',
+    '${MIGRATOR_ROLE}', '${ROUTING_LOCK_ROLE}', '${DEK_REWRAP_ROLE}'
+  ] LOOP
+    IF has_table_privilege(v_role, '${PONTE_SCHEMA}.evidence_outbox'::regclass, 'TRUNCATE') THEN
+      RAISE EXCEPTION 'audit verify: % holds TRUNCATE on evidence_outbox', v_role;
+    END IF;
+  END LOOP;
+
+  -- Function properties: owner, invoker mode, pinned search_path, volatility.
+  FOR v_role, v_config, v_mode IN
+    SELECT p.proowner::regrole::text, p.proconfig, p.prosecdef
+      FROM pg_proc p
+     WHERE p.oid IN (
+       to_regprocedure('${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(jsonb)'),
+       to_regprocedure('${PONTE_SCHEMA}.audit_outbox_row()'),
+       to_regprocedure('${PONTE_SCHEMA}.enforce_evidence_outbox_audit_insert()')
+     )
+  LOOP
+    IF v_role <> '${OWNER_ROLE}' THEN
+      RAISE EXCEPTION 'audit verify: audit function owned by %, want ${OWNER_ROLE}', v_role;
+    END IF;
+    IF v_mode THEN
+      RAISE EXCEPTION 'audit verify: audit functions must be SECURITY INVOKER';
+    END IF;
+  END LOOP;
+  -- The capture function pins DateStyle, TimeZone and bytea_output on top of
+  -- search_path so to_jsonb(NEW) serialization is GUC-independent (bytea
+  -- must stay hex; timestamps ISO/UTC) — the other two helpers pin only
+  -- search_path.
+  SELECT p.proconfig INTO v_config
+    FROM pg_proc p
+   WHERE p.oid = to_regprocedure('${PONTE_SCHEMA}.audit_outbox_row()');
+  IF v_config IS DISTINCT FROM ARRAY[
+    'search_path=pg_catalog, public, pg_temp',
+    'DateStyle=ISO, MDY',
+    'TimeZone=UTC',
+    'bytea_output=hex'
+  ]::text[] THEN
+    RAISE EXCEPTION 'audit verify: capture function proconfig drift: %', v_config;
+  END IF;
+  FOR v_role, v_config IN
+    SELECT p.proowner::regrole::text, p.proconfig
+      FROM pg_proc p
+     WHERE p.oid IN (
+       to_regprocedure('${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(jsonb)'),
+       to_regprocedure('${PONTE_SCHEMA}.enforce_evidence_outbox_audit_insert()')
+     )
+  LOOP
+    IF v_config IS DISTINCT FROM ARRAY['search_path=pg_catalog, public, pg_temp']::text[] THEN
+      RAISE EXCEPTION 'audit verify: audit function search_path drift: %', v_config;
+    END IF;
+  END LOOP;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_proc
+     WHERE oid = to_regprocedure('${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(jsonb)')
+       AND provolatile = 'i'
+  ) THEN
+    RAISE EXCEPTION 'audit verify: digest helper must exist and be IMMUTABLE';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_proc
+     WHERE oid IN (
+       to_regprocedure('${PONTE_SCHEMA}.audit_outbox_row()'),
+       to_regprocedure('${PONTE_SCHEMA}.enforce_evidence_outbox_audit_insert()')
+     )
+       AND provolatile <> 'v'
+  ) THEN
+    RAISE EXCEPTION 'audit verify: audit trigger functions must be VOLATILE';
+  END IF;
+
+  -- The guard source still carries the depth-plus-identity checks.
+  SELECT pg_get_functiondef(oid) INTO v_src
+    FROM pg_proc
+   WHERE oid = to_regprocedure('${PONTE_SCHEMA}.enforce_evidence_outbox_audit_insert()');
+  IF v_src NOT LIKE '%pg_trigger_depth()%'
+     OR v_src NOT LIKE '%ponte_app_login%'
+     OR v_src NOT LIKE '%${ANCHOR_CONFIRM_ROLE}%'
+     OR v_src NOT LIKE '%${OWNER_ROLE}%' THEN
+    RAISE EXCEPTION 'audit verify: guard function lost the depth+identity checks';
+  END IF;
+
+  -- Digest EXECUTE ACL exactly: owner, app group, transition, confirm.
+  SELECT count(*),
+         string_agg(a.grantee::regrole::text, ',' ORDER BY a.grantee::regrole::text),
+         bool_or(a.is_grantable)
+    INTO v_count, v_grantees, v_grantable
+    FROM pg_proc p,
+         LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+   WHERE p.oid = to_regprocedure('${PONTE_SCHEMA}.${AUDIT_DIGEST_FUNCTION.name}(jsonb)');
+  IF v_count <> 4
+     OR v_grantees IS DISTINCT FROM '${[
+       ANCHOR_CONFIRM_ROLE,
+       ANCHOR_TRANSITION_ROLE,
+       APP_ROLE,
+       OWNER_ROLE,
+     ].sort().join(",")}'
+     OR v_grantable THEN
+    RAISE EXCEPTION
+      'audit verify: digest EXECUTE ACL must be owner+app+transition+confirm (count=%, grantees=%, grantable=%)',
+      v_count, v_grantees, v_grantable;
+  END IF;
+
+  -- Trigger functions: PUBLIC revoked; owner-only ACL.
+  FOR v_count, v_grantees, v_grantable IN
+    SELECT count(*),
+           string_agg(a.grantee::regrole::text, ',' ORDER BY a.grantee::regrole::text),
+           bool_or(a.is_grantable)
+      FROM pg_proc p,
+           LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+     WHERE p.oid IN (
+       to_regprocedure('${PONTE_SCHEMA}.audit_outbox_row()'),
+       to_regprocedure('${PONTE_SCHEMA}.enforce_evidence_outbox_audit_insert()')
+     )
+     GROUP BY p.oid
+  LOOP
+    IF v_count <> 1 OR v_grantees <> '${OWNER_ROLE}' OR v_grantable THEN
+      RAISE EXCEPTION
+        'audit verify: trigger function ACL must be owner-only (count=%, grantees=%, grantable=%)',
+        v_count, v_grantees, v_grantable;
+    END IF;
+  END LOOP;
 END $$;`,
   });
 
@@ -4051,6 +4541,37 @@ export async function verifyExpectedObjects(client: {
     ) {
       missingFunctions.push(
         `${expected.name}(${expected.args}) returns ${expected.result}`,
+      );
+    }
+  }
+
+  // PR-E1: the migration-019 digest helper is matched by exact signature (one
+  // jsonb identity argument, bytea result), on the same principle as the lock,
+  // DEK, anchor and confirmation functions above. Phase 2 grants EXECUTE on
+  // exactly this signature, so a name-only presence check would let a drifted
+  // signature pass the preflight and then fail the grant.
+  const auditDigestFunctions = (
+    (await client.query(
+      `SELECT p.proname,
+              pg_get_function_identity_arguments(p.oid) AS args,
+              pg_get_function_result(p.oid) AS result
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = '${PONTE_SCHEMA}'
+          AND p.proname = '${AUDIT_DIGEST_FUNCTION.name}'`,
+    )) as { rows: { proname: string; args: string; result: string }[] }
+  ).rows;
+  for (const expected of [AUDIT_DIGEST_FUNCTION]) {
+    const found = auditDigestFunctions.find(
+      (row) => row.proname === expected.name,
+    );
+    if (
+      !found ||
+      found.args !== "p_state jsonb" ||
+      found.result !== "bytea"
+    ) {
+      missingFunctions.push(
+        `${expected.name}(p_state jsonb) returns bytea`,
       );
     }
   }
