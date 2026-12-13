@@ -4,7 +4,11 @@ import {
   adminPoolOptions,
   resolveAdminTransport,
 } from "./admin-transport";
-import { applyMigrations, verifyMigrations } from "./migrate";
+import {
+  applyMigrations,
+  databaseOperationFailureText,
+  verifyMigrations,
+} from "./migrate";
 
 /**
  * Convenience CLI preserved for local development (`npm run db:migrate`,
@@ -89,11 +93,11 @@ async function main(): Promise<void> {
     );
   } catch (error) {
     // Never echo a driver error: it can contain the server host and role.
-    const code =
-      typeof (error as { code?: unknown })?.code === "string"
-        ? ` [${(error as { code: string }).code}]`
-        : "";
-    console.error(`Database migration failed${code}.`);
+    // The composed line shows only the SQLSTATE and the stage that was
+    // executing — and, for SQLSTATE P0001, the sanitized, bounded raise
+    // message — so connection strings, credentials, SQL parameters, raw
+    // queries, hints, server context, and stack traces never appear.
+    console.error(databaseOperationFailureText(error));
     process.exitCode = 1;
   } finally {
     await pool.end();

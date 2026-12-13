@@ -7,10 +7,42 @@ import { readFile, readdir } from "node:fs/promises";
  * Importing this module has no side effects; `main` runs only when the file is
  * executed directly. That separation lets the test suite assert the ordering
  * guarantees without touching a database.
+ *
+ * Failure attribution: every error that escapes the single transaction is
+ * wrapped in `MigrationRunError`, which records the stage that was executing —
+ * the migration filename (e.g. `010_payment_provider_sandbox.sql`) while a
+ * file runs, `migration-runner-preflight` before the migration loop, and
+ * `migration-runner-commit` after it — plus the PostgreSQL SQLSTATE. Only for
+ * SQLSTATE P0001 (`RAISE EXCEPTION`) does the wrapper expose a display
+ * message, sanitized and bounded by `sanitizeMigrationFailureMessage`;
+ * every other driver message stays internal because it can embed the server
+ * host and role.
  */
 
 /** One advisory-lock key for the whole schema; identical across all callers. */
 export const MIGRATION_LOCK_KEY = 5832041;
+
+/**
+ * Stage label used by `MigrationRunError` when the failure happens before
+ * the migration loop starts: the transaction setup, the identity preflight,
+ * the owner-role switch, the advisory lock, or the ledger statement.
+ */
+export const MIGRATION_PREFLIGHT_STAGE = "migration-runner-preflight";
+
+/**
+ * Stage label used by `MigrationRunError` when the failure happens after the
+ * last migration file has executed: the role reset, the temporary-grant
+ * revocation, or the final COMMIT.
+ */
+export const MIGRATION_COMMIT_STAGE = "migration-runner-commit";
+
+/**
+ * Upper bound, in characters, on a P0001 message that failure diagnostics
+ * may display. Exception messages are external input as far as the display
+ * path is concerned; a hard bound keeps any single log line short and
+ * predictable no matter what the database returns.
+ */
+export const MIGRATION_FAILURE_MESSAGE_MAX_CHARS = 400;
 
 /**
  * The role that owns every object created by a migration.
@@ -114,6 +146,96 @@ export async function withOwnerReadContext<T>(
 }
 
 /**
+ * Sanitize a PostgreSQL exception message so it is safe to display on a
+ * single log line.
+ *
+ * Only `RAISE EXCEPTION` messages (SQLSTATE P0001) reach this function —
+ * they are written by this repository's own SQL — but the display path must
+ * not depend on that: URL-shaped tokens (connection strings carry
+ * credentials) and credential-shaped `key=value` assignments are redacted,
+ * long opaque blobs (tokens, keys) are redacted, control characters are
+ * collapsed so the result never spans lines, and the result is truncated to
+ * `MIGRATION_FAILURE_MESSAGE_MAX_CHARS`. SQL parameters, raw queries, and
+ * the driver's detail/hint/context fields are never part of the input.
+ */
+export function sanitizeMigrationFailureMessage(raw: string): string {
+  const sanitized = raw
+    // Control characters (newlines, tabs, NUL) would break log-line framing.
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    // URL-shaped tokens: postgres://user:password@host:port/database ...
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[redacted-url]")
+    // Credential-shaped assignments: password=..., token: ..., etc.
+    .replace(
+      /\b(password|passwd|pwd|secret|token|api[_-]?key)\b\s*[:=]\s*\S+/gi,
+      (_match, key: string) => `${key}=[redacted]`,
+    )
+    // Long opaque blobs: base64/hex-style runs of 48+ characters.
+    .replace(/\b[\w+/-]{48,}={0,2}/g, "[redacted-blob]")
+    .trim();
+  if (sanitized.length <= MIGRATION_FAILURE_MESSAGE_MAX_CHARS) return sanitized;
+  return `${sanitized.slice(0, MIGRATION_FAILURE_MESSAGE_MAX_CHARS - 1)}…`;
+}
+
+/**
+ * A migration attempt that failed inside the single transaction.
+ *
+ * Carries the stage that was executing — a migration filename,
+ * `MIGRATION_PREFLIGHT_STAGE`, or `MIGRATION_COMMIT_STAGE` — and the
+ * PostgreSQL SQLSTATE in `code`. For SQLSTATE P0001 only, `safeMessage`
+ * holds the sanitized, bounded exception message that failure diagnostics
+ * may display; for every other SQLSTATE `safeMessage` is empty and no
+ * message may be shown, because driver messages can embed the server host
+ * and role. `message` mirrors `safeMessage` for every SQLSTATE, so even a stray
+ * `error.message` log cannot expose a raw driver message.
+ */
+export class MigrationRunError extends Error {
+  /** The stage that was executing when the failure happened. */
+  readonly stage: string;
+  /** PostgreSQL SQLSTATE of the underlying error, when it carries one. */
+  readonly code: string | undefined;
+  /** Sanitized display message for P0001 failures; empty otherwise. */
+  readonly safeMessage: string;
+
+  constructor(stage: string, cause: unknown) {
+    const code =
+      typeof (cause as { code?: unknown } | null)?.code === "string"
+        ? (cause as { code: string }).code
+        : undefined;
+    const rawMessage = cause instanceof Error ? cause.message : String(cause);
+    const safeMessage =
+      code === "P0001" ? sanitizeMigrationFailureMessage(rawMessage) : "";
+    super(safeMessage);
+    this.name = "MigrationRunError";
+    this.stage = stage;
+    this.code = code;
+    this.safeMessage = safeMessage;
+  }
+}
+
+/**
+ * Compose the single line printed when a database operation fails.
+ *
+ * `MigrationRunError` failures show the SQLSTATE and the stage that was
+ * executing and — only for SQLSTATE P0001 — the sanitized exception message.
+ * Every other failure shows nothing but its SQLSTATE: driver messages can
+ * embed the server host and role and are never echoed, and SQL parameters,
+ * raw queries, hints, server context, and stack traces are never read here.
+ */
+export function databaseOperationFailureText(error: unknown): string {
+  if (error instanceof MigrationRunError) {
+    const state = error.code ? ` [${error.code}]` : "";
+    if (error.safeMessage) {
+      return `Database operation failed${state} during ${error.stage}: ${error.safeMessage}`;
+    }
+    return `Database operation failed${state} during ${error.stage}.`;
+  }
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string"
+    ? `Database operation failed [${code}].`
+    : "Database operation failed.";
+}
+
+/**
  * Applies every pending migration inside **one** transaction guarded by a
  * transaction-scoped advisory lock.
  *
@@ -165,11 +287,21 @@ export async function applyMigrations(
   pool: Pool,
   directory = "migrations",
 ): Promise<MigrationResult> {
-  const migrations = await listMigrationFiles(directory);
-  const applied: string[] = [];
-  const alreadyApplied: string[] = [];
-  const db = await pool.connect();
+  /**
+   * Stage attribution for failure diagnostics: the migration filename while
+   * a file executes, `migration-runner-preflight` for everything before the
+   * loop (directory read, connection, transaction setup, identity preflight,
+   * role switch, advisory lock, ledger), and `migration-runner-commit` after
+   * it. The client stays optional until `pool.connect()` succeeds, so the
+   * catch path rolls back only when a transaction may exist.
+   */
+  let stage = MIGRATION_PREFLIGHT_STAGE;
+  let db: PoolClient | undefined;
   try {
+    const migrations = await listMigrationFiles(directory);
+    const applied: string[] = [];
+    const alreadyApplied: string[] = [];
+    db = await pool.connect();
     await db.query("BEGIN");
     /**
      * Non-superuser elevation: ensure the connecting identity can `SET ROLE` to
@@ -277,6 +409,10 @@ export async function applyMigrations(
       "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
     );
     for (const file of migrations) {
+      // Attribute any failure in this iteration — the recorded check, the
+      // file read, the migration SQL, or the ledger insert — to the file
+      // that was executing.
+      stage = file;
       const name = file.slice(0, -4);
       const recorded = await db.query(
         "SELECT 1 FROM schema_migrations WHERE name=$1",
@@ -299,6 +435,7 @@ export async function applyMigrations(
      * untouched. The migration files end in the `ponte_owner` context, so the
      * `RESET ROLE` here is the transition back to the connecting identity.
      */
+    stage = MIGRATION_COMMIT_STAGE;
     await db.query("RESET ROLE");
     await db.query(
       `REVOKE ${MIGRATION_OWNER_ROLE} FROM current_user GRANTED BY current_user`,
@@ -306,10 +443,15 @@ export async function applyMigrations(
     await db.query("COMMIT");
     return { applied, alreadyApplied };
   } catch (error) {
-    await db.query("ROLLBACK");
-    throw error;
+    // A connection-level failure can also roll the transaction back; asking
+    // again is harmless. The original failure — not the rollback attempt —
+    // is what gets attributed and reported. `db` is undefined when the
+    // failure happened before a client was obtained (directory read or
+    // connection), in which case there is no transaction to roll back.
+    await db?.query("ROLLBACK").catch(() => {});
+    throw new MigrationRunError(stage, error);
   } finally {
-    db.release();
+    db?.release();
   }
 }
 
