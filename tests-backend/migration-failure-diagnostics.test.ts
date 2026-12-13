@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   applyMigrations,
   databaseOperationFailureText,
+  listMigrationFiles,
   MIGRATION_COMMIT_STAGE,
   MIGRATION_FAILURE_MESSAGE_MAX_CHARS,
   MIGRATION_PREFLIGHT_STAGE,
@@ -190,16 +191,58 @@ test("a connection failure before the transaction is attributed to the preflight
   );
 });
 
-test("post-loop failures are attributed to migration-runner-commit", () => {
-  const error = new MigrationRunError(
-    MIGRATION_COMMIT_STAGE,
-    Object.assign(new Error("connection terminated"), { code: "08006" }),
+test("post-loop failures are attributed to migration-runner-commit", async () => {
+  // P0001 raised by the runner after the migration loop, while issuing the
+  // role reset that precedes the final COMMIT. Unlike the previous
+  // direct-construction version, this exercises the real stage transition
+  // inside applyMigrations().
+  const cause = Object.assign(
+    new Error(
+      "simulated post-loop raise\nRESET refused for postgres://admin:sekrit@db.example.internal:5432/ponte",
+    ),
+    { code: "P0001" },
   );
-  assert.equal(error.stage, MIGRATION_COMMIT_STAGE);
-  const text = databaseOperationFailureText(error);
+  const { pool, statements } = scriptedPool(
+    (sql) => sql.startsWith("RESET ROLE"),
+    cause,
+  );
+
+  let caught: unknown;
+  try {
+    await applyMigrations(pool);
+  } catch (error) {
+    caught = error;
+  }
+
+  // The runner's wrapper carries the stage, the SQLSTATE, and the
+  // sanitized message.
+  assert.ok(caught instanceof MigrationRunError, "error must be wrapped");
+  assert.equal(caught.stage, MIGRATION_COMMIT_STAGE);
+  assert.equal(caught.stage, "migration-runner-commit");
+  assert.equal(caught.code, "P0001");
+  const expected = sanitizeMigrationFailureMessage(cause.message);
+  assert.equal(caught.safeMessage, expected);
+  assert.equal(caught.message, expected);
+  assert.equal(caught.safeMessage.includes("sekrit"), false);
+  assert.equal(caught.safeMessage.includes("\n"), false);
+  assert.ok(caught.safeMessage.length <= MIGRATION_FAILURE_MESSAGE_MAX_CHARS);
+
+  // The failure happened strictly after the loop: every migration file was
+  // applied and recorded before the role reset was attempted.
+  const files = await listMigrationFiles();
+  const ledgerInserts = statements.filter((sql) =>
+    sql.startsWith("INSERT INTO schema_migrations"),
+  ).length;
+  assert.equal(ledgerInserts, files.length);
+
+  // ROLLBACK is attempted after the failure and COMMIT never completes.
+  assert.equal(statements.at(-1), "ROLLBACK");
+  assert.equal(statements.includes("COMMIT"), false);
+
+  // The displayed line names the stage, the SQLSTATE, and the message.
   assert.equal(
-    text,
-    "Database operation failed [08006] during migration-runner-commit.",
+    databaseOperationFailureText(caught),
+    `Database operation failed [P0001] during migration-runner-commit: ${expected}`,
   );
 });
 
