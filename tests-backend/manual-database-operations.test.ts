@@ -750,22 +750,128 @@ test("the migration CLI keeps local seeding but refuses it when hosted", () => {
   assert.match(source, /Database migrated/);
 });
 
+/**
+ * The destructive-statement scanner runs over the RAW migration text —
+ * comments and string literals included — because a single-quoted payload
+ * such as `EXECUTE 'DROP TABLE …'` is exactly what must be caught. The only
+ * exceptions are the two documented, non-executable occurrences below; each
+ * is pinned to its file and count so neither drift nor an unexpected extra
+ * occurrence can silently widen the list.
+ */
+const ALLOWED_DESTRUCTIVE_OCCURRENCES: ReadonlyArray<{
+  readonly file: string;
+  readonly occurrence: string;
+  readonly count: number;
+  readonly why: string;
+}> = [
+  {
+    file: "019_evidence_outbox_audit.sql",
+    occurrence:
+      "-- legitimate outbox DELETE/TRUNCATE once audit rows exist (RESTRICT) or destroy",
+    count: 1,
+    why: "design comment: why the audit table carries no FK to evidence_outbox",
+  },
+  {
+    file: "019_evidence_outbox_audit.sql",
+    occurrence: "HAS_TABLE_PRIVILEGE(V_ROLE, V_RELID, 'TRUNCATE')",
+    count: 1,
+    why: "privilege-type argument of the in-migration table-privilege verification",
+  },
+];
+
+/** Offsets of every occurrence of `needle` in `haystack`. */
+function offsetsOf(haystack: string, needle: string): number[] {
+  const offsets: number[] = [];
+  for (
+    let at = haystack.indexOf(needle);
+    at !== -1;
+    at = haystack.indexOf(needle, at + 1)
+  ) {
+    offsets.push(at);
+  }
+  return offsets;
+}
+
+/**
+ * Every `DROP TABLE`/`TRUNCATE` occurrence in `sql` that is not covered by a
+ * documented exception for `file`, each with line context. An empty array
+ * means the file passes; nothing is ever stripped before scanning.
+ */
+function uncoveredDestructiveOccurrences(file: string, sql: string): string[] {
+  const upper = sql.toUpperCase();
+  const allowed = ALLOWED_DESTRUCTIVE_OCCURRENCES.filter(
+    (entry) => entry.file === file,
+  );
+  // Pin the documented exceptions themselves: exactly `count` copies each.
+  for (const entry of allowed) {
+    const needle = entry.occurrence.toUpperCase();
+    const found = offsetsOf(upper, needle).length;
+    assert.equal(
+      found,
+      entry.count,
+      `${file}: documented exception expected ${entry.count}×, found ${found}×: ${entry.why}`,
+    );
+  }
+  const covering = allowed.flatMap((entry) => {
+    const needle = entry.occurrence.toUpperCase();
+    return offsetsOf(upper, needle).map(
+      (start) => [start, start + needle.length] as const,
+    );
+  });
+  const uncovered: string[] = [];
+  for (const phrase of ["DROP TABLE", "TRUNCATE"] as const) {
+    for (const at of offsetsOf(upper, phrase)) {
+      if (covering.some(([start, end]) => at >= start && at < end)) {
+        continue;
+      }
+      const lineStart = upper.lastIndexOf("\n", at) + 1;
+      const lineEnd = upper.indexOf("\n", at);
+      const line = upper.slice(lineStart, lineEnd === -1 ? undefined : lineEnd);
+      uncovered.push(`${phrase} @ ${file} offset ${at} (line: ${line.trim()})`);
+    }
+  }
+  return uncovered;
+}
+
 test("migration SQL files contain no destructive or seeding statements", () => {
   for (const file of readdirSync("migrations")) {
-    // Single-quoted SQL literals are stripped first: a migration may name a
-    // privilege type (e.g. has_table_privilege(..., 'TRUNCATE')) or quote a
-    // forbidden phrase inside a RAISE message without ever executing it.
-    // Statements and comments remain fully scanned.
-    const sql = readFileSync(`migrations/${file}`, "utf8")
-      .toUpperCase()
-      .replace(/'[^']*'/g, "''");
-    for (const statement of ["DROP TABLE", "TRUNCATE"]) {
-      assert.equal(
-        sql.includes(statement),
-        false,
-        `${file} contains ${statement}`,
-      );
-    }
+    const sql = readFileSync(`migrations/${file}`, "utf8");
+    assert.deepEqual(
+      uncoveredDestructiveOccurrences(file, sql),
+      [],
+      `${file} contains an undocumented destructive statement`,
+    );
+  }
+});
+
+test("destructive-statement scanner catches single-quoted dynamic SQL", () => {
+  // D1 regression: the former scanner stripped every '…' literal first, so
+  // dynamic-SQL payloads — and, through an apostrophe in earlier prose, even
+  // later legitimate text — escaped the scan entirely.
+  const payloads: ReadonlyArray<readonly [string, string]> = [
+    ["DROP TABLE", "DO $$ BEGIN EXECUTE 'DROP TABLE evidence_outbox'; END $$;"],
+    [
+      "TRUNCATE",
+      "DO $$ BEGIN EXECUTE 'TRUNCATE TABLE evidence_outbox'; END $$;",
+    ],
+    // The precise D1 failure: an apostrophe in prose used to swallow text up
+    // to the next quote, hiding this statement from the old scanner.
+    [
+      "DROP TABLE",
+      "-- owner's analysis\nDROP TABLE evidence_outbox;\nSELECT 'ok';",
+    ],
+  ];
+  for (const [phrase, sql] of payloads) {
+    const found = uncoveredDestructiveOccurrences("synthetic.sql", sql);
+    assert.equal(
+      found.length,
+      1,
+      `expected one ${phrase} finding in ${JSON.stringify(sql)}, got: ${JSON.stringify(found)}`,
+    );
+    assert.ok(
+      found[0].startsWith(`${phrase} @`),
+      `expected a ${phrase} finding, got: ${found[0]}`,
+    );
   }
 });
 
