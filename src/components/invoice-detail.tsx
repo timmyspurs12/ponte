@@ -311,16 +311,21 @@ export function InvoiceDetail({
                     </div>
                   </div>
                   {invoice.status === "Pending payment" ? (
-                    <button
-                      disabled={busy || readOnly || mode !== "simulation"}
-                      className="button full-button"
-                      onClick={() => transition("Funded")}
-                    >
-                      {busy
-                        ? t("Confirming demo payment…")
-                        : t("Simulate Pix payment received")}
-                      <ArrowRight size={16} />
-                    </button>
+                    // Read-only viewers are never offered the simulation
+                    // control: the public demo hides it entirely, and the
+                    // server independently refuses any write attempt.
+                    !readOnly && (
+                      <button
+                        disabled={busy || readOnly || mode !== "simulation"}
+                        className="button full-button"
+                        onClick={() => transition("Funded")}
+                      >
+                        {busy
+                          ? t("Confirming demo payment…")
+                          : t("Simulate Pix payment received")}
+                        <ArrowRight size={16} />
+                      </button>
+                    )
                   ) : (
                     <button
                       className="button"
