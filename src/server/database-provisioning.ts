@@ -31,6 +31,11 @@
  */
 
 import { Pool } from "pg";
+import {
+  PROVISIONING_PREFLIGHT_STAGE,
+  PROVISIONING_REPORT_STAGE,
+  ProvisioningFailureError,
+} from "./provisioning-failure";
 
 /** Marks the provisioning contract; bump only alongside a design change. */
 /**
@@ -1009,8 +1014,15 @@ export type ProvisioningReport = {
  * Raised when Phase 2 runs against a database where expected objects are
  * missing. The message lists every missing table and function so the operator
  * knows exactly what is absent; Phase 2 never silently skips a missing object.
+ *
+ * The verdict keeps its own class — `instanceof
+ * ProvisioningObjectsMissingError` is part of the public provisioning
+ * contract — while also being a `ProvisioningFailureError`, so the runner
+ * can attribute it to the `verifyExpectedObjects` stage with a bounded
+ * message instead of swallowing it. The message text is unchanged and never
+ * includes SQL statements or driver detail.
  */
-export class ProvisioningObjectsMissingError extends Error {
+export class ProvisioningObjectsMissingError extends ProvisioningFailureError {
   constructor(
     readonly missingTables: string[],
     readonly missingFunctions: string[],
@@ -1019,11 +1031,11 @@ export class ProvisioningObjectsMissingError extends Error {
     if (missingTables.length) parts.push(`tables: ${missingTables.join(", ")}`);
     if (missingFunctions.length)
       parts.push(`functions: ${missingFunctions.join(", ")}`);
-    super(
-      `Phase 2 object-privilege provisioning refused: expected objects are missing (${parts.join(
+    super("phase2", PROVISIONING_PREFLIGHT_STAGE, {
+      safeMessage: `Phase 2 object-privilege provisioning refused: expected objects are missing (${parts.join(
         "; ",
       )}). Run db:migrate before Phase 2.`,
-    );
+    });
     this.name = "ProvisioningObjectsMissingError";
   }
 }
@@ -4631,13 +4643,33 @@ export async function applyProvisioningPhase1(
  * and schema grants never survive a completed or failed run: each block is a
  * single implicit transaction that creates and removes its own temporary
  * grant.
+ *
+ * Every failure is attributed without changing what runs: an unexpected
+ * preflight error is rethrown as a `ProvisioningFailureError` with stage
+ * `verifyExpectedObjects`; a failing step carries that step's own `id` as
+ * its stage, plus the SQLSTATE and a sanitized, bounded message — never the
+ * statement text, SQL parameters, or driver detail/hint/context/stack; and
+ * a failing catalogue read-back carries stage `readProvisioningReport`.
+ * The missing-objects verdict keeps its own class and its fail-closed
+ * semantics. Step order, owner-context blocks, transaction boundaries and
+ * idempotency are untouched.
  */
 export async function applyProvisioningPhase2(
   client: Queryable,
   options: ProvisioningOptions,
 ): Promise<ProvisioningReport> {
-  const { missingTables, missingFunctions } =
-    await verifyExpectedObjects(client);
+  let missing: { missingTables: string[]; missingFunctions: string[] };
+  try {
+    missing = await verifyExpectedObjects(client);
+  } catch (error) {
+    throw ProvisioningFailureError.wrap(
+      "phase2",
+      PROVISIONING_PREFLIGHT_STAGE,
+      undefined,
+      error,
+    );
+  }
+  const { missingTables, missingFunctions } = missing;
   if (missingTables.length || missingFunctions.length) {
     throw new ProvisioningObjectsMissingError(missingTables, missingFunctions);
   }
@@ -4645,10 +4677,26 @@ export async function applyProvisioningPhase2(
   const steps = provisioningPlanPhase2(options);
   const stepsApplied: string[] = [];
   for (const step of steps) {
-    await client.query(step.sql);
+    try {
+      await client.query(step.sql);
+    } catch (error) {
+      throw ProvisioningFailureError.wrap("phase2", step.id, step.id, error);
+    }
     stepsApplied.push(step.id);
   }
-  return readProvisioningReport(client, { stepsApplied, phase: "phase2" });
+  try {
+    return await readProvisioningReport(client, {
+      stepsApplied,
+      phase: "phase2",
+    });
+  } catch (error) {
+    throw ProvisioningFailureError.wrap(
+      "phase2",
+      PROVISIONING_REPORT_STAGE,
+      undefined,
+      error,
+    );
+  }
 }
 
 /**

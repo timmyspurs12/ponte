@@ -9,6 +9,42 @@ const response = (data: unknown, status = 200) => ({
   }),
 });
 
+/** A pending synthetic invoice shared by the viewer-refusal and editor tests. */
+const pendingInvoice = () => ({
+  id: "0f5b6d2a-0a1b-5c3d-8e4f-111111111102",
+  reference: "DEMO-SYN-1002",
+  supplier: "Sample Components Ltda (not a real company)",
+  wallet: `0x${"2".repeat(40)}`,
+  amount: 48200,
+  fundingMinor: "4820000",
+  fundingCurrency: "BRL",
+  settlementCurrency: "USDG",
+  due: "2027-07-15",
+  created: "2026-11-05",
+  description: "Synthetic sample invoice — awaiting simulated funding.",
+  status: "Pending payment",
+  quote: {
+    fundingMinor: "4820000",
+    asset: "USDG",
+    demoAssetDecimals: 2,
+    rate: { numerator: "525", denominator: "100" },
+    executionCostMinor: "2",
+    simulated: true,
+    routes: [
+      {
+        id: "direct",
+        name: "Direct liquidity",
+        feeBps: 35,
+        feeMinor: "8400",
+        slippageBps: 5,
+        toleranceBps: 50,
+        outputMinor: "909523",
+        minimumOutputMinor: "904975",
+      },
+    ],
+  },
+});
+
 test.beforeEach(async ({ context }) => {
   await context.addCookies([
     { name: "ponte-locale", value: "en-US", domain: "localhost", path: "/" },
@@ -159,7 +195,7 @@ test("the synthetic public demo explains its boundaries on every workspace view"
     page.getByText("No evidence record", { exact: true }),
   ).toBeVisible();
   await expect(page.getByText(/anchored|verified on-chain/i)).toHaveCount(0);
-  // Read-only: every mutation control is absent or disabled.
+  // Read-only: every mutation control is absent for the demo viewer.
   for (const action of [
     "Simulate settlement",
     "Select route & continue",
@@ -181,10 +217,11 @@ test("the synthetic public demo explains its boundaries on every workspace view"
     expect(body.toLowerCase()).not.toContain(leak.toLowerCase());
 });
 
-test("a viewer write attempt is refused by the server, not just hidden in the UI", async ({
+test("an unauthenticated API write is refused and a public-demo viewer cannot see the funding control", async ({
   page,
 }) => {
-  const invoiceId = "0f5b6d2a-0a1b-5c3d-8e4f-111111111102";
+  const invoice = pendingInvoice();
+  const invoiceId = invoice.id;
   await page.route("**/api/auth/context", async (route) =>
     route.fulfill(
       response({
@@ -198,50 +235,11 @@ test("a viewer write attempt is refused by the server, not just hidden in the UI
     route.fulfill(response([])),
   );
   await page.route("**/api/v1/invoices?limit=100&offset=0", async (route) =>
-    route.fulfill(
-      response([
-        {
-          id: invoiceId,
-          reference: "DEMO-SYN-1002",
-          supplier: "Sample Components Ltda (not a real company)",
-          wallet: `0x${"2".repeat(40)}`,
-          amount: 48200,
-          fundingMinor: "4820000",
-          fundingCurrency: "BRL",
-          settlementCurrency: "USDG",
-          due: "2027-07-15",
-          created: "2026-11-05",
-          description: "Synthetic sample invoice — awaiting simulated funding.",
-          status: "Pending payment",
-          quote: {
-            fundingMinor: "4820000",
-            asset: "USDG",
-            demoAssetDecimals: 2,
-            rate: { numerator: "525", denominator: "100" },
-            executionCostMinor: "2",
-            simulated: true,
-            routes: [
-              {
-                id: "direct",
-                name: "Direct liquidity",
-                feeBps: 35,
-                feeMinor: "8400",
-                slippageBps: 5,
-                toleranceBps: 50,
-                outputMinor: "909523",
-                minimumOutputMinor: "904975",
-              },
-            ],
-          },
-        },
-      ]),
-    ),
+    route.fulfill(response([invoice])),
   );
   await page.goto(`/app/invoices/${invoiceId}`);
-  // The synthetic demo viewer sees no funding button at all.
-  await expect(
-    page.getByRole("button", { name: "Simulate Pix payment received" }),
-  ).toHaveCount(0);
+  // The server-side refusal runs first so it always executes, even if the
+  // UI assertion below were ever to regress.
   const refused = await page.request.post(
     `http://localhost:3000/api/v1/invoices/${invoiceId}/transitions`,
     { data: { status: "Funded" }, failOnStatusCode: false },
@@ -249,4 +247,48 @@ test("a viewer write attempt is refused by the server, not just hidden in the UI
   // Without a real development session the API refuses before any write.
   expect([401, 403]).toContain(refused.status());
   expect((await refused.json()).data).toBeUndefined();
+  // Wait for the detail view to render so the absence check cannot pass
+  // vacuously before hydration.
+  await expect(
+    page.getByRole("heading", { name: invoice.supplier }),
+  ).toBeVisible();
+  // The synthetic demo viewer sees no funding button at all.
+  await expect(
+    page.getByRole("button", { name: "Simulate Pix payment received" }),
+  ).toHaveCount(0);
+});
+
+test("an editor in simulation mode keeps the funding control available", async ({
+  page,
+}) => {
+  const invoice = pendingInvoice();
+  await page.route("**/api/auth/context", async (route) =>
+    route.fulfill(
+      response({
+        authenticated: true,
+        accountLabel: "Local development account",
+        access: { role: "admin", readOnly: false, publicDemo: false },
+      }),
+    ),
+  );
+  await page.route("**/api/v1/activity?limit=3", async (route) =>
+    route.fulfill(response([])),
+  );
+  await page.route("**/api/v1/invoices?limit=100&offset=0", async (route) =>
+    route.fulfill(response([invoice])),
+  );
+  await page.route("**/api/v1/payments/mode", async (route) =>
+    route.fulfill(response({ mode: "simulation" })),
+  );
+  await page.goto(`/app/invoices/${invoice.id}`);
+  await expect(
+    page.getByRole("heading", { name: invoice.supplier }),
+  ).toBeVisible();
+  // Regression guard: only read-only viewers lose the control — an editor
+  // in simulation mode still sees it, and it stays enabled.
+  const funding = page.getByRole("button", {
+    name: "Simulate Pix payment received",
+  });
+  await expect(funding).toHaveCount(1);
+  await expect(funding).toBeEnabled();
 });

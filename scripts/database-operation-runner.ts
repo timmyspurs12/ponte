@@ -4,6 +4,9 @@ import type {
   ProvisioningPhase,
   ProvisioningReport,
 } from "../src/server/database-provisioning";
+// Loaded at module scope: provisioning-failure is dependency-free (no pg, no
+// provisioning SQL graph), so it does not load the fixture graph.
+import { provisioningFailureText } from "../src/server/provisioning-failure";
 import {
   parseDatabasePoolingMode,
   runtimeDatabaseConfigFailureText,
@@ -470,15 +473,16 @@ export async function runDatabaseOperation(
       const report = await provisionRoles(pool, "phase2");
       return { ok: true, lines: provisioningLines(report) };
     } catch (error) {
-      const reason =
-        typeof (error as { reason?: unknown })?.reason === "string"
-          ? ` [${(error as { reason: string }).reason}]`
-          : "";
+      // Failure diagnostics: a typed ProvisioningFailureError carries the
+      // stage (preflight, the exact step id, or the report read), the
+      // SQLSTATE, and a sanitized message bounded to 400 characters. An
+      // untyped error keeps the pre-existing ` [reason]` tag (or its
+      // SQLSTATE when present) and never its message, so connection
+      // detail, SQL text and driver detail/hint/context/stack stay out of
+      // the log.
       return {
         ok: false,
-        lines: [
-          `Role provisioning phase 2 failed${reason}. Object privileges may be partially applied; re-running is safe (every statement no-ops or corrects).`,
-        ],
+        lines: [provisioningFailureText(error, "phase2")],
       };
     }
   }
