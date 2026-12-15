@@ -274,6 +274,10 @@ export const BROWSER_FIXTURE_TABLES = [
   // (`tests-backend/helpers/admin-fixtures.ts`).
   "route_decision_evidence",
   "evidence_outbox",
+  // PR-E1 (migration 019): emptied together with `evidence_outbox`, directly
+  // after it; keep in step with `FIXTURE_TABLES`
+  // (`tests-backend/helpers/admin-fixtures.ts`).
+  "evidence_outbox_audit",
   "settlements",
   "quotes",
   "payments",

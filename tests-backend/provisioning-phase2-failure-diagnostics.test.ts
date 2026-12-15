@@ -6,6 +6,7 @@ import { runDatabaseOperation } from "../scripts/database-operation-runner";
 import {
   ANCHOR_CONFIRM_FUNCTION,
   ANCHOR_FUNCTIONS,
+  AUDIT_DIGEST_FUNCTION,
   DEK_WRAPPING_FUNCTIONS,
   ROUTING_LOCK_FUNCTIONS,
   TRIGGER_FUNCTIONS,
@@ -94,6 +95,18 @@ function scriptedVerify(sql: string): QueryResult | undefined {
     }
     if (sql.includes(ANCHOR_FUNCTIONS[0].name)) {
       return functionRows(ANCHOR_FUNCTIONS);
+    }
+    // PR-E1 (migration 019): the digest helper is preflighted by exact
+    // signature; answer it as present so the diagnostics cases below reach
+    // the step/report failures they actually exercise.
+    if (sql.includes(`= '${AUDIT_DIGEST_FUNCTION.name}'`)) {
+      return functionRows([
+        {
+          name: AUDIT_DIGEST_FUNCTION.name,
+          args: AUDIT_DIGEST_FUNCTION.args,
+          result: "bytea",
+        },
+      ]);
     }
   }
   return undefined;

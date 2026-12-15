@@ -56,6 +56,12 @@ export const FIXTURE_TABLES = [
   // (`tests/setup-database.ts`).
   "route_decision_evidence",
   "evidence_outbox",
+  // PR-E1 (migration 019): the audit trail must be emptied whenever
+  // `evidence_outbox` is — immediately after it, so the paired TRUNCATE never
+  // inverts the `route_decision_evidence` -> `evidence_outbox` -> audit order
+  // (TRUNCATE fires no row triggers, so the reset itself writes no audit
+  // rows). Keep in step with `BROWSER_FIXTURE_TABLES`.
+  "evidence_outbox_audit",
   "settlements",
   "quotes",
   "payments",

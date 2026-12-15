@@ -442,7 +442,12 @@ async function main() {
     // Migration 017 carries SET ROLE ownership-transfer choreography like
     // migrations 008/009 — exercised by the real runner (the fresh-schema
     // child below) and by the dedicated anchor-submission provisioning
-    // suite, not raw here.
+    // suite, not raw here. Migration 019 (PR-E1 audit trail) likewise runs
+    // only under the real runner: its table, trigger and in-migration
+    // catalogue verification assert `ponte_owner` ownership, which a raw
+    // superuser application here could not satisfy — the fresh-schema child
+    // below applies it and the audit suites drive its semantics on the
+    // provisioned public schema.
 
     // Phase 3A.1 (010) constraints. The connection is the elevated admin, so
     // these statements reach the constraints and triggers themselves rather
@@ -1419,6 +1424,7 @@ async function main() {
           "016_adjustment_observation_ordering",
           "017_anchor_submission_recovery",
           "018_anchor_confirmation_boundary",
+          "019_evidence_outbox_audit",
         ],
       );
 

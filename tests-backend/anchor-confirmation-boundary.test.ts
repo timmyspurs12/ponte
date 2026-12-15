@@ -1152,10 +1152,16 @@ describe(
               WRAPPED_DEK_FORMAT.LOCAL_TEST_RANDOM_BYTES_V1,
             ],
           );
+          // PR-E1: the audit capture trigger only accepts the four approved
+          // writer identities as current_user, so the setup row is inserted
+          // as ponte_owner (the bootstrap superuser may assume it) rather
+          // than as the superuser itself.
+          await client.query("SET LOCAL ROLE ponte_owner");
           await client.query(
             "INSERT INTO evidence_outbox(id,evidence_record_id) VALUES($1,$2)",
             [outboxId, evidenceId],
           );
+          await client.query("RESET ROLE");
 
           await client.query(`SET LOCAL ROLE ${ANCHOR_CONFIRMER_ROLE}`);
           const who = await client.query<{
