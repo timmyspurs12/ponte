@@ -59,6 +59,11 @@ import {
   fixtureScopeAvailable,
   fixtures,
 } from "./helpers/fixtures";
+import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapPool,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 const appUrl = process.env.DATABASE_URL;
@@ -70,7 +75,11 @@ let app: Pool;
 
 before(() => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  // Fail closed before any connection exists: an unapproved (non-loopback)
+  // bootstrap target must be rejected before CREATE/DROP DATABASE can be
+  // reached — never merely skipped.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl);
   if (appUrl) app = safePool({ connectionString: appUrl, max: 2 });
 });
 
@@ -81,9 +90,16 @@ after(async () => {
 
 /** Creates a fresh disposable database and returns its connection pool. */
 async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool }> {
+  // Re-verify immediately before CREATE DATABASE: the created database and
+  // its derived URL both come from the bootstrap URL checked here.
+  assertDisposableBootstrapTarget(bootstrapUrl);
   const name = `ponte_rl_${prefix}_${randomUUID().slice(0, 8)}`;
   const admin = await bootstrap!.connect();
   try {
+      // Server-side identity must verify before any CREATE DATABASE.
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        admin.query(sql),
+      );
       await admin.query(`CREATE DATABASE ${name}`);
   } finally {
     admin.release();
@@ -93,6 +109,9 @@ async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool
 }
 
 async function dropDatabase(name: string): Promise<void> {
+  // Re-verify immediately before DROP DATABASE — the target must still be
+  // the approved disposable test server.
+  assertDisposableBootstrapTarget(bootstrapUrl);
   // A dedicated client, not the shared bootstrap pool: `DROP DATABASE ...
   // WITH (FORCE)` terminates lingering connections to the dropped database,
   // and running it on the shared pool can surface that termination as an
@@ -100,6 +119,9 @@ async function dropDatabase(name: string): Promise<void> {
   const admin = new Client({ connectionString: bootstrapUrl });
   try {
       await admin.connect();
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        admin.query(sql),
+      );
       await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
   } finally {
     await admin.end().catch(() => {});
@@ -208,6 +230,7 @@ describe("routing lock migration and provisioning", {
           "017_anchor_submission_recovery",
           "018_anchor_confirmation_boundary",
           "019_evidence_outbox_audit",
+          "020_evidence_outbox_value_guards",
         ]);
 
         // Both lock functions exist with the approved security properties.

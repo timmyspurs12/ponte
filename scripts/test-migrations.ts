@@ -1425,6 +1425,7 @@ async function main() {
           "017_anchor_submission_recovery",
           "018_anchor_confirmation_boundary",
           "019_evidence_outbox_audit",
+          "020_evidence_outbox_value_guards",
         ],
       );
 

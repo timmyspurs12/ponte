@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { Client } from 'pg';
+import {
+  assertDisposableBootstrapTarget,
+  verifyDisposableBootstrapServer,
+} from './helpers/bootstrap-target';
 
 const inventorySql = readFileSync('docs/production-parity-inventory/inventory.sql', 'utf8');
+const migration020Sql = readFileSync(
+  'migrations/020_evidence_outbox_value_guards.sql',
+  'utf8',
+);
 
 const adminUrl = process.env.PONTE_TEST_ADMIN_DATABASE_URL ?? '';
 const provisioned = adminUrl !== '' && process.env.PONTE_INVENTORY_PROVISIONED === 'true';
@@ -12,16 +20,17 @@ const provisioned = adminUrl !== '' && process.env.PONTE_INVENTORY_PROVISIONED =
 // Pinned shape of the report — one final execution per stage against the local
 // provisioned database produced exactly the values asserted below; CI must
 // reproduce them byte for byte. Stage semantics: the stage is selected with
-// the session GUC ponte.inventory_stage ('pre' | 'post') and is NEVER
+// the session GUC ponte.inventory_stage ('pre' | 'post' | 'guarded') and is NEVER
 // inferred; LEDGER-01 (seq 0) reports it, LEDGER-02 makes the migration
 // ledger authoritative (exact expected sequence, missing ledger/gaps/
 // duplicates/unexpected-or-later entries all BLOCK), and ABS-01..03 detect
 // orphaned migration-019 objects (sequence, functions, triggers) in pre.
 // ---------------------------------------------------------------------------
 
-// The73 check ids in report order (LEDGER-01/02 first, ABS-01..03 after the
-// MIG rows), plus the SUMMARY row =74 rows total. Pinned so a reordering or
-// a dropped check is caught here, not by reading the report by hand.
+// The76 check ids in report order (LEDGER-01/02 first, ABS-01..03 after the
+// MIG rows, VAL-01..03 after BOOT-05), plus the SUMMARY row =77 rows total.
+// Pinned so a reordering or a dropped check is caught here, not by reading
+// the report by hand.
 const EXPECTED_CHECK_IDS = [
   'LEDGER-01', 'LEDGER-02', 'PG-01', 'MIG-01', 'MIG-02',
   'ABS-01', 'ABS-02', 'ABS-03',
@@ -38,20 +47,27 @@ const EXPECTED_CHECK_IDS = [
   'FN-01', 'FN-02', 'FN-03', 'FN-04', 'FN-05', 'FN-06', 'FN-07', 'FN-08',
   'DEF-01', 'DEF-02',
   'BOOT-01', 'BOOT-02', 'BOOT-03', 'BOOT-04', 'BOOT-05',
+  'VAL-01', 'VAL-02', 'VAL-03',
 ] as const;
 
-const TOTAL_ROWS = EXPECTED_CHECK_IDS.length + 1; // + SUMMARY row =74
+const TOTAL_ROWS = EXPECTED_CHECK_IDS.length + 1; // + SUMMARY row =77
 
-// The23 checks whose objects are created by migration 019: N/A in the pre
-// stage (never blocking mismatches), strict and blocking in the post stage.
-// Their *presence* in the pre stage is what ABS-01..03/MIG-02/TRG-05 block.
+// The26 checks whose objects are created by migration 019 (23) or migration
+// 020 (the three VAL-* value guards): N/A in the pre stage (never blocking
+// mismatches), strict and blocking once their migration is applied. Their
+// *presence* in the pre stage is what ABS-01..03/MIG-02/TRG-05 block.
 const NA_IN_PRE = [
   'AUD-01', 'AUD-02', 'AUD-03', 'AUD-04', 'AUD-05', 'AUD-06', 'AUD-07',
   'AUD-08', 'AUD-09', 'AUD-10',
   'IDX-01', 'PK-01', 'SEQ-01', 'SEQ-02', 'SEQ-03',
   'TRG-01', 'TRG-02',
   'FN-01', 'FN-02', 'FN-04', 'FN-05', 'FN-06', 'FN-07',
+  'VAL-01', 'VAL-02', 'VAL-03',
 ] as const;
+
+// The post stage runs against a pre-020 database: only the three value-guard
+// checks are stage-exempt there (migration 020 is absent by definition).
+const NA_IN_POST = ['VAL-01', 'VAL-02', 'VAL-03'] as const;
 
 // Exact INFO sets from the pinned executions (MEM-05 additionally reports
 // INFO on Aiven-like targets where the rewrap grantee is not in pg_roles).
@@ -71,27 +87,33 @@ const PRE_CONFLICT_IDS = [
 ] as const;
 
 const POST_SUMMARY =
-  '0 blocking / 0 total mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)';
+  '0 blocking / 0 total mismatches of 76 checks (62 OK, 11 INFO, 3 N/A)';
+const GUARDED_SUMMARY =
+  '0 blocking / 0 total mismatches of 76 checks (65 OK, 11 INFO, 0 N/A)';
+const GUARDED_DRIFT_SUMMARY =
+  '1 blocking / 1 total mismatches of 76 checks (64 OK, 11 INFO, 0 N/A)';
 const PRE_SUMMARY =
-  '7 blocking / 7 total mismatches of 73 checks (33 OK, 10 INFO, 23 N/A)';
+  '7 blocking / 7 total mismatches of 76 checks (33 OK, 10 INFO, 26 N/A)';
 const HEALTHY_PRE_SUMMARY =
-  '0 blocking / 0 total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)';
+  '0 blocking / 0 total mismatches of 76 checks (40 OK, 10 INFO, 26 N/A)';
 const MISSING_LEDGER_SUMMARY =
-  '2 blocking / 2 total mismatches of 73 checks (60 OK, 11 INFO, 0 N/A)';
+  '2 blocking / 2 total mismatches of 76 checks (60 OK, 11 INFO, 3 N/A)';
 const ONE_LEDGER_ROW_SUMMARY =
-  '1 blocking / 1 total mismatches of 73 checks (61 OK, 11 INFO, 0 N/A)';
+  '1 blocking / 1 total mismatches of 76 checks (61 OK, 11 INFO, 3 N/A)';
 const ORPHAN_SUMMARY =
-  '4 blocking / 4 total mismatches of 73 checks (36 OK, 10 INFO, 23 N/A)';
+  '4 blocking / 4 total mismatches of 76 checks (36 OK, 10 INFO, 26 N/A)';
 // Shape-defect fixtures (stage=post on a disposable copy): each pins the
 // exact checks the new identity/PK/index rows detect.
 const MISSING_IDENTITY_SUMMARY =
-  '4 blocking / 4 total mismatches of 73 checks (58 OK, 11 INFO, 0 N/A)';
+  '4 blocking / 4 total mismatches of 76 checks (58 OK, 11 INFO, 3 N/A)';
 const ONE_SHAPE_ROW_SUMMARY =
-  '1 blocking / 1 total mismatches of 73 checks (61 OK, 11 INFO, 0 N/A)';
+  '1 blocking / 1 total mismatches of 76 checks (61 OK, 11 INFO, 3 N/A)';
 const POST_LEDGER =
-  'stage=post, applied=19, latest=019_evidence_outbox_audit,019=applied';
+  'stage=post, applied=19, latest=019_evidence_outbox_audit,019=applied,020=absent';
 const PRE_LEDGER =
-  'stage=pre, applied=18, latest=018_anchor_confirmation_boundary,019=absent';
+  'stage=pre, applied=18, latest=018_anchor_confirmation_boundary,019=absent,020=absent';
+const GUARDED_LEDGER =
+  'stage=guarded, applied=20, latest=020_evidence_outbox_value_guards,019=applied,020=applied';
 
 // ---------------------------------------------------------------------------
 // Structure tests — the file itself must stay read-only and pinned.
@@ -138,7 +160,9 @@ test('inventory script: stage GUC is validated, never defaulted', () => {
     /current_setting\(\s*'ponte\.inventory_stage'\s*,\s*true\s*\)/.test(inventorySql),
     false,
   );
-  assert.ok(inventorySql.includes("must be ''pre'' or ''post''"));
+  assert.ok(
+    inventorySql.includes("must be ''pre'', ''post'' or ''guarded''"),
+  );
 });
 
 test('inventory script: contains no embedded secrets or connection strings', () => {
@@ -151,11 +175,41 @@ test('inventory script: check ids and order are pinned', () => {
     assert.ok(inventorySql.includes(`'${id}'`), `missing check ${id}`);
   }
   assert.ok(inventorySql.includes("'SUMMARY'"));
-  assert.equal(EXPECTED_CHECK_IDS.length, 73);
-  // The expected migration sequence is pinned to the repository's
-  // migrations/*.sql list (001_foundation … 019_evidence_outbox_audit).
-  assert.ok(inventorySql.includes('001_foundation,002_audit_metadata,'));
-  assert.ok(inventorySql.includes('018_anchor_confirmation_boundary,019_evidence_outbox_audit'));
+  assert.equal(EXPECTED_CHECK_IDS.length, 76);
+
+  // The three stage migration lists are derived from the repository's
+  // migrations/*.sql directory and compared with EXACT equality against the
+  // SQL literals — substring inclusion would let the inventory's expected
+  // sequence silently diverge from the repository.
+  const dirList = readdirSync('migrations')
+    .filter((name) => /^\d+_[a-z_]+\.sql$/.test(name))
+    .sort()
+    .map((name) => name.slice(0, -4));
+  assert.equal(dirList.length, 20, 'this migration set is 001-020');
+  const listLiterals = [
+    ...inventorySql.matchAll(
+      /'((?:\d{3}_[a-z0-9_]+)(?:,(?:\d{3}_[a-z0-9_]+))*)'/g,
+    ),
+  ]
+    .map((m) => m[1])
+    .filter((s) => s.startsWith('001_foundation,'));
+  assert.equal(
+    listLiterals.length,
+    3,
+    'pre/post/guarded must each be one explicit list literal',
+  );
+  const byLength = [...listLiterals].sort(
+    (a, b) => a.split(',').length - b.split(',').length,
+  );
+  const lengths = byLength.map((s) => s.split(',').length);
+  assert.deepEqual(lengths, [18, 19, 20], 'stage list lengths');
+  byLength.forEach((list, i) => {
+    assert.equal(
+      list,
+      dirList.slice(0, lengths[i]).join(','),
+      `the ${lengths[i]}-entry stage list must equal the directory prefix`,
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -199,7 +253,10 @@ type ReportRow = {
   detail: string;
 };
 
-async function runInventory(client: Client, stage: 'pre' | 'post'): Promise<ReportRow[]> {
+async function runInventory(
+  client: Client,
+  stage: 'pre' | 'post' | 'guarded',
+): Promise<ReportRow[]> {
   await client.query(`SET ponte.inventory_stage = '${stage}'`);
   const statements = splitInventoryStatements(inventorySql);
   const results: { rows: ReportRow[] }[] = [];
@@ -254,7 +311,14 @@ function rowOf(rows: ReportRow[], id: string): ReportRow {
 // PONTE_BOOTSTRAP_DATABASE_URL, as the provisioning suites do) and fall
 // back to the admin URL in dev environments where it is a superuser.
 function fixtureAdminUrl(): string {
-  return process.env.PONTE_BOOTSTRAP_DATABASE_URL ?? adminUrl;
+  // Fail closed before any CREATE/DROP DATABASE: every fixture URL derives
+  // from here, so the target must positively verify as an approved
+  // disposable (loopback) test server first — the bootstrap URL when set,
+  // otherwise the admin fallback. An unapproved/remote target throws before
+  // a client is constructed, hence before any mutation.
+  const url = process.env.PONTE_BOOTSTRAP_DATABASE_URL ?? adminUrl;
+  assertDisposableBootstrapTarget(url);
+  return url;
 }
 
 function urlForDb(dbName: string): string {
@@ -304,6 +368,12 @@ async function withTemplateCopy<T>(
   const admin = new Client({ connectionString: urlForDb('postgres') });
   await admin.connect();
   try {
+    // Server-side identity must verify before the DROP/CREATE … TEMPLATE
+    // pair — the profile gate above covers the base URL, this covers the
+    // maintenance connection actually issuing the statements.
+    await verifyDisposableBootstrapServer(urlForDb('postgres'), (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
     // TEMPLATE needs the source database free of connections; the sequential
     // test runner normally leaves it idle, but retry the transient
@@ -341,6 +411,9 @@ async function withTemplateCopy<T>(
     const cleaner = new Client({ connectionString: urlForDb('postgres') });
     await cleaner.connect();
     try {
+      await verifyDisposableBootstrapServer(urlForDb('postgres'), (sql) =>
+        cleaner.query(sql),
+      );
       await cleaner.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
     } finally {
       await cleaner.end();
@@ -362,8 +435,8 @@ test('stage=post against the provisioned database: exact clean report', async ()
 
     assert.deepEqual(
       rows.filter((r) => r.status === 'N/A').map((r) => r.check_id),
-      [],
-      'post stage must have no N/A rows',
+      [...NA_IN_POST],
+      'post stage: only the three value-guard checks are stage-exempt',
     );
     assert.deepEqual(
       mismatchesOf(rows).map((r) => r.check_id),
@@ -478,7 +551,10 @@ test('refuses an invalid stage value', async () => {
   try {
     await client.query("SET ponte.inventory_stage = 'auto'");
     await assert.rejects(client.query(inventorySql), (err: Error) => {
-      assert.match(err.message, /ponte\.inventory_stage must be 'pre' or 'post'/);
+      assert.match(
+        err.message,
+        /ponte\.inventory_stage must be 'pre', 'post' or 'guarded'/,
+      );
       return true;
     });
   } finally {
@@ -645,6 +721,240 @@ test('genuine healthy pre-019 profile on an isolated disposable database', async
     assert.equal(summary.check_id, 'SUMMARY');
     assert.equal(summary.status, 'OK');
     assert.equal(summary.actual, HEALTHY_PRE_SUMMARY);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Guarded stage (migrations 001-020) — the migration-020 value guards.
+// ---------------------------------------------------------------------------
+
+/**
+ * Applies migration 020's SQL to the copy (with no invalid rows present, so
+ * the preflight passes) and records its ledger row, producing the clean
+ * guarded profile.
+ */
+async function applyGuardedState(client: Client): Promise<void> {
+  await client.query(migration020Sql);
+  await client.query(
+    "INSERT INTO schema_migrations(name) VALUES ('020_evidence_outbox_value_guards')",
+  );
+}
+
+test('stage=guarded against a 001-020 database: exact clean report', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_guarded', async (client) => {
+    await applyGuardedState(client);
+    const rows = await runInventory(client, 'guarded');
+    assertWellFormed(rows);
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), []);
+    assert.deepEqual(
+      rows.filter((r) => r.status === 'N/A').map((r) => r.check_id),
+      [],
+      'guarded stage must have no N/A rows',
+    );
+    assert.deepEqual(
+      rows.filter((r) => r.status === 'INFO').map((r) => r.check_id),
+      [...POST_INFO_IDS],
+      'guarded stage has the same INFO set as the post stage',
+    );
+    assert.equal(
+      rows.filter((r) => r.status === 'OK' && r.check_id !== 'SUMMARY').length,
+      65,
+    );
+    for (const id of ['VAL-01', 'VAL-02', 'VAL-03'] as const) {
+      const row = rowOf(rows, id);
+      assert.equal(row.status, 'OK', id);
+      assert.equal(row.blocking, '-', id);
+      assert.ok(row.actual.includes('CHECK'), `${id}: actual must show the definition`);
+      assert.ok(!row.actual.includes('<missing>'), `${id}: definition missing`);
+    }
+    assert.equal(rowOf(rows, 'LEDGER-01').actual, GUARDED_LEDGER);
+    assert.equal(
+      rowOf(rows, 'LEDGER-02').actual,
+      'complete: 20 entries, stage=guarded',
+    );
+    assert.equal(rowOf(rows, 'MIG-01').actual, 'present');
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.check_id, 'SUMMARY');
+    assert.equal(summary.status, 'OK');
+    assert.equal(summary.actual, GUARDED_SUMMARY);
+  });
+});
+
+test('stage=post against a guarded database blocks: 020 is unexpected', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_guarded_post', async (client) => {
+    await applyGuardedState(client);
+    const rows = await runInventory(client, 'post');
+    assertWellFormed(rows);
+    assert.deepEqual(
+      mismatchesOf(rows).map((r) => r.check_id),
+      ['LEDGER-02'],
+      'only the ledger sequence check may conflict; VAL rows are N/A in post',
+    );
+    assert.deepEqual(
+      rows.filter((r) => r.status === 'N/A').map((r) => r.check_id),
+      [...NA_IN_POST],
+    );
+    const ledger2 = rowOf(rows, 'LEDGER-02');
+    assert.equal(ledger2.status, 'MISMATCH');
+    assert.equal(ledger2.blocking, 'BLOCKS');
+    assert.equal(
+      ledger2.actual,
+      'unexpected: 020_evidence_outbox_value_guards',
+      'post = 001-019, so the guarded migration is a later/unexpected entry',
+    );
+    const summary = rows[rows.length - 1];
+    assert.equal(summary.actual, ONE_LEDGER_ROW_SUMMARY);
+  });
+});
+
+test('VAL-01 blocks the guarded stage when the NaN guard is absent', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_val_absent', async (client) => {
+    await applyGuardedState(client);
+    await client.query(
+      'ALTER TABLE evidence_outbox DROP CONSTRAINT evidence_outbox_confirmed_block_number_not_nan_check',
+    );
+    const rows = await runInventory(client, 'guarded');
+    assertWellFormed(rows);
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['VAL-01']);
+    const row = rowOf(rows, 'VAL-01');
+    assert.equal(row.status, 'MISMATCH');
+    assert.equal(row.blocking, 'BLOCKS');
+    assert.equal(row.actual, '<missing>');
+    assert.equal(rowOf(rows, 'SUMMARY').actual, GUARDED_DRIFT_SUMMARY);
+  });
+});
+
+test('VAL-02 blocks the guarded stage when the confirmed_at guard is unvalidated', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_val_unvalidated', async (client) => {
+    await applyGuardedState(client);
+    await client.query(
+      'ALTER TABLE evidence_outbox DROP CONSTRAINT evidence_outbox_confirmed_at_finite_check',
+    );
+    await client.query(
+      'ALTER TABLE evidence_outbox ADD CONSTRAINT evidence_outbox_confirmed_at_finite_check CHECK (confirmed_at IS NULL OR isfinite(confirmed_at)) NOT VALID',
+    );
+    const rows = await runInventory(client, 'guarded');
+    assertWellFormed(rows);
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['VAL-02']);
+    const row = rowOf(rows, 'VAL-02');
+    assert.equal(row.status, 'MISMATCH');
+    assert.equal(row.blocking, 'BLOCKS');
+    assert.ok(row.actual.includes('isfinite(confirmed_at)'), row.actual);
+    assert.equal(rowOf(rows, 'SUMMARY').actual, GUARDED_DRIFT_SUMMARY);
+  });
+});
+
+test('VAL-03 blocks the guarded stage when the last_failure_at guard is semantically wrong', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_val_semantic', async (client) => {
+    await applyGuardedState(client);
+    await client.query(
+      'ALTER TABLE evidence_outbox DROP CONSTRAINT evidence_outbox_last_failure_at_finite_check',
+    );
+    await client.query(
+      'ALTER TABLE evidence_outbox ADD CONSTRAINT evidence_outbox_last_failure_at_finite_check CHECK (last_failure_at IS NULL)',
+    );
+    const rows = await runInventory(client, 'guarded');
+    assertWellFormed(rows);
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['VAL-03']);
+    const row = rowOf(rows, 'VAL-03');
+    assert.equal(row.status, 'MISMATCH');
+    assert.equal(row.blocking, 'BLOCKS');
+    assert.ok(
+      row.actual.includes('last_failure_at') && !row.actual.includes('isfinite'),
+      `the weakened predicate must show, got: ${row.actual}`,
+    );
+    assert.equal(rowOf(rows, 'SUMMARY').actual, GUARDED_DRIFT_SUMMARY);
+  });
+});
+
+// Tautological-predicate drift fixtures: each replacement definition still
+// CONTAINS every fragment the old text-fragment check looked for (so a
+// fragment check would report OK) yet enforces nothing — the VAL rows must
+// reject them on whole-definition predicate equality.
+
+test('VAL-01 blocks the guarded stage when the NaN guard is a tautology containing the expected fragments', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_val_taut_nan', async (client) => {
+    await applyGuardedState(client);
+    await client.query(
+      'ALTER TABLE evidence_outbox DROP CONSTRAINT evidence_outbox_confirmed_block_number_not_nan_check',
+    );
+    await client.query(
+      `ALTER TABLE evidence_outbox ADD CONSTRAINT evidence_outbox_confirmed_block_number_not_nan_check
+       CHECK ((confirmed_block_number IS NULL OR confirmed_block_number <> 'NaN'::numeric) OR true)`,
+    );
+    const rows = await runInventory(client, 'guarded');
+    assertWellFormed(rows);
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['VAL-01']);
+    const row = rowOf(rows, 'VAL-01');
+    assert.equal(row.status, 'MISMATCH');
+    assert.equal(row.blocking, 'BLOCKS');
+    // The tautology really does contain the expected fragments — only the
+    // whole-definition equality can reject it.
+    assert.ok(
+      row.actual.includes('confirmed_block_number') &&
+        row.actual.includes('NaN') &&
+        row.actual.includes('OR true'),
+      `the tautological predicate must show, got: ${row.actual}`,
+    );
+    assert.equal(rowOf(rows, 'SUMMARY').actual, GUARDED_DRIFT_SUMMARY);
+  });
+});
+
+test('VAL-02 blocks the guarded stage when the confirmed_at guard is a tautology containing the expected fragments', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_val_taut_conf', async (client) => {
+    await applyGuardedState(client);
+    await client.query(
+      'ALTER TABLE evidence_outbox DROP CONSTRAINT evidence_outbox_confirmed_at_finite_check',
+    );
+    await client.query(
+      `ALTER TABLE evidence_outbox ADD CONSTRAINT evidence_outbox_confirmed_at_finite_check
+       CHECK ((confirmed_at IS NULL OR isfinite(confirmed_at)) OR true)`,
+    );
+    const rows = await runInventory(client, 'guarded');
+    assertWellFormed(rows);
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['VAL-02']);
+    const row = rowOf(rows, 'VAL-02');
+    assert.equal(row.status, 'MISMATCH');
+    assert.equal(row.blocking, 'BLOCKS');
+    assert.ok(
+      row.actual.includes('isfinite(confirmed_at)') &&
+        row.actual.includes('OR true'),
+      `the tautological predicate must show, got: ${row.actual}`,
+    );
+    assert.equal(rowOf(rows, 'SUMMARY').actual, GUARDED_DRIFT_SUMMARY);
+  });
+});
+
+test('VAL-03 blocks the guarded stage when the last_failure_at guard is a tautology containing the expected fragments', async () => {
+  if (!(await fixturesCapable())) return;
+  await withTemplateCopy('ponte_inv_val_taut_fail', async (client) => {
+    await applyGuardedState(client);
+    await client.query(
+      'ALTER TABLE evidence_outbox DROP CONSTRAINT evidence_outbox_last_failure_at_finite_check',
+    );
+    await client.query(
+      `ALTER TABLE evidence_outbox ADD CONSTRAINT evidence_outbox_last_failure_at_finite_check
+       CHECK ((last_failure_at IS NULL OR isfinite(last_failure_at)) OR true)`,
+    );
+    const rows = await runInventory(client, 'guarded');
+    assertWellFormed(rows);
+    assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['VAL-03']);
+    const row = rowOf(rows, 'VAL-03');
+    assert.equal(row.status, 'MISMATCH');
+    assert.equal(row.blocking, 'BLOCKS');
+    assert.ok(
+      row.actual.includes('isfinite(last_failure_at)') &&
+        row.actual.includes('OR true'),
+      `the tautological predicate must show, got: ${row.actual}`,
+    );
+    assert.equal(rowOf(rows, 'SUMMARY').actual, GUARDED_DRIFT_SUMMARY);
   });
 });
 

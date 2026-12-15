@@ -5,62 +5,72 @@ is asserted by `inventory.sql`; check ids map1:1 to the report rows. Tick
 each line only when the corresponding report row is `OK` (or `INFO` reviewed).
 
 **Stage selection (mandatory, never inferred).** Set
-`ponte.inventory_stage` to `pre` (migrations 001–018 applied, not 019) or
-`post` (019 applied) before running; an unset or invalid stage aborts the
-run. `LEDGER-01` (first row) records the stage plus `schema_migrations`
+`ponte.inventory_stage` to `pre` (migrations 001–018 applied, not 019),
+`post` (019 applied, not 020), or `guarded` (001–020 applied) before
+running; an unset or invalid stage aborts the run. `LEDGER-01` (first row) records the stage plus `schema_migrations`
 facts; `MIG-01`/`MIG-02` block on any stage/ledger disagreement.
 
-**Stage-exempt checks.** In the `pre` stage these 23 checks report `N/A`
-(`blocking = -`, never a mismatch) because migration 019 creates their
-objects: `AUD-01`–`AUD-10`, `IDX-01`, `PK-01`, `SEQ-01`, `SEQ-02`,
-`SEQ-03`, `TRG-01`, `TRG-02`, `FN-01`, `FN-02`, `FN-04`–`FN-07`. Tick them
-only in the `post` stage (in `pre` they are exempt, not satisfied). Every
-other check is strict in both stages.
+**Stage-exempt checks.** In the stage where their creating migration is
+absent these checks report `N/A` (`blocking = -`, never a mismatch): the 23
+whose objects migration 019 creates — `AUD-01`–`AUD-10`, `IDX-01`,
+`PK-01`, `SEQ-01`, `SEQ-02`, `SEQ-03`, `TRG-01`, `TRG-02`, `FN-01`,
+`FN-02`, `FN-04`–`FN-07` — are `N/A` in `pre`; the three whose objects
+migration 020 creates — `VAL-01`–`VAL-03` — are `N/A` in `pre` and `post`.
+Tick the 019 checks only in `post`/`guarded` and the `VAL-*` checks only in
+`guarded` (in an exempt stage they are exempt, not satisfied). Every other
+check is strict in every stage.
 
-Reference counts (**74 rows = 73 checks + `SUMMARY`**), pinned by executions
+Reference counts (**77 rows = 76 checks + `SUMMARY`**), pinned by executions
 against the local reference database and its disposable copies:
 
-- **stage `post`, healthy**: `0 blocking / 0 total mismatches of 73 checks
-  (62 OK, 11 INFO, 0 N/A)` → `SUMMARY OK`; or `61 OK, 12 INFO` when the
-  documented Aiven control-plane row makes `MEM-05` report `INFO`.
+- **stage `post`, healthy**: `0 blocking / 0 total mismatches of 76 checks
+  (62 OK, 11 INFO, 3 N/A)` → `SUMMARY OK` (the three `N/A` rows are the
+  migration-020 value guards, absent from this profile); or `61 OK, 12
+  INFO, 3 N/A` when the documented Aiven control-plane row makes `MEM-05`
+  report `INFO`.
+- **stage `guarded`, healthy** (001–020 applied): `0 blocking / 0 total
+  mismatches of 76 checks (65 OK, 11 INFO, 0 N/A)` → `SUMMARY OK`.
 - **stage `pre` against a post-019 database** (validation-test conflict
   path): mismatches exactly `{LEDGER-02, MIG-01, MIG-02, ABS-01, ABS-02,
-  ABS-03, TRG-05}` → `7 blocking / 7 total mismatches of 73 checks
-  (33 OK, 10 INFO, 23 N/A)` → `SUMMARY MISMATCH` — expected; the23 audit
-  checks are `N/A`, not mismatches, while the ledger/orphan checks block.
+  ABS-03, TRG-05}` → `7 blocking / 7 total mismatches of 76 checks
+  (33 OK, 10 INFO, 26 N/A)` → `SUMMARY MISMATCH` — expected; the26
+  stage-exempt checks (23 audit + 3 value-guard) are `N/A`, not mismatches,
+  while the ledger/orphan checks block.
 - **stage `pre` against a genuine pre-019 database** (executed on an
   isolated disposable copy with 019's objects reverted): `0 blocking / 0
-  total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)` → `SUMMARY OK`.
+  total mismatches of 76 checks (40 OK, 10 INFO, 26 N/A)` → `SUMMARY OK`.
 
 Either way: **0 blocking mismatches in the stage the target is actually in.**
 
 ## A. Server & migration ledger
 
 - [ ] `LEDGER-01` *(INFO)* — selected stage reported with `applied` count,
-      `latest` migration name, and `019=applied|absent` (reviewed against
-      the intended target).
+      `latest` migration name, and the `019=`/`020=` `applied|absent` facts
+      (reviewed against the intended target).
 - [ ] `PG-01` — `server_version_num >= 160000` (PostgreSQL 16+; Phase 1
       refuses15 with `PostgreSQL 16+ required`; CI tests 16 and 18).
 - [ ] `MIG-01` — stage-aware: `pre` → no `019_evidence_outbox_audit` row in
-      `schema_migrations` (`absent`); `post` → exactly one such row
-      (`present`).
+      `schema_migrations` (`absent`); `post`/`guarded` → exactly one such
+      row (`present`).
 - [ ] `MIG-02` — stage-aware: `pre` → relation `evidence_outbox_audit`
-      absent; `post` → exists, owner shown.
+      absent; `post`/`guarded` → exists, owner shown.
 - [ ] `LEDGER-02` — stage-aware ledger completeness (always blocking when
-      not `OK`): the applied set equals the expected sequence pinned from
+      not `OK`): the applied set equals the expected sequence derived from
       `migrations/*.sql` — `pre` = `001_foundation … 018_anchor_confirmation_boundary`,
-      `post` = `… 019_evidence_outbox_audit` — with no missing row, gap,
+      `post` = `… 019_evidence_outbox_audit`, `guarded` =
+      `… 020_evidence_outbox_value_guards` — with no missing row, gap,
       duplicate, or unexpected/later entry; `<ledger missing>` blocks too.
-      An unfamiliar future migration (`unexpected: 020_…`) blocks until this
-      script's expected list is updated alongside the new migration file.
+      A migration the selected stage does not expect (e.g. `020_…` at
+      `post`) blocks until this script's expected list is updated alongside
+      the stage's migration set.
 - [ ] `ABS-01` — stage-aware: `pre` → identity sequence
-      `evidence_outbox_audit_id_seq` **absent**; `post` → present.
+      `evidence_outbox_audit_id_seq` **absent**; `post`/`guarded` → present.
 - [ ] `ABS-02` — stage-aware: `pre` → none of the three 019 functions in
       `public` (`ponte_evidence_outbox_digest`, `audit_outbox_row`,
-      `enforce_evidence_outbox_audit_insert`); `post` → all three exact
-      signatures present.
+      `enforce_evidence_outbox_audit_insert`); `post`/`guarded` → all three
+      exact signatures present.
 - [ ] `ABS-03` — stage-aware: `pre` → neither 019 trigger on any `public`
-      table; `post` → both present.
+      table; `post`/`guarded` → both present.
 
 ## B. Roles (11 managed identities)
 
@@ -141,7 +151,7 @@ Either way: **0 blocking mismatches in the stage the target is actually in.**
 ## E. Audit table ACL surface (`evidence_outbox_audit`)
 
 *Stage note: `AUD-01`–`AUD-10` are `N/A` in the `pre` stage (019-created);
-tick only in `post`.*
+tick only in `post`/`guarded`.*
 
 - [ ] `AUD-01` — owner = `ponte_owner`.
 - [ ] `AUD-02` — zero table-level privileges (SELECT/INSERT/UPDATE/DELETE/
@@ -252,15 +262,16 @@ tick only in `post`.*
       `tgtype=19`, `'O'`, linked to `enforce_evidence_outbox_transition()`.
 - [ ] `TRG-05` — stage-aware approved set: `pre` → only the `TRG-03`/
       `TRG-04` triggers on the outbox (a 019 trigger present is a stage
-      conflict); `post` → additionally the two 019 triggers; no other
-      non-internal triggers on either table (internal RI triggers excluded).
+      conflict); `post`/`guarded` → additionally the two 019 triggers; no
+      other non-internal triggers on either table (internal RI triggers
+      excluded).
 
 ## J. Functions
 
 *Stage note: `FN-01`, `FN-02`, `FN-04`, `FN-05`, `FN-06`, `FN-07` are
-`N/A` in the `pre` stage (019-created); tick only in `post`. `FN-03` and
-`FN-08` are strict in both stages (`FN-03`'s pre-stage expectation is the
-two pre-019 trigger functions VOLATILE).*
+`N/A` in the `pre` stage (019-created); tick only in `post`/`guarded`.
+`FN-03` and `FN-08` are strict in every stage (`FN-03`'s pre-stage
+expectation is the two pre-019 trigger functions VOLATILE).*
 
 - [ ] `FN-01` — audit trio exists; each owned by `ponte_owner`;
       `prosecdef = false` (SECURITY INVOKER):
@@ -275,9 +286,9 @@ two pre-019 trigger functions VOLATILE).*
         `enforce_evidence_outbox_transition()`:
         `search_path=pg_catalog, public, pg_temp` only.
 - [ ] `FN-03` — stage-aware: `pre` → `touch_updated_at()` +
-      `enforce_evidence_outbox_transition()` VOLATILE (`v`); `post` → digest
-      `provolatile = 'i'` (IMMUTABLE) and all four trigger functions
-      `provolatile = 'v'` (VOLATILE).
+      `enforce_evidence_outbox_transition()` VOLATILE (`v`); `post`/`guarded`
+      → digest `provolatile = 'i'` (IMMUTABLE) and all four trigger
+      functions `provolatile = 'v'` (VOLATILE).
 - [ ] `FN-04` — guard source contains `pg_trigger_depth()`,
       `ponte_app_login`, `ponte_owner`.
 - [ ] `FN-05` — digest EXECUTE ACL: exactly4 entries =
@@ -314,14 +325,37 @@ two pre-019 trigger functions VOLATILE).*
 - [ ] `BOOT-05` — cluster session defaults for `bytea_output`, `DateStyle`,
       `TimeZone` recorded (function pins in `FN-02` are authoritative).
 
-## M. Roll-up
+## M. Outbox value guards (migration 020)
+
+*Each `VAL-*` row verifies the COMPLETE stored predicate by whole-definition
+equality against the intended check — not by fragment containment — so a
+tautology such as `… OR true` that still contains every expected fragment
+(enforcing nothing) is a `MISMATCH`, not an `OK`.*
+
+- [ ] `VAL-01` *(pre/post: `N/A`)* — stage `guarded`: CHECK
+      `evidence_outbox_confirmed_block_number_not_nan_check` exists on
+      `evidence_outbox`, its catalogue definition equals exactly
+      `CHECK (((confirmed_block_number IS NULL) OR (confirmed_block_number <>
+      'NaN'::numeric)))`, `convalidated = true`.
+- [ ] `VAL-02` *(pre/post: `N/A`)* — stage `guarded`: CHECK
+      `evidence_outbox_confirmed_at_finite_check`, its catalogue definition
+      equals exactly `CHECK (((confirmed_at IS NULL) OR
+      isfinite(confirmed_at)))`, `convalidated = true`.
+- [ ] `VAL-03` *(pre/post: `N/A`)* — stage `guarded`: CHECK
+      `evidence_outbox_last_failure_at_finite_check`, its catalogue
+      definition equals exactly `CHECK (((last_failure_at IS NULL) OR
+      isfinite(last_failure_at)))`, `convalidated = true`.
+
+## N. Roll-up
 
 - [ ] `SUMMARY` — stage `post` healthy: `OK` with `0 blocking / 0 total
-      mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)` (or `61 OK, 12 INFO`
-      when `MEM-05` reports the documented Aiven row); stage `pre` on a
-      genuine pre-019 database: `OK` with `0 blocking / 0 total mismatches
-      of 73 checks (40 OK, 10 INFO, 23 N/A)`. Every `INFO` row reviewed and
-      recorded; `N/A` rows exempt by stage, not waived; any blocking
-      `LEDGER-02`/`ABS-*` row resolved before sign-off.
+      mismatches of 76 checks (62 OK, 11 INFO, 3 N/A)` (or `61 OK, 12 INFO,
+      3 N/A` when `MEM-05` reports the documented Aiven row); stage
+      `guarded` healthy: `OK` with `0 blocking / 0 total mismatches of 76
+      checks (65 OK, 11 INFO, 0 N/A)`; stage `pre` on a genuine pre-019
+      database: `OK` with `0 blocking / 0 total mismatches of 76 checks
+      (40 OK, 10 INFO, 26 N/A)`. Every `INFO` row reviewed and recorded;
+      `N/A` rows exempt by stage, not waived; any blocking
+      `LEDGER-02`/`ABS-*`/`VAL-*` row resolved before sign-off.
 - [ ] Gaps in `UNVERIFIED_ASSUMPTIONS.md` reviewed and closed (or waived in
       writing) before final sign-off.

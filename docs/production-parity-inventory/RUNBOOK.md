@@ -53,13 +53,14 @@ neither does `inventory.sql` (enforced by the validation test).
 
 **Select the stage first — it is explicit and never inferred.** The script
 refuses to run unless the session GUC `ponte.inventory_stage` is set to
-`pre` (target has migrations 001–018 applied, **not** 019) or `post`
-(target has migration 019 applied):
+`pre` (target has migrations 001–018 applied, **not** 019), `post`
+(target has migration 019 applied, **not** 020), or `guarded` (target has
+migrations 001–020 applied):
 
 - unset → the run aborts with
   `ERROR: unrecognized configuration parameter "ponte.inventory_stage"`;
 - any other value → the run aborts with an error naming the allowed values
-  (`… ponte.inventory_stage must be 'pre' or 'post'`).
+  (`… ponte.inventory_stage must be 'pre', 'post' or 'guarded'`).
 
 `LEDGER-01` (first row) then reports the selected stage together with the
 applied ledger as read from `schema_migrations`; `LEDGER-02` makes the
@@ -80,7 +81,8 @@ PGOPTIONS="-c ponte.inventory_stage=post" \
 ```
 
 Interactively: `SET ponte.inventory_stage='post'; \i inventory.sql`
-(`'pre'` for a pre-019 target). `-X` disables `.psqlrc`.
+(`'pre'` for a pre-019 target, `'guarded'` for a 001–020 target). `-X`
+disables `.psqlrc`.
 
 Equivalent with any driver: set the GUC on the session, then send the file's
 contents as a single multi-statement query (the script is one transaction:
@@ -109,7 +111,7 @@ One row per check plus a final `SUMMARY` row:
 
 | Column | Meaning |
 | --- | --- |
-| `status` | `OK` (matches), `MISMATCH` (does not match), `INFO` (reported, environment-dependent), `N/A` (the stage exempts this check: its objects are created by migration 019 and do not exist before it) |
+| `status` | `OK` (matches), `MISMATCH` (does not match), `INFO` (reported, environment-dependent), `N/A` (the stage exempts this check: its objects are created by migration 019 or 020 and do not exist before that stage) |
 | `blocking` | `BLOCKS` (must be `OK` before merging PR #61), `-` (informational or N/A; never blocks) |
 | `expected` | the derived expectation (short form; full derivation below and in `EXPECTED_STATE.md`) |
 | `actual` | what the catalogue says now (diagnostic: mismatch rows name the drifting object) |
@@ -124,8 +126,11 @@ One row per check plus a final `SUMMARY` row:
   incapable of writing) or explicitly waived with written justification.
 - `N/A` rows never block and never count as mismatches: in the `pre` stage
   the migration-019 objects do not exist yet, so their checks are stage-
-  exempt (the row still prints its computed `actual` for context). In the
-  `post` stage the same checks are strict and blocking.
+  exempt (the row still prints its computed `actual` for context), and the
+  migration-020 value guards (`VAL-01`–`VAL-03`) are exempt in `pre` and
+  `post`. In every stage where the creating migration has applied, the
+  checks are strict and blocking: 019's checks in `post` and `guarded`,
+  the `VAL-*` checks in `guarded`.
 - A stage/ledger disagreement (`LEDGER-02`, `MIG-01`/`MIG-02` blocking, an
   `ABS-01`–`ABS-03` orphan, or `TRG-05` flagging a 019 trigger in the `pre`
   stage) means the stage was selected wrong, the ledger is incomplete, or
@@ -139,25 +144,29 @@ One row per check plus a final `SUMMARY` row:
   (selected stage and ledger, superusers present, database name,
   scratch-CREATE state, default-ACL row, GUC settings).
 
-Expected healthy output (**74 rows** = **73 checks** + `SUMMARY`), pinned by
+Expected healthy output (**77 rows** = **76 checks** + `SUMMARY`), pinned by
 executions against the local reference database and its disposable copies:
 
 - **stage `post`, healthy** (the CI-validated state):
-  `0 blocking / 0 total mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)` —
-  `SUMMARY = OK`, zero mismatches of any kind. With the documented Aiven
-  control-plane row, `MEM-05` reports `INFO` instead of `OK`
-  (`61 OK, 12 INFO, 0 N/A`).
+  `0 blocking / 0 total mismatches of 76 checks (62 OK, 11 INFO, 3 N/A)` —
+  `SUMMARY = OK`, zero mismatches of any kind; the three `N/A` rows are the
+  migration-020 value guards (020 is absent from this profile). With the
+  documented Aiven control-plane row, `MEM-05` reports `INFO` instead of
+  `OK` (`61 OK, 12 INFO, 3 N/A`).
+- **stage `guarded`, healthy** (001–020 applied): `0 blocking / 0 total
+  mismatches of 76 checks (65 OK, 11 INFO, 0 N/A)`, `SUMMARY = OK`.
 - **stage `pre` against a post-019 database** (what the validation test
   asserts — the conflict path): mismatches exactly
   `{LEDGER-02, MIG-01, MIG-02, ABS-01, ABS-02, ABS-03, TRG-05}` →
-  `7 blocking / 7 total mismatches of 73 checks (33 OK, 10 INFO, 23 N/A)`,
+  `7 blocking / 7 total mismatches of 76 checks (33 OK, 10 INFO, 26 N/A)`,
   `SUMMARY = MISMATCH`. This run is *expected* to conflict; it demonstrates
-  that the23 audit checks report `N/A` instead of false mismatches while the
-  ledger/orphan checks block on the 019 state.
+  that the26 stage-exempt checks (23 audit + 3 value-guard) report `N/A`
+  instead of false mismatches while the ledger/orphan checks block on the
+  019 state.
 - **stage `pre` against a genuine pre-019 database** (executed on an
   isolated disposable copy with migration 019's objects reverted — 019 is
   purely additive, so this is the true pre-019 state): all rows clean →
-  `0 blocking / 0 total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)`,
+  `0 blocking / 0 total mismatches of 76 checks (40 OK, 10 INFO, 26 N/A)`,
   `SUMMARY = OK`.
 
 ##4. Validation method
@@ -168,28 +177,31 @@ node --import tsx --test tests-backend/production-parity-inventory.test.ts
 
 (Or simply `npm run test:backend` — the file is auto-discovered.)
 
-The test (22 tests):
+The test (30 tests):
 
 1. **Structure, no database needed**: `BEGIN` first, `COMMIT` last, exactly
    one `SET TRANSACTION READ ONLY`, statement timeout present, every
    statement head allow-listed (`BEGIN/SET/SELECT/WITH/COMMIT`), only the
    permitted `SET` forms, no mutation vocabulary after comment/string
    stripping, no `SET ROLE`, no URLs/passwords anywhere, the stage GUC
-   validated without any default (an unset stage must abort), the exact 73
-   check ids pinned in source order, and the expected migration sequence
-   pinned in source (editing either requires a deliberate test update).
+   validated without any default (an unset stage must abort), the exact 76
+   check ids pinned in source order, and the three stage migration lists
+   compared with exact equality against the `migrations/*.sql` directory
+   (editing either requires a deliberate test update).
 2. **`stage=post` execution** (when `PONTE_TEST_ADMIN_DATABASE_URL` is set —
    always in CI and in the provisioned dev environment): runs the script,
-   asserts the exact 74-row report, the exact `INFO` set (11 ids incl.
-   `LEDGER-01`), zero `N/A`, zero mismatches, 62 `OK` checks, the exact
-   `LEDGER-01`/`LEDGER-02` actual strings, and `SUMMARY = OK` with
-   `0 blocking / 0 total mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)`.
+   asserts the exact 77-row report, the exact `INFO` set (11 ids incl.
+   `LEDGER-01`), the exact `N/A` set (`VAL-01`–`VAL-03`), zero mismatches,
+   62 `OK` checks, the exact `LEDGER-01`/`LEDGER-02` actual strings, and
+   `SUMMARY = OK` with `0 blocking / 0 total mismatches of 76 checks (62 OK,
+   11 INFO, 3 N/A)`.
 3. **`stage=pre` execution** against the same post-019 database: asserts the
    mismatches are exactly `{LEDGER-02, MIG-01, MIG-02, ABS-01, ABS-02,
-   ABS-03, TRG-05}` (all `BLOCKS`), the `N/A` set is exactly the 23
-   migration-019 checks (blocking `-`), the exact `INFO` set (10 ids),
-   33 `OK` checks, and `SUMMARY = MISMATCH` with
-   `7 blocking / 7 total mismatches of 73 checks (33 OK, 10 INFO, 23 N/A)`.
+   ABS-03, TRG-05}` (all `BLOCKS`), the `N/A` set is exactly the 26
+   stage-exempt checks — the 23 migration-019 checks plus `VAL-01`–`VAL-03`
+   (blocking `-`) — the exact `INFO` set (10 ids), 33 `OK` checks, and
+   `SUMMARY = MISMATCH` with `7 blocking / 7 total mismatches of 76 checks
+   (33 OK, 10 INFO, 26 N/A)`.
 4. **Stage refusals**: without the GUC the run rejects with
    `unrecognized configuration parameter "ponte.inventory_stage"`; with
    `ponte.inventory_stage='auto'` it rejects with the allowed-values error.
@@ -208,7 +220,7 @@ The test (22 tests):
    `{ABS-01, ABS-02, ABS-03, TRG-05}` blocking, ledger/MIG rows still `OK`.
 7. **Genuine healthy pre-019 profile**: disposable copy with migration
    019's objects reverted → `SUMMARY = OK` with
-   `0 blocking / 0 total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)`.
+   `0 blocking / 0 total mismatches of 76 checks (40 OK, 10 INFO, 26 N/A)`.
 8. **Shape-defect fixtures** (each on a disposable copy, stage `post`):
    dropping the `id` identity (`DROP IDENTITY`) → `{ABS-01, SEQ-01, SEQ-02,
    SEQ-03}` blocking with `SEQ-02` = `attidentity=<empty>`; severing only
@@ -227,11 +239,27 @@ The test (22 tests):
    (`WHERE operation = 'INSERT'`) → exactly `IDX-01` =
    `… is partial (indpred present)` — each with the exact pinned
    `SUMMARY` string.
+9. **Guarded-stage suite** (disposable copies): a clean 001–020 profile →
+   `SUMMARY = OK` with `0 blocking / 0 total mismatches of 76 checks
+   (65 OK, 11 INFO, 0 N/A)` and `LEDGER-02` =
+   `complete: 20 entries, stage=guarded`; the same profile at stage `post`
+   → exactly `LEDGER-02` = `unexpected: 020_evidence_outbox_value_guards`
+   blocking (the `VAL-*` rows stay `N/A`); three single-drift fixtures —
+   dropped `VAL-01`, `NOT VALID` `VAL-02`, semantically weakened `VAL-03` —
+   each → exactly that one `VAL-*` row `MISMATCH`/`BLOCKS` with `SUMMARY` =
+   `1 blocking / 1 total mismatches of 76 checks (64 OK, 11 INFO, 0 N/A)`;
+   and three tautological-predicate fixtures — each guard replaced by
+   `… OR true`, a definition that still contains every expected fragment
+   yet enforces nothing — each → exactly that one `VAL-*` row
+   `MISMATCH`/`BLOCKS` with the same `SUMMARY` pin (whole-definition
+   predicate equality rejects what fragment containment would accept).
 
 This is the same database state migration 019 and Phase 2 verify, so a green
 test demonstrates the script both executes and correctly recognises the
-approved state in the post stage, the stage-exempt profile in pre, the
-authoritative-ledger conditions, and orphan detection.
+approved state in the post and guarded stages, the stage-exempt profile in
+pre, the authoritative-ledger conditions, orphan detection, and the
+value-guard drift fixtures (including tautological predicates that contain
+the expected fragments but enforce nothing).
 
 ---
 
@@ -243,25 +271,27 @@ ponte_dek_rewrap, ponte_migrator, ponte_owner, ponte_rewrap_operator,
 ponte_routing_lock`. All queries are in `inventory.sql` under the stated
 check id; “query” below names the catalogue mechanism.
 
-**Stage-exempt checks (status `N/A` in stage `pre`, strict in stage `post`)**
-— the 23 checks over objects created by migration 019: `AUD-01`–`AUD-10`,
-`IDX-01`, `PK-01`, `SEQ-01`, `SEQ-02`, `SEQ-03`, `TRG-01`, `TRG-02`,
-`FN-01`, `FN-02`, `FN-04`–`FN-07`. Their rows below
-describe the post-stage expectation; in the pre stage they print
-`blocking = -` and their computed `actual` (e.g. `<audit table missing>` on a
-genuine pre-019 target) without ever blocking. Everything else is strict in
-both stages.
+**Stage-exempt checks (status `N/A` in the stage where their creating
+migration is absent, strict otherwise)** — 26 checks: the 23 over objects
+created by migration 019 (`AUD-01`–`AUD-10`, `IDX-01`, `PK-01`, `SEQ-01`,
+`SEQ-02`, `SEQ-03`, `TRG-01`, `TRG-02`, `FN-01`, `FN-02`, `FN-04`–`FN-07`,
+`N/A` in `pre`) plus `VAL-01`–`VAL-03` over objects created by migration
+020 (`N/A` in `pre` and `post`, strict in `guarded`). Their rows below
+describe the expectation in the stage where they are strict; in an exempt
+stage they print `blocking = -` and their computed `actual` (e.g.
+`<audit table missing>` on a genuine pre-019 target) without ever blocking.
+Everything else is strict in every stage.
 
 | # | ID | Expected value | Query (essence) | A mismatch means | Blocks PR #61? |
 | --- | --- | --- | --- | --- | --- |
-| 0 | `LEDGER-01` | *(INFO)* explicit `stage=pre|post` plus `schema_migrations` facts: `applied` count, `latest` name, `019=applied|absent`; an invalid stage value raises here with the allowed values | `current_setting('ponte.inventory_stage')` + ledger read (dynamic, so a missing ledger degrades to a row instead of a query error) | n/a — the stage/ledger *disagreement* blocks via `MIG-01`/`MIG-02`, ledger completeness via `LEDGER-02` | No |
-| 0b | `LEDGER-02` | `schema_migrations` contains **exactly** the expected migration sequence for the stage: `pre` = `001_foundation … 018_anchor_confirmation_boundary` (019 absent), `post` = `…019_evidence_outbox_audit` — no missing, duplicate, unexpected or later entries; `<ledger missing>` when the table does not exist | ledger name set compared against the sequence pinned from `migrations/*.sql` (dynamic read) | The ledger cannot establish the selected stage: missing ledger (`<ledger missing>`), missing row (`missing: …`), sequence gap (same), duplicate (`duplicate: …`), or an unfamiliar/later migration (`unexpected: …`) — any of these **blocks**; an unknown future migration keeps blocking until this script's expected list is updated alongside the new file | **Yes** |
+| 0 | `LEDGER-01` | *(INFO)* explicit `stage=pre|post|guarded` plus `schema_migrations` facts: `applied` count, `latest` name, `019=`/`020=applied|absent`; an invalid stage value raises here with the allowed values | `current_setting('ponte.inventory_stage')` + ledger read (dynamic, so a missing ledger degrades to a row instead of a query error) | n/a — the stage/ledger *disagreement* blocks via `MIG-01`/`MIG-02`, ledger completeness via `LEDGER-02` | No |
+| 0b | `LEDGER-02` | `schema_migrations` contains **exactly** the expected migration sequence for the stage: `pre` = `001_foundation … 018_anchor_confirmation_boundary` (019 absent), `post` = `…019_evidence_outbox_audit` (020 absent), `guarded` = `…020_evidence_outbox_value_guards` — no missing, duplicate, unexpected or later entries; `<ledger missing>` when the table does not exist | ledger name set compared against the sequence pinned from `migrations/*.sql` (dynamic read) | The ledger cannot establish the selected stage: missing ledger (`<ledger missing>`), missing row (`missing: …`), sequence gap (same), duplicate (`duplicate: …`), or an unfamiliar/later migration (`unexpected: …`) — any of these **blocks**; an unknown future migration keeps blocking until this script's expected list is updated alongside the new file | **Yes** |
 | 1 | `PG-01` | `server_version_num >= 160000` | `current_setting('server_version_num')` | Target runs PostgreSQL < 16, which Phase 1 refuses outright (`PostgreSQL 16+ required`) and CI does not test | **Yes** |
-| 2 | `MIG-01` | stage-aware: `pre` → `schema_migrations` must **not** contain `019_evidence_outbox_audit` (`absent`); `post` → exactly one such row (`present`) | row lookup in `schema_migrations` vs the selected stage | Stage selected wrong, or 019 applied partially — the stage/ledger disagree | **Yes** |
-| 3 | `MIG-02` | stage-aware: `pre` → relation `evidence_outbox_audit` must **not** exist; `post` → exists (owner shown) | `to_regclass('evidence_outbox_audit')` vs the selected stage | Audit surface present before its stage, or missing after it (dropped/recreated elsewhere) | **Yes** |
-| 3a | `ABS-01` | stage-aware: `pre` → identity sequence `evidence_outbox_audit_id_seq` must **not** exist; `post` → must exist | `pg_class` (`relkind='S'`) in schema `public` | An orphaned 019 sequence in `pre` (partial/aborted 019 or manual residue); a missing sequence in `post` breaks audit INSERT identities | **Yes** |
-| 3b | `ABS-02` | stage-aware: `pre` → none of `ponte_evidence_outbox_digest`, `audit_outbox_row`, `enforce_evidence_outbox_audit_insert` may exist in `public` (any signature); `post` → all three exact signatures exist | `pg_proc` name scan + `to_regprocedure` per signature | Orphaned 019 functions outlive a dropped audit table — in `pre` they are residue; in `post` a missing function breaks capture/digest/guard (`FN-01`/`FN-05`/`FN-06` assess correctness, this assesses presence) | **Yes** |
-| 3c | `ABS-03` | stage-aware: `pre` → neither `audit_outbox_row` nor `enforce_evidence_outbox_audit_insert` trigger may exist on any table in `public`; `post` → both exist | `pg_trigger` name scan joined to `public` relations | `audit_outbox_row` hangs on the pre-existing outbox and can outlive any partial 019 state — orphaned in `pre`; missing in `post` stops capture or the insert guard | **Yes** |
+| 2 | `MIG-01` | stage-aware: `pre` → `schema_migrations` must **not** contain `019_evidence_outbox_audit` (`absent`); `post`/`guarded` → exactly one such row (`present`) | row lookup in `schema_migrations` vs the selected stage | Stage selected wrong, or 019 applied partially — the stage/ledger disagree | **Yes** |
+| 3 | `MIG-02` | stage-aware: `pre` → relation `evidence_outbox_audit` must **not** exist; `post`/`guarded` → exists (owner shown) | `to_regclass('evidence_outbox_audit')` vs the selected stage | Audit surface present before its stage, or missing after it (dropped/recreated elsewhere) | **Yes** |
+| 3a | `ABS-01` | stage-aware: `pre` → identity sequence `evidence_outbox_audit_id_seq` must **not** exist; `post`/`guarded` → must exist | `pg_class` (`relkind='S'`) in schema `public` | An orphaned 019 sequence in `pre` (partial/aborted 019 or manual residue); a missing sequence in `post`/`guarded` breaks audit INSERT identities | **Yes** |
+| 3b | `ABS-02` | stage-aware: `pre` → none of `ponte_evidence_outbox_digest`, `audit_outbox_row`, `enforce_evidence_outbox_audit_insert` may exist in `public` (any signature); `post`/`guarded` → all three exact signatures exist | `pg_proc` name scan + `to_regprocedure` per signature | Orphaned 019 functions outlive a dropped audit table — in `pre` they are residue; in `post`/`guarded` a missing function breaks capture/digest/guard (`FN-01`/`FN-05`/`FN-06` assess correctness, this assesses presence) | **Yes** |
+| 3c | `ABS-03` | stage-aware: `pre` → neither `audit_outbox_row` nor `enforce_evidence_outbox_audit_insert` trigger may exist on any table in `public`; `post`/`guarded` → both exist | `pg_trigger` name scan joined to `public` relations | `audit_outbox_row` hangs on the pre-existing outbox and can outlive any partial 019 state — orphaned in `pre`; missing in `post`/`guarded` stops capture or the insert guard | **Yes** |
 | 4 | `ROLE-01` | all managed11 roles exist | `pg_roles` name set equality | Missing role breaks Phase 1 fail-closed checks and every named-privilege check | **Yes** |
 | 5 | `ROLE-02` | zero managed11 roles with `rolsuper/rolcreatedb/rolcreaterole/rolreplication/rolbypassrls` | `pg_roles` attribute scan | A managed role gained a dangerous attribute — privilege widening | **Yes** |
 | 6 | `ROLE-03` | LOGIN set = `ponte_anchor_confirmer, ponte_anchor_operator, ponte_app_login, ponte_migrator, ponte_rewrap_operator`; other six NOLOGIN | `pg_roles.rolcanlogin` | An owner-group role became a login (or a login lost login) — identity boundary broken | **Yes** |
@@ -298,11 +328,11 @@ both stages.
 | 37 | `OUT-07` | TRUNCATE denied on the outbox for the ten non-owner identities (3 runtime writers + 7 untrusted); **the table-level `relacl` holds no grantee other than `ponte_owner` (inherent-equivalent) and `ponte_anchor_transition`, and the transition entry is exactly `SELECT` non-grantable** (the sole table-level grant in the provisioning matrix) | `has_table_privilege(…,'TRUNCATE')` loop + `aclexplode(relacl)` grantee/shape assertions | TRUNCATE does not fire the row capture trigger; any other relacl row is an unapproved blanket projection (e.g. a table SELECT on a role that must be column-scoped) that the per-role effective checks cannot all see | **Yes** |
 | 38 | `OUT-08` | zero PUBLIC table-level or column-level entries on the outbox, **and the complete column-ACL grantee set limited to `ponte_app`, `ponte_anchor_transition`, `ponte_anchor_operator`, `ponte_anchor_confirm` (plus `ponte_owner`, inherent)** | `aclexplode` grantee = 0 over relacl + attacl, plus an anti-join of column grantees against the five allowed roles | PUBLIC can touch submission state; a fifth column grantee is a write/read surface outside the grant matrix | **Yes** |
 | 39 | `OUT-09` | *(INFO)* raw `relacl` + full column-ACL inventory of the outbox | `relacl::text` + `aclexplode(attacl)` listing | n/a — owner table-rights encoding is version-dependent (MAINTAIN bit) and never asserted literally | No |
-| 39a | `IDX-01` | stage-aware: `pre` → N/A; `post` → index `evidence_outbox_audit_evidence_id_idx` on `evidence_outbox_audit(evidence_id)`: exists, `indisvalid`, key exactly `evidence_id` (`indnkeyatts=1`, `indkey[0]` = the column's attnum), `indnatts=1` (no INCLUDE), `indpred IS NULL` (not partial), `indexprs IS NULL` (not expression-based), method `btree` | `pg_class`/`pg_index`/`pg_am` joins over `to_regclass` | The evidence_id lookup path is missing, invalid, misaligned, INCLUDE-carrying, partial, expression-based or on another method — it is not the plain B-tree index migration 019 declares, and by-audited-row access breaks or degrades while every other row reports OK | **Yes** |
-| 39b | `PK-01` | stage-aware: `pre` → N/A; `post` → primary-key constraint `evidence_outbox_audit_pkey` on `(id)`: constraint exists, its backing index exists, `indisvalid`, key exactly `id` | `pg_constraint` (`contype='p'`) + `pg_index` on `conindid` | Audit id uniqueness/addressability is gone (or the backing index is invalid/misaligned) while every other row still reports OK | **Yes** |
+| 39a | `IDX-01` | stage-aware: `pre` → N/A; `post`/`guarded` → index `evidence_outbox_audit_evidence_id_idx` on `evidence_outbox_audit(evidence_id)`: exists, `indisvalid`, key exactly `evidence_id` (`indnkeyatts=1`, `indkey[0]` = the column's attnum), `indnatts=1` (no INCLUDE), `indpred IS NULL` (not partial), `indexprs IS NULL` (not expression-based), method `btree` | `pg_class`/`pg_index`/`pg_am` joins over `to_regclass` | The evidence_id lookup path is missing, invalid, misaligned, INCLUDE-carrying, partial, expression-based or on another method — it is not the plain B-tree index migration 019 declares, and by-audited-row access breaks or degrades while every other row reports OK | **Yes** |
+| 39b | `PK-01` | stage-aware: `pre` → N/A; `post`/`guarded` → primary-key constraint `evidence_outbox_audit_pkey` on `(id)`: constraint exists, its backing index exists, `indisvalid`, key exactly `id` | `pg_constraint` (`contype='p'`) + `pg_index` on `conindid` | Audit id uniqueness/addressability is gone (or the backing index is invalid/misaligned) while every other row still reports OK | **Yes** |
 | 40 | `SEQ-01` | `evidence_outbox_audit_id_seq` exists, owned by `ponte_owner`, zero ACL entries for any other grantee | `pg_class` + `aclexplode(relacl)` | An unapproved sequence grant (no identity needs one — the identity default runs under the table INSERT) | **Yes** |
-| 40a | `SEQ-02` | stage-aware: `pre` → N/A; `post` → `pg_attribute.attidentity` of `evidence_outbox_audit.id` = `'a'` (GENERATED ALWAYS AS IDENTITY) | `pg_attribute` on the `id` column | The column is an ordinary bigint — inserts could supply id by hand and audit rows stop drawing from the sequence | **Yes** |
-| 40b | `SEQ-03` | stage-aware: `pre` → N/A; `post` → a `pg_depend` row links `evidence_outbox_audit_id_seq` to `evidence_outbox_audit.id` (`classid`/`refclassid` `pg_class`, `refobjsubid` = id's attnum, `deptype = 'i'` exactly — `'a'` is rejected) — the relationship itself, not the name | `pg_depend` join between sequence and column | A detached sequence keeping name and owner, or a dependency downgraded to another `deptype`, would pass looser checks while PostgreSQL no longer treats the sequence as the column's identity sequence | **Yes** |
+| 40a | `SEQ-02` | stage-aware: `pre` → N/A; `post`/`guarded` → `pg_attribute.attidentity` of `evidence_outbox_audit.id` = `'a'` (GENERATED ALWAYS AS IDENTITY) | `pg_attribute` on the `id` column | The column is an ordinary bigint — inserts could supply id by hand and audit rows stop drawing from the sequence | **Yes** |
+| 40b | `SEQ-03` | stage-aware: `pre` → N/A; `post`/`guarded` → a `pg_depend` row links `evidence_outbox_audit_id_seq` to `evidence_outbox_audit.id` (`classid`/`refclassid` `pg_class`, `refobjsubid` = id's attnum, `deptype = 'i'` exactly — `'a'` is rejected) — the relationship itself, not the name | `pg_depend` join between sequence and column | A detached sequence keeping name and owner, or a dependency downgraded to another `deptype`, would pass looser checks while PostgreSQL no longer treats the sequence as the column's identity sequence | **Yes** |
 | 41 | `DIR-01` | `ponte_app_login` holds zero table/sequence-level ACL rows on **any** relation in `public` | `aclexplode(relacl)` grantee = login | A direct relacl row bypassed the group projection and the drift revokes | **Yes** |
 | 42 | `DIR-02` | `ponte_app_login` holds zero direct function ACL rows in `public` | `aclexplode(proacl)` grantee = login | A direct function grant on the login is reported drift (the digest grant goes to the group) | **Yes** |
 | 43 | `CONF-01` | `ponte_anchor_confirm`: zero table-level rows anywhere in `public`; zero column rows outside `evidence_outbox` / `route_decision_evidence` / `evidence_outbox_audit` | two `aclexplode` counts with relation filter | The confirmation function owner escaped its column-scoped boundary (Phase 2 (H)) | **Yes** |
@@ -311,10 +341,10 @@ both stages.
 | 46 | `TRG-02` | `evidence_outbox_audit.enforce_evidence_outbox_audit_insert`: exists once, `tgtype=7` (BEFORE ROW INSERT), `'O'`, linked exactly | `pg_trigger` + `to_regprocedure` identity | The D3 depth-plus-identity guard is gone — the column INSERT grant becomes a direct-write surface | **Yes** |
 | 47 | `TRG-03` | `evidence_outbox.evidence_outbox_updated`: exists once, `tgtype=19` (BEFORE ROW UPDATE), `'O'`, linked to `touch_updated_at()` | `pg_trigger` + `to_regprocedure` identity | `updated_at` stops tracking (003's trigger) — stale states in audit rows | **Yes** |
 | 48 | `TRG-04` | `evidence_outbox.enforce_evidence_outbox_transition`: exists once, `tgtype=19`, `'O'`, linked to `enforce_evidence_outbox_transition()` | `pg_trigger` + `to_regprocedure` identity | The 017 lifecycle guard is gone — forbidden artifact/state transitions possible | **Yes** |
-| 49 | `TRG-05` | stage-aware approved set: `pre` = `evidence_outbox_updated` + `enforce_evidence_outbox_transition` (003/017); `post` additionally = `audit_outbox_row` + `enforce_evidence_outbox_audit_insert` (019) — no other non-internal triggers on the two tables | `pg_trigger` name anti-join against the stage-approved array (RI/internal excluded) | An unreviewed trigger path can rewrite audit behaviour; a 019 trigger present in the `pre` stage is itself a stage conflict | **Yes** |
+| 49 | `TRG-05` | stage-aware approved set: `pre` = `evidence_outbox_updated` + `enforce_evidence_outbox_transition` (003/017); `post`/`guarded` additionally = `audit_outbox_row` + `enforce_evidence_outbox_audit_insert` (019) — no other non-internal triggers on the two tables | `pg_trigger` name anti-join against the stage-approved array (RI/internal excluded) | An unreviewed trigger path can rewrite audit behaviour; a 019 trigger present in the `pre` stage is itself a stage conflict | **Yes** |
 | 50 | `FN-01` | the audit trio exists, each owned by `ponte_owner` and SECURITY INVOKER | `pg_proc` owner + `prosecdef` | Owner/mode drift breaks invoker-mode provenance and owner-elevated verification | **Yes** |
 | 51 | `FN-02` | pinned proconfig: capture = `search_path=pg_catalog, public, pg_temp` + `DateStyle=ISO, MDY` + `TimeZone=UTC` + `bytea_output=hex` (exact order); digest, audit guard, transition guard = `search_path=pg_catalog, public, pg_temp` only | `pg_proc.proconfig` array equality | Capture bytes become GUC-dependent (D4 digest drift) or a search_path hijack opens | **Yes** |
-| 52 | `FN-03` | stage-aware: `pre` → `touch_updated_at` + `enforce_evidence_outbox_transition` VOLATILE (`v`) (the 019 trio is N/A); `post` → digest IMMUTABLE (`i`) and all four trigger functions VOLATILE (`v`) | `pg_proc.provolatile` | Digest caching/identity or row-image visibility breaks | **Yes** |
+| 52 | `FN-03` | stage-aware: `pre` → `touch_updated_at` + `enforce_evidence_outbox_transition` VOLATILE (`v`) (the 019 trio is N/A); `post`/`guarded` → digest IMMUTABLE (`i`) and all four trigger functions VOLATILE (`v`) | `pg_proc.provolatile` | Digest caching/identity or row-image visibility breaks | **Yes** |
 | 53 | `FN-04` | guard function source still contains `pg_trigger_depth()`, `ponte_app_login`, `ponte_owner` | `pg_get_functiondef` markers | A rewritten body silently removed a half of the D3 guard | **Yes** |
 | 54 | `FN-05` | digest EXECUTE ACL exactly four entries (`ponte_anchor_confirm, ponte_anchor_transition, ponte_app, ponte_owner`), no grant option, no PUBLIC | `aclexplode(COALESCE(proacl, acldefault))` count/set/`bool_or` | Lost grant breaks capture; extra grantee/option widens it | **Yes** |
 | 55 | `FN-06` | effective digest EXECUTE true for app, app_login, confirm, transition, owner; false for the other six untrusted identities | `has_function_privilege` per role (both directions) | A writer cannot compute digests, or an unapproved caller can | **Yes** |
@@ -327,7 +357,10 @@ both stages.
 | 62 | `BOOT-03` | *(INFO)* database owner (`datdba`) | `pg_database.datdba` | n/a — Phase 1 database steps need the admin to be owner or superuser | No |
 | 63 | `BOOT-04` | *(INFO)* database name — confirm the endpoint out of band (the script prints no host) | `current_database()` | n/a — verify you inspected the intended target | No |
 | 64 | `BOOT-05` | *(INFO)* cluster session defaults for `bytea_output`, `DateStyle`, `TimeZone` — function pins (FN-02) are authoritative | `current_setting` ×3 | n/a — context only | No |
-| — | `SUMMARY` | healthy: `0 blocking / 0 total mismatches of 73 checks (… OK, … INFO, … N/A)` → `OK`; the `N/A` count is included | aggregate over the report | Non-zero blocking count = not production-parity | **Yes** (roll-up) |
+| 65 | `VAL-01` | *(stage `pre`/`post`: `N/A`)* — stage `guarded`: `evidence_outbox_confirmed_block_number_not_nan_check` on `evidence_outbox` = `CHECK (((confirmed_block_number IS NULL) OR (confirmed_block_number <> 'NaN'::numeric)))` — the COMPLETE catalogue predicate compared by exact equality (a tautology such as `… OR true` that still contains the expected fragments mismatches), `convalidated = true` | `pg_constraint` by name + exact `pg_get_constraintdef` equality over the complete predicate | NaN would enter the digest's numeric input domain (fail-closed lockout upstream) | **Yes** (in `guarded`) |
+| 65 | `VAL-02` | *(stage `pre`/`post`: `N/A`)* — stage `guarded`: `evidence_outbox_confirmed_at_finite_check` = `CHECK (((confirmed_at IS NULL) OR isfinite(confirmed_at)))` — the COMPLETE catalogue predicate compared by exact equality (a tautology such as `… OR true` that still contains the expected fragments mismatches), `convalidated = true` | `pg_constraint` by name + exact `pg_get_constraintdef` equality over the complete predicate | Infinite `confirmed_at` falls outside the canonical input domain | **Yes** (in `guarded`) |
+| 65 | `VAL-03` | *(stage `pre`/`post`: `N/A`)* — stage `guarded`: `evidence_outbox_last_failure_at_finite_check` = `CHECK (((last_failure_at IS NULL) OR isfinite(last_failure_at)))` — the COMPLETE catalogue predicate compared by exact equality (a tautology such as `… OR true` that still contains the expected fragments mismatches), `convalidated = true` | `pg_constraint` by name + exact `pg_get_constraintdef` equality over the complete predicate | Infinite `last_failure_at` falls outside the canonical input domain | **Yes** (in `guarded`) |
+| — | `SUMMARY` | healthy: `0 blocking / 0 total mismatches of 76 checks (… OK, … INFO, … N/A)` → `OK`; the `N/A` count is included | aggregate over the report | Non-zero blocking count = not production-parity | **Yes** (roll-up) |
 
 ##6. Notes and caveats
 
@@ -412,11 +445,12 @@ both stages.
   012_deferred_webhook_outcome, 013_adjustment_observation_identity,
   014_planned_intent_expiry, 015_webhook_provider_payment_id,
   016_adjustment_observation_ordering, 017_anchor_submission_recovery,
-  018_anchor_confirmation_boundary, 019_evidence_outbox_audit` — exactly
+  018_anchor_confirmation_boundary, 019_evidence_outbox_audit,
+  020_evidence_outbox_value_guards` — exactly
   `migrations/*.sql` sorted by filename, as `scripts/migrate.ts` applies them
   (`name` = filename minus `.sql`, `name` is `PRIMARY KEY`, so duplicates are
   a defence-in-depth condition). **An unfamiliar future migration**: a target
-  whose ledger contains an entry this list does not know (e.g. `020_…` after
+  whose ledger contains an entry this list does not know (e.g. `021_…` after
   a newer checkout ran there) is reported as `unexpected: …` and **blocks** —
   the inventory refuses to establish parity beyond the version its own
   repository checkout knows; the remedy is to update this list in the same

@@ -30,8 +30,9 @@
 --
 --   THE STAGE IS EXPLICIT AND NEVER INFERRED. Select exactly one stage
 --   before running, by setting the custom GUC `ponte.inventory_stage` to
---   'pre'  (target has migrations 001-018 applied, NOT 019) or
---   'post' (target has migration 019 applied):
+--   'pre'     (target has migrations 001-018 applied, NOT 019) or
+--   'post'    (target has migration 019 applied, NOT 020) or
+--   'guarded' (target has migrations 001-020 applied):
 --     PGOPTIONS="-c ponte.inventory_stage=post" \
 --       psql "$PONTE_INVENTORY_DATABASE_URL" -X \
 --       -f docs/production-parity-inventory/inventory.sql
@@ -52,7 +53,10 @@
 --   prerequisite that exists before 019 (roles, memberships, schema/database
 --   ACLs, the outbox and its triggers/grants, the 017/003 trigger functions)
 --   stays strictly checked in both stages. After migration 019 every audit
---   check is strict and blocking.
+--   check is strict and blocking. The three migration-020 value-guard checks
+--   (VAL-01..03) report N/A in both pre and post — the guarded migration is
+--   absent from those profiles by definition — and become strict and blocking
+--   in the guarded stage.
 --
 -- AUTOMATED VALIDATION
 --   tests-backend/production-parity-inventory.test.ts validates this file's
@@ -79,17 +83,17 @@ WITH checks AS (
   SELECT 0 AS seq, 'LEDGER-01' AS check_id, 'ledger' AS category, 'INFO' AS status,
          '-' AS blocking,
          'informational: the explicitly selected stage plus the applied migration ledger read from schema_migrations (the stage is never inferred from the ledger)' AS expected,
-         CASE WHEN current_setting('ponte.inventory_stage') NOT IN ('pre', 'post')
+         CASE WHEN current_setting('ponte.inventory_stage') NOT IN ('pre', 'post', 'guarded')
               THEN ((current_setting('ponte.inventory_stage')
-                     || ': ponte.inventory_stage must be ''pre'' or ''post''')::int)::text
+                     || ': ponte.inventory_stage must be ''pre'', ''post'' or ''guarded''')::int)::text
               WHEN to_regclass('schema_migrations') IS NULL
               THEN 'stage=' || current_setting('ponte.inventory_stage')
-                   || ', applied=<ledger missing>, latest=<ledger missing>,019=<ledger missing>'
+                   || ', applied=<ledger missing>, latest=<ledger missing>,019=<ledger missing>,020=<ledger missing>'
               ELSE 'stage=' || current_setting('ponte.inventory_stage') || ', '
                    || COALESCE((xpath('/table/row/facts/text()',
-                        query_to_xml('SELECT ''applied='' || count(*)::text || '', latest='' || COALESCE((SELECT name FROM schema_migrations ORDER BY applied_at DESC, name DESC LIMIT 1), ''<none>'') || '',019='' || CASE WHEN EXISTS (SELECT 1 FROM schema_migrations WHERE name = ''019_evidence_outbox_audit'') THEN ''applied'' ELSE ''absent'' END AS facts FROM schema_migrations',
+                        query_to_xml('SELECT ''applied='' || count(*)::text || '', latest='' || COALESCE((SELECT name FROM schema_migrations ORDER BY applied_at DESC, name DESC LIMIT 1), ''<none>'') || '',019='' || CASE WHEN EXISTS (SELECT 1 FROM schema_migrations WHERE name = ''019_evidence_outbox_audit'') THEN ''applied'' ELSE ''absent'' END || '',020='' || CASE WHEN EXISTS (SELECT 1 FROM schema_migrations WHERE name = ''020_evidence_outbox_value_guards'') THEN ''applied'' ELSE ''absent'' END AS facts FROM schema_migrations',
                                      true, false, '')))[1]::text,
-                      'applied=<ledger missing>, latest=<ledger missing>,019=<ledger missing>')
+                      'applied=<ledger missing>, latest=<ledger missing>,019=<ledger missing>,020=<ledger missing>')
          END AS actual,
          'An unset stage aborts the run; an invalid stage aborts with the allowed values in the error; MIG-01/MIG-02 block on any stage/ledger disagreement' AS detail
     FROM (SELECT 1) skip
@@ -97,7 +101,8 @@ WITH checks AS (
   UNION ALL
   -- LEDGER-02 makes the ledger authoritative: the applied set must equal the
   -- repository's expected migration sequence for the selected stage (pre =
-  -- 001-018, post = 001-019). Expected list mirrors migrations/*.sql sorted
+  -- 001-018, post = 001-019, guarded = 001-020). Expected list mirrors
+  -- migrations/*.sql sorted
   -- by filename (scripts/migrate.ts applies them in that order and records
   -- name = filename minus .sql; name is PRIMARY KEY, so duplicates are a
   -- defence-in-depth condition). An unfamiliar later migration is
@@ -106,7 +111,7 @@ WITH checks AS (
   SELECT 0 AS seq, 'LEDGER-02' AS check_id, 'ledger' AS category,
          CASE WHEN t.actual LIKE 'complete%' THEN 'OK' ELSE 'MISMATCH' END AS status,
          'BLOCKS' AS blocking,
-         'schema_migrations contains exactly the expected migration sequence for the selected stage: pre = 001_foundation … 018_anchor_confirmation_boundary (019 absent), post = 001_foundation … 019_evidence_outbox_audit — no missing, duplicate, unexpected or later entries' AS expected,
+         'schema_migrations contains exactly the expected migration sequence for the selected stage: pre = 001_foundation … 018_anchor_confirmation_boundary (019/020 absent), post = 001_foundation … 019_evidence_outbox_audit (020 absent), guarded = 001_foundation … 020_evidence_outbox_value_guards — no missing, duplicate, unexpected or later entries' AS expected,
          t.actual,
          'The ledger cannot establish the selected stage (missing ledger, missing row, sequence gap, duplicate, unknown or later migration) — such a ledger BLOCKS: resolve it, or update this script''s expected list when the repository itself gains a migration, before trusting any other row' AS detail
     FROM (SELECT CASE WHEN to_regclass('schema_migrations') IS NULL THEN '<ledger missing>'
@@ -128,9 +133,10 @@ WITH checks AS (
                                        FROM (SELECT expected_arr,
                                                     string_to_array(COALESCE((xpath('/table/row/names/text()', doc))[1]::text, ''), ',') AS actual_names,
                                                     doc
-                                               FROM (SELECT CASE WHEN current_setting('ponte.inventory_stage') = 'pre'
-                                                         THEN array_remove(string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary,019_evidence_outbox_audit', ','), '019_evidence_outbox_audit')
-                                                         ELSE string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary,019_evidence_outbox_audit', ',') END AS expected_arr,
+                                               FROM (SELECT CASE current_setting('ponte.inventory_stage')
+                                                         WHEN 'pre' THEN string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary', ',')
+                                                         WHEN 'post' THEN string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary,019_evidence_outbox_audit', ',')
+                                                         ELSE string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary,019_evidence_outbox_audit,020_evidence_outbox_value_guards', ',') END AS expected_arr,
                                                             query_to_xml('SELECT COALESCE(string_agg(name, '','' ORDER BY name), '''') AS names, COALESCE((SELECT string_agg(name || '' (x'' || c || '')'', '', '') FROM (SELECT name, count(*) AS c FROM schema_migrations GROUP BY name HAVING count(*) > 1) d), '''') AS dups FROM schema_migrations', true, false, '') AS doc) base) p)) END AS actual) t
 
   UNION ALL
@@ -149,7 +155,7 @@ WITH checks AS (
          CASE WHEN t.actual = CASE WHEN t.stage = 'pre' THEN 'absent' ELSE 'present' END
               THEN 'OK' ELSE 'MISMATCH' END,
          'BLOCKS',
-         'stage=pre: schema_migrations must NOT contain 019_evidence_outbox_audit; stage=post: exactly one such row (the stage is explicit — the ledger must agree with it, never the other way round)',
+         'stage=pre: schema_migrations must NOT contain 019_evidence_outbox_audit; stage=post or guarded: exactly one such row (the stage is explicit — the ledger must agree with it, never the other way round)',
          t.actual,
          'A stage/ledger disagreement means the stage was selected wrong or 019 was applied partially — resolve it before trusting any other row of this report'
     FROM (SELECT CASE WHEN to_regclass('schema_migrations') IS NULL THEN '<missing>'
@@ -166,7 +172,7 @@ WITH checks AS (
               THEN CASE WHEN t.actual IS NULL THEN 'OK' ELSE 'MISMATCH' END
               ELSE CASE WHEN t.actual IS NULL THEN 'MISMATCH' ELSE 'OK' END END,
          'BLOCKS',
-         'stage=pre: evidence_outbox_audit must NOT exist (migration 019 not applied); stage=post: exists (owner shown)',
+         'stage=pre: evidence_outbox_audit must NOT exist (migration 019 not applied); stage=post or guarded: exists (owner shown)',
          COALESCE(t.actual, '<absent>'),
          'The audit table is created by migration 019 — its presence must match the selected stage; post-stage every audit check below presupposes it'
     FROM (SELECT (SELECT c.relname || ' (owner ' || c.relowner::regrole::text || ')'
@@ -187,9 +193,9 @@ WITH checks AS (
               THEN CASE WHEN t.present THEN 'MISMATCH' ELSE 'OK' END
               ELSE CASE WHEN t.present THEN 'OK' ELSE 'MISMATCH' END END,
          'BLOCKS',
-         'stage=pre: identity sequence evidence_outbox_audit_id_seq must NOT exist; stage=post: must exist (created with the audit table by migration 019)',
+         'stage=pre: identity sequence evidence_outbox_audit_id_seq must NOT exist; stage=post or guarded: must exist (created with the audit table by migration 019)',
          CASE WHEN t.present THEN 'present' ELSE 'absent' END,
-         'In the pre stage any object created by migration 019 is orphaned residue of a partial/aborted 019 run or a manual leftover; in the post stage a missing sequence breaks every audit INSERT identity'
+         'In the pre stage any object created by migration 019 is orphaned residue of a partial/aborted 019 run or a manual leftover; in the post/guarded stage a missing sequence breaks every audit INSERT identity'
     FROM (SELECT current_setting('ponte.inventory_stage') AS stage,
                  EXISTS (SELECT 1 FROM pg_class c
                           JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -203,9 +209,9 @@ WITH checks AS (
               THEN CASE WHEN t.any_present THEN 'MISMATCH' ELSE 'OK' END
               ELSE CASE WHEN t.exact_cnt = 3 THEN 'OK' ELSE 'MISMATCH' END END,
          'BLOCKS',
-         'stage=pre: none of the three functions 019 creates (ponte_evidence_outbox_digest(jsonb), audit_outbox_row(), enforce_evidence_outbox_audit_insert()) may exist in schema public (any signature); stage=post: all three exact signatures exist',
+         'stage=pre: none of the three functions 019 creates (ponte_evidence_outbox_digest(jsonb), audit_outbox_row(), enforce_evidence_outbox_audit_insert()) may exist in schema public (any signature); stage=post or guarded: all three exact signatures exist',
          t.list,
-         'In the pre stage an019 function without its migration is orphaned residue — functions outlive a dropped audit table; in the post stage a missing function breaks capture, digesting or the insert guard (FN-01/FN-05/FN-06 assess correctness, this check assesses presence)'
+         'In the pre stage an019 function without its migration is orphaned residue — functions outlive a dropped audit table; in the post/guarded stage a missing function breaks capture, digesting or the insert guard (FN-01/FN-05/FN-06 assess correctness, this check assesses presence)'
     FROM (SELECT current_setting('ponte.inventory_stage') AS stage,
                  EXISTS (SELECT 1 FROM pg_proc p
                           JOIN pg_namespace n ON n.oid = p.pronamespace
@@ -231,9 +237,9 @@ WITH checks AS (
               THEN CASE WHEN t.cnt = 0 THEN 'OK' ELSE 'MISMATCH' END
               ELSE CASE WHEN t.cnt = 2 THEN 'OK' ELSE 'MISMATCH' END END,
          'BLOCKS',
-         'stage=pre: neither trigger 019 creates (audit_outbox_row, enforce_evidence_outbox_audit_insert) may exist on any table in schema public; stage=post: both exist',
+         'stage=pre: neither trigger 019 creates (audit_outbox_row, enforce_evidence_outbox_audit_insert) may exist on any table in schema public; stage=post or guarded: both exist',
          t.list,
-         'audit_outbox_row hangs on the pre-existing outbox, so it can outlive any partial 019 state — in the pre stage it is orphaned residue (TRG-05 also flags it); in the post stage a missing trigger stops capture or the insert guard'
+         'audit_outbox_row hangs on the pre-existing outbox, so it can outlive any partial 019 state — in the pre stage it is orphaned residue (TRG-05 also flags it); in the post/guarded stage a missing trigger stops capture or the insert guard'
     FROM (SELECT current_setting('ponte.inventory_stage') AS stage,
                  (SELECT count(*)
                     FROM pg_trigger t
@@ -1978,13 +1984,80 @@ WITH checks AS (
            || ', TimeZone=' || current_setting('TimeZone'),
          'Context only: audit_outbox_row pins these three itself, so session values cannot alter captured bytes'
     FROM (SELECT 1) skip
+
+  UNION ALL
+  -- ------------------------------------------- outbox finite-domain guards
+  -- VAL-01..03 (migration 020): the three finite-domain CHECKs on
+  -- evidence_outbox. Explicit stage rule: N/A in pre and post (the guarded
+  -- migration is absent from both profiles by definition), inspected in
+  -- guarded — where each must exist on the right relation, carry a
+  -- catalogue definition whose COMPLETE predicate equals the intended one
+  -- exactly (whole-definition equality, never fragment containment: a
+  -- tautology such as `… OR true` contains every expected fragment yet
+  -- enforces nothing, and must mismatch), and be validated
+  -- (convalidated = true).
+  SELECT 65, 'VAL-01', 'value-guards',
+         CASE WHEN t.stage IN ('pre', 'post') THEN 'N/A'
+              WHEN t.ok THEN 'OK' ELSE 'MISMATCH' END AS status,
+         CASE WHEN t.stage IN ('pre', 'post') THEN '-'
+              WHEN t.ok THEN '-' ELSE 'BLOCKS' END AS blocking,
+         'stage=guarded: CHECK evidence_outbox_confirmed_block_number_not_nan_check exists on public.evidence_outbox and its COMPLETE catalogue predicate equals exactly CHECK (((confirmed_block_number IS NULL) OR (confirmed_block_number <> ''NaN''::numeric))) — whole-definition equality, so a tautology containing the expected fragments does not satisfy it — and pg_constraint.convalidated = true (stage-exempt N/A in pre and post)' AS expected,
+         COALESCE(t.def, '<missing>') AS actual,
+         'Migration 020 closes the digest''s numeric input domain; in pre and post the value-guard migration is absent by definition, so this row is stage-exempt — never reported as satisfied or mismatched' AS detail
+    FROM (SELECT current_setting('ponte.inventory_stage') AS stage,
+                 pg_get_constraintdef(c.oid) AS def,
+                 (c.convalidated
+                   AND pg_get_constraintdef(c.oid) = 'CHECK (((confirmed_block_number IS NULL) OR (confirmed_block_number <> ''NaN''::numeric)))') AS ok
+            FROM (SELECT 1) skip
+            LEFT JOIN pg_constraint c
+                   ON c.conrelid = to_regclass('public.evidence_outbox')
+                  AND c.contype = 'c'
+                  AND c.conname = 'evidence_outbox_confirmed_block_number_not_nan_check') t
+
+  UNION ALL
+  SELECT 65, 'VAL-02', 'value-guards',
+         CASE WHEN t.stage IN ('pre', 'post') THEN 'N/A'
+              WHEN t.ok THEN 'OK' ELSE 'MISMATCH' END AS status,
+         CASE WHEN t.stage IN ('pre', 'post') THEN '-'
+              WHEN t.ok THEN '-' ELSE 'BLOCKS' END AS blocking,
+         'stage=guarded: CHECK evidence_outbox_confirmed_at_finite_check exists on public.evidence_outbox and its COMPLETE catalogue predicate equals exactly CHECK (((confirmed_at IS NULL) OR isfinite(confirmed_at))) — whole-definition equality, so a tautology containing the expected fragments does not satisfy it — and pg_constraint.convalidated = true (stage-exempt N/A in pre and post)' AS expected,
+         COALESCE(t.def, '<missing>') AS actual,
+         'Infinite timestamps fall outside the digest''s canonical input domain; N/A in pre/post marks the absent guarded migration, never a satisfied guard' AS detail
+    FROM (SELECT current_setting('ponte.inventory_stage') AS stage,
+                 pg_get_constraintdef(c.oid) AS def,
+                 (c.convalidated
+                   AND pg_get_constraintdef(c.oid) = 'CHECK (((confirmed_at IS NULL) OR isfinite(confirmed_at)))') AS ok
+            FROM (SELECT 1) skip
+            LEFT JOIN pg_constraint c
+                   ON c.conrelid = to_regclass('public.evidence_outbox')
+                  AND c.contype = 'c'
+                  AND c.conname = 'evidence_outbox_confirmed_at_finite_check') t
+
+  UNION ALL
+  SELECT 65, 'VAL-03', 'value-guards',
+         CASE WHEN t.stage IN ('pre', 'post') THEN 'N/A'
+              WHEN t.ok THEN 'OK' ELSE 'MISMATCH' END AS status,
+         CASE WHEN t.stage IN ('pre', 'post') THEN '-'
+              WHEN t.ok THEN '-' ELSE 'BLOCKS' END AS blocking,
+         'stage=guarded: CHECK evidence_outbox_last_failure_at_finite_check exists on public.evidence_outbox and its COMPLETE catalogue predicate equals exactly CHECK (((last_failure_at IS NULL) OR isfinite(last_failure_at))) — whole-definition equality, so a tautology containing the expected fragments does not satisfy it — and pg_constraint.convalidated = true (stage-exempt N/A in pre and post)' AS expected,
+         COALESCE(t.def, '<missing>') AS actual,
+         'Infinite failure timestamps fall outside the digest''s canonical input domain; N/A in pre/post marks the absent guarded migration, never a satisfied guard' AS detail
+    FROM (SELECT current_setting('ponte.inventory_stage') AS stage,
+                 pg_get_constraintdef(c.oid) AS def,
+                 (c.convalidated
+                   AND pg_get_constraintdef(c.oid) = 'CHECK (((last_failure_at IS NULL) OR isfinite(last_failure_at)))') AS ok
+            FROM (SELECT 1) skip
+            LEFT JOIN pg_constraint c
+                   ON c.conrelid = to_regclass('public.evidence_outbox')
+                  AND c.contype = 'c'
+                  AND c.conname = 'evidence_outbox_last_failure_at_finite_check') t
 ),
 summary AS (
   SELECT 999 AS seq, 'SUMMARY' AS check_id, 'summary' AS category,
          CASE WHEN count(*) FILTER (WHERE status = 'MISMATCH' AND blocking = 'BLOCKS') = 0
               THEN 'OK' ELSE 'MISMATCH' END AS status,
          '-' AS blocking,
-         'zero blocking mismatches (N/A rows are stage-exempt: their objects are created by migration 019 and do not exist before it)' AS expected,
+         'zero blocking mismatches (N/A rows are stage-exempt: their objects are created by migrations 019/020 and do not exist before those stages)' AS expected,
          count(*) FILTER (WHERE status = 'MISMATCH' AND blocking = 'BLOCKS')::text
            || ' blocking / ' || count(*) FILTER (WHERE status = 'MISMATCH')::text
            || ' total mismatches of ' || count(*)::text || ' checks ('

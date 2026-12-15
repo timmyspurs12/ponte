@@ -13,6 +13,7 @@
  * of the canonical spec, not by shared code.
  *
  * Coverage: all-present state, all-NULL state, NULL vs empty string,
+ * empty bytea (present, zero-length) versus NULL,
  * state distinctness, numeric scale invariance (1000 == 1000.00, 0 == 0.00),
  * one-microsecond timestamp sensitivity, pre-epoch timestamps, UTC-offset
  * equivalence, negative zero, non-finite / malformed inputs rejected on both
@@ -60,6 +61,11 @@ const V5_OTHER_DIGEST =
   "a78f5c0e5b0effc2f6086dc5990268610202dca13abbf3a081bd6d078b1099ee";
 const V6_PLUS_ONE_MICRO_DIGEST =
   "4befb2e5dd98ead01e55dcb1a8b3fa477949a519403890181c49a6f25b9c59f9";
+
+/** F4 follow-up vector: empty bytea (the runtime hex form is backslash-x,
+ * written "\\x" in TypeScript source) framed as present and zero-length. */
+const V7_EMPTY_BYTEA_DIGEST =
+  "256a4e84df72073848536079f62d97fae1507c46a66b7c9a64cfb3703e742cb1";
 
 type State = Parameters<typeof auditDigest>[0];
 
@@ -354,6 +360,34 @@ test("digest timestamps: pre-epoch, offsets and six-digit precision agree SQL vs
         "SQL raw -0 must canonicalize to0",
       );
     });
+
+    // F4 follow-up: empty bytea is a present, zero-length byte sequence —
+    // framed distinctly from SQL NULL on both implementations, and pinned to
+    // an independently computed digest (the oracle never reads the SQL body).
+    await t.test("V7: empty bytea is present and distinct from NULL", async () => {
+      await assertVector(
+        client,
+        "V7-empty-bytea",
+        { ...V1, transaction_hash: "\\x" },
+        V7_EMPTY_BYTEA_DIGEST,
+      );
+      const nullHash = await sqlDigest(client, { ...V1, transaction_hash: null });
+      assert.equal(
+        nullHash,
+        auditDigest({ ...V1, transaction_hash: null }),
+        "NULL control must keep SQL/TS parity",
+      );
+      assert.notEqual(
+        V7_EMPTY_BYTEA_DIGEST,
+        nullHash,
+        "empty bytea must frame differently from NULL",
+      );
+      assert.notEqual(
+        V7_EMPTY_BYTEA_DIGEST,
+        V1_DIGEST,
+        "empty bytea must frame differently from a present 32-byte hash",
+      );
+    });
   });
 });
 
@@ -404,6 +438,20 @@ test("digest rejects non-finite, wrong-typed and non-object states on both sides
           ...V1,
           confirmed_at: 1796432523123456 as unknown as string,
         }),
+      );
+    });
+
+    // F4 follow-up: an odd number of hex digits after the backslash-x prefix
+    // is malformed on both implementations (SQL raises 22023; the oracle
+    // throws AuditDigestError). Written "\\xabc" in TypeScript source so the
+    // runtime value is the single-backslash hex form.
+    await t.test("odd-length bytea hex", async () => {
+      assert.throws(
+        () => auditDigest({ ...V1, transaction_hash: "\\xabc" }),
+        AuditDigestError,
+      );
+      await assert.rejects(
+        sqlDigest(client, { ...V1, transaction_hash: "\\xabc" }),
       );
     });
 

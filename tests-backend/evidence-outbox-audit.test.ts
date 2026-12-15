@@ -144,9 +144,13 @@ function assertCaptured(
         })),
       )}`,
   );
-  assert.ok(
-    match.trigger_depth >= 1,
-    `capture must record a trigger depth (got ${match.trigger_depth})`,
+  // The stored depth is read from the audit INSERT's VALUES while the AFTER
+  // capture trigger is the only trigger on the stack (the audit-table guard
+  // fires afterwards), so every legitimate writer path records exactly 1.
+  assert.equal(
+    match.trigger_depth,
+    1,
+    `capture must record trigger depth 1 (got ${match.trigger_depth})`,
   );
   assertDigestIntegrity(match);
   return match;
