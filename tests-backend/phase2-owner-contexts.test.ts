@@ -34,6 +34,13 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 import { applyMigrations } from "../scripts/migrate";
 import {
   APP_LOGIN_ROLE,
@@ -60,6 +67,13 @@ import {
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 const provisioned = Boolean(bootstrapUrl);
+/** Verifies the bootstrap server's identity immediately before a mutation. */
+async function verifyBootstrap(): Promise<void> {
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap!.query(sql),
+  );
+}
+
 
 /** The genuinely non-superuser CREATEROLE administrator used for provisioning. */
 const ADMIN_ROLE = "avnadmin_phase2_test";
@@ -90,7 +104,13 @@ const bootstrapParams = bootstrapUrl ? parsePgUrl(bootstrapUrl) : null;
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl);
+  // Validate and verify the target BEFORE the startup cleanup queries and
+  // any attempt to drop databases matching `ponte_p2_%`.
+  await verifyBootstrap();
 
   // Cleanup BEFORE provisioning: drop leftover disposable databases from
   // previous runs (a non-superuser admin that owns a database cannot be
@@ -99,6 +119,7 @@ before(async () => {
     .query(`SELECT datname FROM pg_database WHERE datname LIKE 'ponte_p2_%'`)
     .catch(() => ({ rows: [] as { datname: string }[] }));
   for (const row of leftovers.rows) {
+    await verifyBootstrap();
     await bootstrap
       .query(`DROP DATABASE IF EXISTS ${row.datname} WITH (FORCE)`)
       .catch(() => {});
@@ -111,10 +132,12 @@ before(async () => {
       .then((r) => (r.rowCount ?? 0) > 0)
       .catch(() => false);
     if (exists) {
+      await verifyBootstrap();
       await bootstrap
         .query(`ALTER ROLE ${role} NOLOGIN ${HARD}`)
         .catch(() => {});
     } else {
+      await verifyBootstrap();
       await bootstrap
         .query(`CREATE ROLE ${role} NOLOGIN ${HARD}`)
         .catch(() => {});
@@ -133,8 +156,10 @@ before(async () => {
       .then((r) => (r.rowCount ?? 0) > 0)
       .catch(() => false);
     if (exists) {
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${role} ${attrs}`).catch(() => {});
     } else {
+      await verifyBootstrap();
       await bootstrap.query(`CREATE ROLE ${role} ${attrs}`).catch(() => {});
     }
   }
@@ -158,6 +183,7 @@ before(async () => {
       )
       .catch(() => ({ rows: [] as { m: string }[] }));
     for (const row of members.rows) {
+      await verifyBootstrap();
       await bootstrap
         .query(`REVOKE ${role} FROM ${row.m} CASCADE`)
         .catch(() => {});
@@ -169,6 +195,7 @@ before(async () => {
       )
       .catch(() => ({ rows: [] as { p: string }[] }));
     for (const row of parents.rows) {
+      await verifyBootstrap();
       await bootstrap
         .query(`REVOKE ${row.p} FROM ${role} CASCADE`)
         .catch(() => {});
@@ -182,12 +209,14 @@ before(async () => {
     .then((r) => (r.rowCount ?? 0) > 0)
     .catch(() => false);
   if (adminExists) {
+    await verifyBootstrap();
     await bootstrap
       .query(
         `ALTER ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
       )
       .catch(() => {});
   } else {
+    await verifyBootstrap();
     await bootstrap.query(
       `CREATE ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
     );
@@ -203,6 +232,7 @@ before(async () => {
     ANCHOR_CONFIRM_ROLE,
     ANCHOR_CONFIRMER_ROLE,
   ]) {
+    await verifyBootstrap();
     await bootstrap
       .query(
         `GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
@@ -213,6 +243,7 @@ before(async () => {
   // non-superuser provisioner to hold ADMIN OPTION on ponte_rewrap_operator.
   // Grant it (with SET FALSE) so Phase 1 can ALTER ROLE
   // ponte_rewrap_operator NOINHERIT.
+  await verifyBootstrap();
   await bootstrap
     .query(
       `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH ADMIN TRUE, SET FALSE`,
@@ -268,6 +299,7 @@ after(async () => {
     }[]) {
       // Non-CASCADE REVOKE: if a dependent grant prevents this revoke,
       // PostgreSQL raises an error and the test fails explicitly.
+      await verifyBootstrap();
       await bootstrap.query(
         `REVOKE ${row.role} FROM ${row.member} GRANTED BY ${ADMIN_ROLE}`,
       );
@@ -299,6 +331,7 @@ after(async () => {
     );
     for (const row of adminMembers.rows as { r: string }[]) {
       // Non-CASCADE REVOKE: any failure fails the run explicitly.
+      await verifyBootstrap();
       await bootstrap.query(`REVOKE ${row.r} FROM ${ADMIN_ROLE}`);
     }
     // Assert that zero memberships remain where the admin is the member
@@ -321,13 +354,16 @@ after(async () => {
       .query(`SELECT datname FROM pg_database WHERE datname LIKE 'ponte_p2_%'`)
       .catch(() => ({ rows: [] as { datname: string }[] }));
     for (const row of leftovers.rows) {
+      await verifyBootstrap();
       await bootstrap
         .query(`DROP DATABASE IF EXISTS ${row.datname} WITH (FORCE)`)
         .catch(() => {});
     }
+    await verifyBootstrap();
     await bootstrap
       .query(`DROP OWNED BY ${ADMIN_ROLE} CASCADE`)
       .catch(() => {});
+    await verifyBootstrap();
     await bootstrap.query(`DROP ROLE IF EXISTS ${ADMIN_ROLE}`).catch(() => {});
 
     // (3) Restore the approved shared role graph by re-applying Phase 1.
@@ -337,11 +373,12 @@ after(async () => {
     // ponte_owner→ponte_routing_lock (INHERIT F, SET T), and the database
     // CONNECT grants for provider logins. Phase 1 is idempotent and safe to
     // re-run against the shared CI test database.
-    restorePool = safePool({
-      connectionString: bootstrapUrl,
-      max: 1,
-    });
-    await provisionDatabasePhase1(restorePool, {
+    const restored = guardedBootstrapPool(bootstrapUrl);
+    restorePool = restored;
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      restored.query(sql),
+    );
+    await provisionDatabasePhase1(restored, {
       allowScratchSchemaCreates: true,
     });
 
@@ -537,18 +574,44 @@ after(async () => {
   }
 });
 
+/**
+ * Derived-disposable-database policy for this suite: every connection to a
+ * database derived from the bootstrap URL must preserve the approved
+ * bootstrap authority, carry the `ponte_p2_` test prefix, and authenticate
+ * as the bootstrap role — verified server-side (role, actual derived
+ * database, exact CI/loopback peer) on the very connection before its
+ * first statement.
+ */
+const DERIVED_DATABASE_POLICY = { databasePrefix: "ponte_p2_" } as const;
+
 /** Creates a fresh disposable database owned by the non-superuser admin. */
 async function freshDatabase(
   prefix: string,
 ): Promise<{ name: string; pool: Pool }> {
+  // Re-verify immediately before CREATE/ALTER DATABASE on a dedicated
+  // connection: the disposable database and its derived URL both come from
+  // the bootstrap URL checked here.
+  assertDisposableBootstrapTarget(bootstrapUrl);
   const name = `ponte_p2_${prefix}_${randomUUID().slice(0, 8)}`;
   const admin = await bootstrap!.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`CREATE DATABASE ${name}`);
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`ALTER DATABASE ${name} OWNER TO ${ADMIN_ROLE}`);
   } finally {
     admin.release();
   }
+  // Narrow exception (non-bootstrap role): this pool authenticates as the
+  // suite's non-superuser CREATEROLE administrator — never the bootstrap
+  // role — so the derived bootstrap-role policy does not apply; the fresh
+  // database was just created and owner-altered over a verified bootstrap
+  // connection above, and its authority derives from the approved
+  // bootstrap URL asserted in this function.
   const pool = safePool({
     host: bootstrapParams!.host,
     port: bootstrapParams!.port,
@@ -560,9 +623,17 @@ async function freshDatabase(
 }
 
 async function dropDatabase(name: string): Promise<void> {
-  const admin = new Pool({ connectionString: bootstrapUrl, max: 1 });
-  admin.on("error", () => {});
+  // Re-verify immediately before DROP DATABASE on the guarded connection.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  const admin = guardedBootstrapPool(bootstrapUrl, (config) => {
+    const pool = safePool(config);
+    pool.on("error", () => {});
+    return pool;
+  });
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
   } finally {
     await admin.end().catch(() => {});
@@ -576,13 +647,30 @@ async function superuser(pool: Pool, sql: string, values: unknown[] = []) {
   // as the bootstrap superuser to the SAME disposable database.
   const dbname = (await pool.query("SELECT current_database() AS d")).rows[0]
     .d as string;
-  const client = new Pool({
-    connectionString: bootstrapUrl!.replace(/\/[^/]*$/, `/${dbname}`),
-    max: 1,
-  });
-  client.on("error", () => {});
+  // Derived-disposable-database policy: the derived URL must preserve the
+  // approved bootstrap authority, carry the `ponte_p2_` prefix and the
+  // bootstrap role — refused before the pool factory runs otherwise.
+  const client = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    dbname,
+    DERIVED_DATABASE_POLICY,
+    (config) => {
+      const derived = new Pool(config);
+      derived.on("error", () => {});
+      return derived;
+    },
+  );
   const c = await client.connect();
   try {
+    // Identity verified on THIS connection before its first statement:
+    // bootstrap role, current_database() == the actual derived database,
+    // and the exact discovered CI address (or loopback-only locally).
+    await verifyDerivedDisposableDatabase(
+      bootstrapUrl,
+      dbname,
+      (identitySql) => c.query(identitySql),
+      DERIVED_DATABASE_POLICY,
+    );
     return await c.query(sql, values as never[]);
   } finally {
     c.release();

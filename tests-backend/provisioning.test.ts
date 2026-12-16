@@ -24,6 +24,14 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapClient,
+  guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 import { applyMigrations } from "../scripts/migrate";
 import {
   applyProvisioningPhase1,
@@ -61,6 +69,10 @@ import {
 /** The bootstrap superuser connection, or undefined when not configured. */
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 
+/** Derived-disposable-database policies for this suite's databases. */
+const LIVE_DERIVED_POLICY = { databasePrefix: "ponte_live_" } as const;
+const PROV_DERIVED_POLICY = { databasePrefix: "ponte_prov_" } as const;
+
 /** A live (already-migrated) database pool, used for repeatability/drift. */
 let live: Pool;
 /** The name of the disposable live database, dropped in `after`. */
@@ -69,10 +81,21 @@ let liveDbName: string;
 let bootstrap: Pool;
 
 const provisioned = Boolean(bootstrapUrl);
+/** Verifies the bootstrap server's identity immediately before a mutation. */
+async function verifyBootstrap(): Promise<void> {
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap!.query(sql),
+  );
+}
+
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl);
+  await verifyBootstrap();
 
   // Create or reset provider logins (cluster-wide, idempotent). These are
   // shared fixtures — other backend tests depend on them existing. We do
@@ -91,8 +114,10 @@ before(async () => {
       .then((r) => (r.rowCount ?? 0) > 0)
       .catch(() => false);
     if (exists) {
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${role} ${attrs}`).catch(() => {});
     } else {
+      await verifyBootstrap();
       await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
     }
   }
@@ -105,12 +130,29 @@ before(async () => {
   liveDbName = `ponte_live_${randomUUID().slice(0, 8)}`;
   const admin = await bootstrap.connect();
   try {
+    // Server-side identity must verify before any CREATE DATABASE.
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`CREATE DATABASE ${liveDbName}`);
   } finally {
     admin.release();
   }
-  const liveUrl = bootstrapUrl!.replace(/\/[^/]*$/, `/${liveDbName}`);
-  live = safePool({ connectionString: liveUrl, max: 1 });
+  // Derived BOOTSTRAP-ROLE connection: pass the
+  // derived-disposable-database policy before the pool exists, then
+  // verify identity on this pool before its first mutation (Phase 1).
+  live = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    liveDbName,
+    LIVE_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 1 }),
+  );
+  await verifyDerivedDisposableDatabase(
+    bootstrapUrl,
+    liveDbName,
+    (identitySql) => live.query(identitySql),
+    LIVE_DERIVED_POLICY,
+  );
 
   // Phase 1 on the fresh database (creates SQL-managed group roles).
   await provisionDatabasePhase1(live, { allowScratchSchemaCreates: true });
@@ -121,6 +163,9 @@ before(async () => {
 after(async () => {
   await live?.end().catch(() => {});
   if (liveDbName && bootstrap) {
+    // Teardown must not become an unguarded escape route: re-verify
+    // immediately before the DROP DATABASE.
+    await verifyBootstrap();
     await bootstrap
       .query(`DROP DATABASE IF EXISTS ${liveDbName} WITH (FORCE)`)
       .catch(() => {});
@@ -488,6 +533,12 @@ describe(
       // design) and a wrong INSERT column on evidence_outbox.
       const client = await live.connect();
       try {
+        await verifyDerivedDisposableDatabase(
+          bootstrapUrl,
+          liveDbName,
+          (identitySql) => client.query(identitySql),
+          LIVE_DERIVED_POLICY,
+        );
         await client.query(`GRANT UPDATE ON public.quotes TO ${APP_ROLE}`);
         await client.query(
           `GRANT INSERT (submission_state) ON public.evidence_outbox TO ${APP_ROLE}`,
@@ -519,6 +570,12 @@ describe(
       const seqName = `ponte_app_login_drift_${randomUUID().slice(0, 8)}`;
       const client = await live.connect();
       try {
+        await verifyDerivedDisposableDatabase(
+          bootstrapUrl,
+          liveDbName,
+          (identitySql) => client.query(identitySql),
+          LIVE_DERIVED_POLICY,
+        );
         // Table-level direct grant on a table the group already reads.
         await client.query(
           `GRANT SELECT ON public.businesses TO ${APP_LOGIN_ROLE}`,
@@ -594,6 +651,12 @@ describe(
       // Cleanup the scratch sequence.
       const drop = await live.connect();
       try {
+        await verifyDerivedDisposableDatabase(
+          bootstrapUrl,
+          liveDbName,
+          (identitySql) => drop.query(identitySql),
+          LIVE_DERIVED_POLICY,
+        );
         await drop.query(`DROP SEQUENCE IF EXISTS public.${seqName}`);
       } finally {
         drop.release();
@@ -606,6 +669,12 @@ describe(
       // running Phase 2's drift repair, and prove it is reported.
       const client = await live.connect();
       try {
+        await verifyDerivedDisposableDatabase(
+          bootstrapUrl,
+          liveDbName,
+          (identitySql) => client.query(identitySql),
+          LIVE_DERIVED_POLICY,
+        );
         await client.query(
           `GRANT SELECT ON public.businesses TO ${APP_LOGIN_ROLE}`,
         );
@@ -635,6 +704,12 @@ describe(
       // (NOCREATEDB, NOCREATEROLE, NOREPLICATION) via ALTER ROLE.
       const client = await live.connect();
       try {
+        await verifyDerivedDisposableDatabase(
+          bootstrapUrl,
+          liveDbName,
+          (identitySql) => client.query(identitySql),
+          LIVE_DERIVED_POLICY,
+        );
         await client.query(`ALTER ROLE ${OWNER_ROLE} CREATEROLE REPLICATION`);
         await client.query(`ALTER ROLE ${APP_ROLE} CREATEDB`);
       } finally {
@@ -657,6 +732,12 @@ describe(
       // fail closed — it cannot ALTER a provider-managed identity.
       const driftClient = await live.connect();
       try {
+        await verifyDerivedDisposableDatabase(
+          bootstrapUrl,
+          liveDbName,
+          (identitySql) => driftClient.query(identitySql),
+          LIVE_DERIVED_POLICY,
+        );
         await driftClient.query(`ALTER ROLE ${APP_LOGIN_ROLE} SUPERUSER`);
       } finally {
         driftClient.release();
@@ -673,6 +754,12 @@ describe(
       // Restore the provider login to a safe state.
       const restoreClient = await live.connect();
       try {
+        await verifyDerivedDisposableDatabase(
+          bootstrapUrl,
+          liveDbName,
+          (identitySql) => restoreClient.query(identitySql),
+          LIVE_DERIVED_POLICY,
+        );
         await restoreClient.query(`ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`);
       } finally {
         restoreClient.release();
@@ -777,13 +864,31 @@ describe(
       // Create the fresh database (runs against the bootstrap database).
       const admin = await bootstrap.connect();
       try {
+        // Server-side identity must verify on this connection before the
+        // CREATE DATABASE — a destructive operation before identity
+        // verification is never acceptable.
+        await verifyDisposableBootstrapServer(bootstrapUrl, (identitySql) =>
+          admin.query(identitySql),
+        );
         await admin.query(`CREATE DATABASE ${freshName}`);
       } finally {
         admin.release();
       }
 
-      const freshUrl = bootstrapUrl!.replace(/\/[^/]*$/, `/${freshName}`);
-      const fresh = safePool({ connectionString: freshUrl, max: 1 });
+      // Derived BOOTSTRAP-ROLE connection: derived policy before the pool
+      // exists, identity verified on this pool before its first mutation.
+      const fresh = guardedDerivedBootstrapPool(
+        bootstrapUrl,
+        freshName,
+        PROV_DERIVED_POLICY,
+        (config) => safePool({ ...config, max: 1 }),
+      );
+      await verifyDerivedDisposableDatabase(
+        bootstrapUrl,
+        freshName,
+        (identitySql) => fresh.query(identitySql),
+        PROV_DERIVED_POLICY,
+      );
 
       try {
         // Phase 1 on the empty database succeeds (no objects referenced).
@@ -839,6 +944,9 @@ describe(
         // Drop the fresh database, force-closing any lingering connections.
         const drop = await bootstrap.connect();
         try {
+          await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+            drop.query(sql),
+          );
           await drop.query(`DROP DATABASE IF EXISTS ${freshName} WITH (FORCE)`);
         } finally {
           drop.release();

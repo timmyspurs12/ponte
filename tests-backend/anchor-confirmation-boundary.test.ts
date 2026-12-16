@@ -40,6 +40,12 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapClient,
+  guardedBootstrapPool,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 import { fixtures, fixturesRead, fixtureScopeAvailable } from "./helpers/fixtures";
 import { readRolePasswordVerifier } from "./helpers/principal-pool";
 import { pool } from "../src/server/repository";
@@ -88,6 +94,13 @@ const CONFIRM_FN = `${PONTE_SCHEMA}.ponte_anchor_confirm(uuid, bytea, bytea, tim
 
 let bootstrap: Pool;
 let confirmer: Pool;
+/** Verifies the bootstrap server's identity immediately before a mutation. */
+async function verifyBootstrap(): Promise<void> {
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap!.query(sql),
+  );
+}
+
 
 function bytes32(value: number) {
   return Buffer.alloc(32, value);
@@ -351,6 +364,12 @@ async function withRole<T>(
 ): Promise<T> {
   const client = await bootstrap.connect();
   try {
+    // Identity verified on this exact connection immediately before the
+    // pinned SET ROLE session (mid-session verification observes
+    // current_user, which the pin changes).
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      client.query(sql),
+    );
     await client.query(`SET ROLE ${role}`);
     return await fn(client);
   } finally {
@@ -369,7 +388,15 @@ async function hasExecute(grantee: string): Promise<boolean> {
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 2 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl, (config) =>
+    safePool({ ...config, max: 2 }),
+  );
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap.query(sql),
+  );
 
   // Readiness: Phase 1 must have created both roles and migration 018 must
   // have created the function (the CI workflow and every provisioning suite
@@ -391,6 +418,7 @@ before(async () => {
   // so an ephemeral password is set for the suite and cleared afterwards —
   // the established anchor-operator CLI pattern.
   const password = randomUUID();
+  await verifyBootstrap();
   await bootstrap.query(`ALTER ROLE ${ANCHOR_CONFIRMER_ROLE} PASSWORD '${password}'`);
   assert.ok(process.env.DATABASE_URL, "DATABASE_URL is required");
   confirmer = safePool({
@@ -407,6 +435,7 @@ after(async () => {
   await confirmer?.end().catch(() => {});
   await pool.end().catch(() => {});
   if (bootstrap) {
+    await verifyBootstrap();
     await bootstrap
       .query(`ALTER ROLE ${ANCHOR_CONFIRMER_ROLE} PASSWORD NULL`)
       .catch(() => {});

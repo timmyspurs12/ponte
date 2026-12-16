@@ -49,6 +49,12 @@ import {
   type AnchorRow,
 } from "./helpers/anchor-fixtures";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapClient,
+  guardedBootstrapPool,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 const integrationEnabled = Boolean(bootstrapUrl) && fixtureScopeAvailable();
@@ -183,8 +189,14 @@ describe("anchor operator — production client against the real database", { sk
   let client!: AnchorOperatorClient;
 
   before(async () => {
-    const admin = safePool({ connectionString: bootstrapUrl, max: 1 });
+    // Fail closed before any connection exists, then verify the server
+    // identity immediately before the ALTER ROLE mutation.
+    assertDisposableBootstrapTarget(bootstrapUrl);
+    const admin = guardedBootstrapPool(bootstrapUrl);
     try {
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        admin.query(sql),
+      );
       await admin.query(`ALTER ROLE ${CLAIMANT} PASSWORD '${password}'`);
     } finally {
       await admin.end();
@@ -197,8 +209,13 @@ describe("anchor operator — production client against the real database", { sk
 
   after(async () => {
     await client?.close().catch(() => {});
-    const admin = safePool({ connectionString: bootstrapUrl, max: 1 });
+    // Teardown must not become an unguarded escape route.
+    assertDisposableBootstrapTarget(bootstrapUrl);
+    const admin = guardedBootstrapPool(bootstrapUrl);
     try {
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        admin.query(sql),
+      );
       await admin.query(`ALTER ROLE ${CLAIMANT} PASSWORD NULL`);
     } finally {
       await admin.end();

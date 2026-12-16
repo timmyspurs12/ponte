@@ -52,12 +52,18 @@ import { applyMigrations, MigrationRunError } from "../scripts/migrate";
 import { fixtureScopeAvailable } from "./helpers/fixtures";
 import {
   assertDisposableBootstrapTarget,
+  guardedBootstrapClient,
   guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
   verifyDisposableBootstrapServer,
 } from "./helpers/bootstrap-target";
 import { provisionDatabasePhase1 } from "../src/server/database-provisioning";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+
+/** Derived-disposable-database policy for this suite's fixture databases. */
+const VALGUARD_DERIVED_POLICY = { databasePrefix: "ponte_valguard_" } as const;
 
 const provisioned = Boolean(bootstrapUrl) && fixtureScopeAvailable();
 
@@ -103,13 +109,32 @@ async function withFreshDatabase<T>(
   } finally {
     admin.release();
   }
-  const url = bootstrapUrl!.replace(/\/[^/]*$/, `/${name}`);
-  const pool = safePool({ connectionString: url, max: 1 });
+  // The fixture pool is a bootstrap-role connection to a DERIVED database:
+  // it must pass the derived-disposable-database policy (approved
+  // bootstrap authority preserved, `ponte_valguard_` prefix, bootstrap
+  // role) before the pool exists — an intermediate URL variable must not
+  // bypass verification.
+  const pool = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    name,
+    VALGUARD_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 1 }),
+  );
   try {
+    // Identity verified on a real connection from THIS pool — the pool the
+    // fixture mutates through — before the fixture's first statement:
+    // bootstrap role, current_database() == the derived database, exact
+    // CI/loopback peer.
+    await verifyDerivedDisposableDatabase(
+      bootstrapUrl,
+      name,
+      (identitySql) => pool.query(identitySql),
+      VALGUARD_DERIVED_POLICY,
+    );
     return await fn(pool);
   } finally {
     await pool.end().catch(() => {});
-    const cleaner = new Client({ connectionString: bootstrapUrl });
+    const cleaner = guardedBootstrapClient(bootstrapUrl);
     try {
       await cleaner.connect();
       await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>

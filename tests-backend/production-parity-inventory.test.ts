@@ -5,6 +5,7 @@ import { Client } from 'pg';
 import {
   assertDisposableBootstrapTarget,
   verifyDisposableBootstrapServer,
+  assertDisposableTestAdminTarget,
 } from './helpers/bootstrap-target';
 
 const inventorySql = readFileSync('docs/production-parity-inventory/inventory.sql', 'utf8');
@@ -343,6 +344,7 @@ function fixturesCapable(): Promise<boolean> {
     if (process.env.PONTE_BOOTSTRAP_DATABASE_URL) return true;
     if (adminUrl === '') return false;
     try {
+      await assertDisposableTestAdminTarget(adminUrl);
       const probe = new Client({ connectionString: adminUrl });
       await probe.connect();
       try {
@@ -405,6 +407,11 @@ async function withTemplateCopy<T>(
   const client = new Client({ connectionString: urlForDb(name) });
   await client.connect();
   try {
+    // Identity verified on this exact connection before the fixture's
+    // first statement — not merely on the base URL at derivation time.
+    await verifyDisposableBootstrapServer(urlForDb(name), (sql) =>
+      client.query(sql),
+    );
     return await fn(client);
   } finally {
     await client.end();
@@ -427,6 +434,7 @@ async function withTemplateCopy<T>(
 
 test('stage=post against the provisioned database: exact clean report', async () => {
   if (!provisioned) return;
+  await assertDisposableTestAdminTarget(adminUrl);
   const client = new Client({ connectionString: adminUrl });
   await client.connect();
   try {
@@ -472,6 +480,7 @@ test('stage=post against the provisioned database: exact clean report', async ()
 
 test('stage=pre against the post-019 database: ledger/stage/orphan conflicts only, audit checks N/A', async () => {
   if (!provisioned) return;
+  await assertDisposableTestAdminTarget(adminUrl);
   const client = new Client({ connectionString: adminUrl });
   await client.connect();
   try {
@@ -529,6 +538,7 @@ test('stage=pre against the post-019 database: ledger/stage/orphan conflicts onl
 
 test('refuses to run when no stage was selected', async () => {
   if (adminUrl === '') return;
+  await assertDisposableTestAdminTarget(adminUrl);
   const client = new Client({ connectionString: adminUrl });
   await client.connect();
   try {
@@ -546,6 +556,7 @@ test('refuses to run when no stage was selected', async () => {
 
 test('refuses an invalid stage value', async () => {
   if (adminUrl === '') return;
+  await assertDisposableTestAdminTarget(adminUrl);
   const client = new Client({ connectionString: adminUrl });
   await client.connect();
   try {

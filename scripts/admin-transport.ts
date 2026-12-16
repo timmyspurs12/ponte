@@ -108,7 +108,15 @@ export function classifyAdminEndpoint(
     return "remote";
   }
 
-  const hostname = parsed.hostname;
+  // WHATWG URL keeps square brackets around IPv6 literals (`[::1]`), while
+  // the recognised host sets store the unwrapped form (`::1`). Unwrap the
+  // brackets before the profile lookups so the approved IPv6 loopback
+  // endpoint classifies as local-dev; non-bracketed and other hosts are
+  // compared exactly as before.
+  const hostname =
+    parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
   const port = parsed.port ? Number(parsed.port) : 5432;
   const database = parsed.pathname.replace(/^\//, "");
 

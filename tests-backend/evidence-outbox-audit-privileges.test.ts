@@ -32,6 +32,14 @@ import { Client, type PoolClient } from "pg";
 import { fixtureScopeAvailable } from "./helpers/fixtures";
 import { testDatabaseIdentities } from "./helpers/database-identities";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  assertDisposableTestAdminTarget,
+  guardedBootstrapPool,
+  guardedTestAdminClient,
+  TEST_ADMIN_ROLE,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 import { provisionDatabasePhase2 } from "../src/server/database-provisioning";
 
 const provisioned =
@@ -100,13 +108,42 @@ const NOLOGIN_ROLES = [
   "ponte_anchor_confirm",
 ] as const;
 
+/**
+ * Independent test-admin target policy for `PONTE_TEST_ADMIN_DATABASE_URL`.
+ *
+ * The expected identity is the explicit {@link TEST_ADMIN_ROLE} literal —
+ * never a role derived from the same environment-provided URL being
+ * checked — and the target gate accepts only the documented endpoints
+ * (CI: main service `ponte_test` on 5432 under the CI markers; local-dev:
+ * `ponte` on 54329 under the development markers), rejecting host/port
+ * query overrides, multi-host URLs and socket paths before any client
+ * exists. This URL is never routed through the bootstrap-role guard, and
+ * the bootstrap URL is never routed through this one.
+ */
+async function verifyAdminServer(client: Client): Promise<void> {
+  if (!adminUrl) {
+    throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
+  }
+  await verifyDisposableBootstrapServer(adminUrl, (sql) => client.query(sql), {
+    expectedRole: TEST_ADMIN_ROLE,
+  });
+}
+
 async function withAdmin<T>(run: (db: Client) => Promise<T>): Promise<T> {
   if (!adminUrl) {
     throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
   }
-  const client = new Client({ connectionString: adminUrl });
+  // The independent test-admin profile gate runs before any client exists —
+  // an unapproved endpoint is refused before the factory, hence before any
+  // mutation. (Deliberately NOT assertDisposableBootstrapTarget: that gate
+  // is bound to the bootstrap role by design.)
+  assertDisposableTestAdminTarget(adminUrl);
+  const client = guardedTestAdminClient(adminUrl);
   await client.connect();
   try {
+    // Verify the server identity immediately before the caller's mutations
+    // (ALTER TABLE TRIGGER, GRANT/REVOKE, elevated SET ROLE sessions).
+    await verifyAdminServer(client);
     return await run(client);
   } finally {
     await client.end().catch(() => {});
@@ -950,8 +987,12 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
               "PONTE_BOOTSTRAP_DATABASE_URL is required for the phase2 rejection check",
             );
           }
-          const pool = safePool({ connectionString: bootstrap, max: 1 });
-          try {
+          assertDisposableBootstrapTarget(bootstrap);
+          const pool = guardedBootstrapPool(bootstrap);
+          await verifyDisposableBootstrapServer(bootstrap, (sql) =>
+            pool.query(sql),
+          );
+                    try {
             await assert.rejects(
               () =>
                 provisionDatabasePhase2(pool, {
@@ -1080,8 +1121,12 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
             "PONTE_BOOTSTRAP_DATABASE_URL is required for the phase2 rejection check",
           );
         }
-        const pool = safePool({ connectionString: bootstrap, max: 1 });
-        try {
+        assertDisposableBootstrapTarget(bootstrap);
+        const pool = guardedBootstrapPool(bootstrap);
+        await verifyDisposableBootstrapServer(bootstrap, (sql) =>
+          pool.query(sql),
+        );
+                try {
           await assert.rejects(
             () =>
               provisionDatabasePhase2(pool, {
@@ -1186,8 +1231,12 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
           "PONTE_BOOTSTRAP_DATABASE_URL is required for the phase2 rejection check",
         );
       }
-      const pool = safePool({ connectionString: bootstrap, max: 1 });
-      try {
+      assertDisposableBootstrapTarget(bootstrap);
+      const pool = guardedBootstrapPool(bootstrap);
+      await verifyDisposableBootstrapServer(bootstrap, (sql) =>
+        pool.query(sql),
+      );
+            try {
         await assert.rejects(
           () =>
             provisionDatabasePhase2(pool, {
@@ -1294,8 +1343,12 @@ describe("audit privileges (independent catalogue checks)", { skip: !provisioned
           "PONTE_BOOTSTRAP_DATABASE_URL is required for the phase2 rejection check",
         );
       }
-      const pool = safePool({ connectionString: bootstrap, max: 1 });
-      try {
+      assertDisposableBootstrapTarget(bootstrap);
+      const pool = guardedBootstrapPool(bootstrap);
+      await verifyDisposableBootstrapServer(bootstrap, (sql) =>
+        pool.query(sql),
+      );
+            try {
         await assert.rejects(
           () =>
             provisionDatabasePhase2(pool, { allowScratchSchemaCreates: true }),

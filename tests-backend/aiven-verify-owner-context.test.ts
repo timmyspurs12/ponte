@@ -43,6 +43,13 @@ import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
 import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
+import {
   applyMigrations,
   listMigrationFiles,
   verifyMigrations,
@@ -77,7 +84,17 @@ function parsePgUrl(url: string): {
 
 /** The bootstrap superuser connection string, or undefined when not configured. */
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+
+/** Derived-disposable-database policy for this suite's fresh databases. */
+const VERIFY_DERIVED_POLICY = { databasePrefix: "ponte_verify_" } as const;
 const provisioned = Boolean(bootstrapUrl);
+/** Verifies the bootstrap server's identity immediately before a mutation. */
+async function verifyBootstrap(): Promise<void> {
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap!.query(sql),
+  );
+}
+
 const bootstrapParams = bootstrapUrl ? parsePgUrl(bootstrapUrl) : null;
 
 /**
@@ -108,7 +125,11 @@ let bootstrap: Pool;
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl);
+  await verifyBootstrap();
 
   // Create or reset the Aiven-like administrator with the exact avnadmin
   // attributes. If the role already exists (stale shdepends may block DROP
@@ -118,12 +139,14 @@ before(async () => {
     .then((r) => (r.rowCount ?? 0) > 0)
     .catch(() => false);
   if (adminExists) {
+    await verifyBootstrap();
     await bootstrap
       .query(
         `ALTER ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
       )
       .catch(() => {});
   } else {
+    await verifyBootstrap();
     await bootstrap.query(
       `CREATE ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
     );
@@ -132,6 +155,7 @@ before(async () => {
   // The automatic ADMIN OPTION membership in ponte_owner that Phase 1 grants
   // the provisioning administrator (grantor = the bootstrap superuser). This
   // is what permits the temporary SET-enabled self-grant pattern.
+  await verifyBootstrap();
   await bootstrap
     .query(`GRANT ${OWNER_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
     .catch(() => {});
@@ -141,6 +165,7 @@ before(async () => {
   // here, cluster-wide). The CREATE WITH GRANT OPTION on the schema is
   // granted per fresh database in `setupDatabase`, where the bootstrap
   // superuser owns that database's public schema.
+  await verifyBootstrap();
   await bootstrap
     .query(`GRANT ${DEK_REWRAP_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
     .catch(() => {});
@@ -163,9 +188,19 @@ after(async () => {
   const record = (error: unknown) => {
     cleanupErrors.push(error instanceof Error ? error : new Error(String(error)));
   };
-  const admin = new Pool({ connectionString: bootstrapUrl, max: 1 });
-  admin.on("error", () => {});
+  // Teardown must not become an unguarded escape route: the cleanup pool is
+  // created through the guarded factory and identity is re-verified before
+  // every destructive statement below.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  const admin = guardedBootstrapPool(bootstrapUrl, (config) => {
+    const pool = safePool(config);
+    pool.on("error", () => {});
+    return pool;
+  });
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     const members = await admin.query(
       `SELECT am.roleid::regrole::text AS r FROM pg_auth_members am
          JOIN pg_roles m ON m.oid = am.member
@@ -174,6 +209,9 @@ after(async () => {
     );
     for (const row of members.rows as { r: string }[]) {
       try {
+        await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+          admin.query(sql),
+        );
         await admin.query(`REVOKE ${row.r} FROM ${ADMIN_ROLE} CASCADE`);
       } catch (error) {
         record(error);
@@ -187,17 +225,26 @@ after(async () => {
     );
     for (const row of parents.rows as { m: string }[]) {
       try {
+        await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+          admin.query(sql),
+        );
         await admin.query(`REVOKE ${row.m} FROM ${ADMIN_ROLE} CASCADE`);
       } catch (error) {
         record(error);
       }
     }
     try {
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        admin.query(sql),
+      );
       await admin.query(`DROP OWNED BY ${ADMIN_ROLE} CASCADE`);
     } catch (error) {
       record(error);
     }
     try {
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        admin.query(sql),
+      );
       await admin.query(`DROP ROLE IF EXISTS ${ADMIN_ROLE}`);
     } catch (error) {
       record(error);
@@ -220,9 +267,14 @@ after(async () => {
 
 /** Creates a fresh disposable database. */
 async function freshDatabase(prefix: string): Promise<{ name: string }> {
+  // Re-verify immediately before CREATE DATABASE on a dedicated connection.
+  assertDisposableBootstrapTarget(bootstrapUrl);
   const name = `ponte_verify_${prefix}_${randomUUID().slice(0, 8)}`;
   const admin = await bootstrap!.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`CREATE DATABASE ${name}`);
   } finally {
     admin.release();
@@ -232,9 +284,17 @@ async function freshDatabase(prefix: string): Promise<{ name: string }> {
 
 /** Drops a disposable database. */
 async function dropDatabase(name: string): Promise<void> {
-  const admin = new Pool({ connectionString: bootstrapUrl, max: 1 });
-  admin.on("error", () => {});
+  // Re-verify immediately before DROP DATABASE on the guarded connection.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  const admin = guardedBootstrapPool(bootstrapUrl, (config) => {
+    const pool = safePool(config);
+    pool.on("error", () => {});
+    return pool;
+  });
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
   } finally {
     await admin.end().catch(() => {});
@@ -256,12 +316,24 @@ async function setupDatabase(prefix: string): Promise<{
   pool: Pool;
 }> {
   const { name } = await freshDatabase(prefix);
-  const connBase = bootstrapUrl!.replace(/\/[^/]*$/, "");
 
-  const adminPool = safePool({
-    connectionString: `${connBase}/${name}`,
-    max: 1,
-  });
+  // Derived BOOTSTRAP-ROLE connection (bootstrap credentials, fresh
+  // `ponte_verify_` database): pass the derived-disposable-database policy
+  // before the pool exists, then verify identity on this pool — the pool
+  // the CREATE ROLE/GRANT statements below run on — before its first
+  // mutation.
+  const adminPool = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    name,
+    VERIFY_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 1 }),
+  );
+  await verifyDerivedDisposableDatabase(
+    bootstrapUrl,
+    name,
+    (identitySql) => adminPool.query(identitySql),
+    VERIFY_DERIVED_POLICY,
+  );
   for (const role of ALL_ROLES) {
     const isLogin = LOGIN_ROLES.includes(role);
     if (isLogin) {
@@ -291,6 +363,10 @@ async function setupDatabase(prefix: string): Promise<{
     .query(`GRANT CONNECT ON DATABASE ${name} TO ${ADMIN_ROLE}`)
     .catch(() => {});
 
+  // Narrow exception (non-bootstrap role): this pool authenticates as the
+  // suite's ADMIN_ROLE — never the bootstrap role — so the derived
+  // bootstrap-role policy does not apply; the fresh database and its role
+  // grants were created over the verified derived bootstrap pool above.
   const pool = safePool({
     host: bootstrapParams!.host,
     port: bootstrapParams!.port,

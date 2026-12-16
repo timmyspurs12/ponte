@@ -30,6 +30,13 @@ import { Client, Pool, type PoolClient } from "pg";
 import { fixtureScopeAvailable, fixtures, fixturesRead } from "./helpers/fixtures";
 import { testDatabaseIdentities } from "./helpers/database-identities";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  assertDisposableTestAdminTarget,
+  guardedBootstrapClient,
+  guardedBootstrapPool,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 
 const provisioned =
   fixtureScopeAvailable() && process.env.PONTE_TEST_APP_IDENTITY === "1";
@@ -103,6 +110,7 @@ async function withRole<T>(
   role: string,
   work: (db: Queryable) => Promise<T>,
 ): Promise<T> {
+  await assertDisposableTestAdminTarget(requireAdminUrl());
   const client = new Client({ connectionString: requireAdminUrl() });
   await client.connect();
   try {
@@ -127,9 +135,16 @@ async function withBootstrap<T>(
       "PONTE_BOOTSTRAP_DATABASE_URL is required for the audit guard suite",
     );
   }
-  const client = new Client({ connectionString: bootstrapUrl });
+  // Fail closed before the client exists, then verify the bootstrap
+  // server's identity on this exact connection immediately before the
+  // caller's mutations (GRANT/REVOKE/SET ROLE sessions).
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  const client = guardedBootstrapClient(bootstrapUrl);
   await client.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      client.query(sql),
+    );
     return await work(client);
   } finally {
     await client.end().catch(() => {});
@@ -404,6 +419,7 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
       // environment) and it can disable the guard outright. Both behaviors
       // are pinned here as residuals — no protection is claimed against the
       // trusted owner or a superuser.
+      await assertDisposableTestAdminTarget(requireAdminUrl());
       const client = new Client({ connectionString: requireAdminUrl() });
       await client.connect();
       const before = await fixturesRead(
@@ -465,6 +481,7 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
   test(
     "residual characterization: the trusted owner can disable the guard (not a protection claim)",
     async () => {
+      await assertDisposableTestAdminTarget(requireAdminUrl());
       const client = new Client({ connectionString: requireAdminUrl() });
       await client.connect();
       try {

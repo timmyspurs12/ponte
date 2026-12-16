@@ -48,6 +48,15 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  deriveDisposableDatabaseUrl,
+  guardedBootstrapClient,
+  guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 import { applyMigrations } from "../scripts/migrate";
 import {
   APP_ROLE,
@@ -79,6 +88,9 @@ import {
 import { buildCanonicalPrivateEvidenceAad } from "../src/server/evidence/aad";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+
+/** Derived-disposable-database policy for this suite's fresh databases. */
+const DEK_DERIVED_POLICY = { databasePrefix: "ponte_dwr_" } as const;
 const provisioned = Boolean(bootstrapUrl);
 
 let bootstrap: Pool;
@@ -98,7 +110,15 @@ let savedOperatorVerifier: string | null = null;
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 2 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl, (config) =>
+    safePool({ ...config, max: 2 }),
+  );
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap.query(sql),
+  );
   savedOperatorVerifier = await readRolePasswordVerifier(
     bootstrap,
     REWRAP_OPERATOR_ROLE,
@@ -132,6 +152,19 @@ after(async () => {
 async function superuser(sql: string, values: unknown[] = []) {
   const client = await activePool!.connect();
   try {
+    // Identity verified on THIS connection — the one that executes the
+    // statement — under the derived-disposable-database policy: the active
+    // pool is a bootstrap-role connection to a derived database, so
+    // verifying some other pool is not sufficient.
+    const dbname = (
+      await client.query("SELECT current_database() AS d")
+    ).rows[0].d as string;
+    await verifyDerivedDisposableDatabase(
+      bootstrapUrl,
+      dbname,
+      (identitySql) => client.query(identitySql),
+      DEK_DERIVED_POLICY,
+    );
     return await client.query(sql, values as never[]);
   } finally {
     client.release();
@@ -139,20 +172,39 @@ async function superuser(sql: string, values: unknown[] = []) {
 }
 
 async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool; url: string }> {
+  // Re-verify immediately before CREATE DATABASE on a dedicated connection.
+  assertDisposableBootstrapTarget(bootstrapUrl);
   const name = `ponte_dwr_${prefix}_${randomUUID().slice(0, 8)}`;
   const client = await bootstrap!.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      client.query(sql),
+    );
     await client.query(`CREATE DATABASE ${name}`);
   } finally {
     client.release();
   }
-  const url = bootstrapUrl!.replace(/\/[^/]*$/, `/${name}`);
-  return { name, pool: safePool({ connectionString: url, max: 4 }), url };
+  // Bootstrap-role connection to a DERIVED database: pass the
+  // derived-disposable-database policy before the pool exists. The URL is
+  // produced by the same policy so `activeUrl` cannot drift from the pool.
+  const pool = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    name,
+    DEK_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 4 }),
+  );
+  const url = deriveDisposableDatabaseUrl(bootstrapUrl, name, DEK_DERIVED_POLICY);
+  return { name, pool, url };
 }
 
 async function dropDatabase(name: string): Promise<void> {
+  // Re-verify immediately before DROP DATABASE on a dedicated connection.
+  assertDisposableBootstrapTarget(bootstrapUrl);
   const client = await bootstrap!.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      client.query(sql),
+    );
     await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
   } finally {
     client.release();
@@ -172,13 +224,46 @@ async function provisionedDatabase(prefix: string): Promise<{ name: string; pool
 }
 
 /** A connected pool presenting the rewrap-operator principal. */
-function operatorPool(): Pool {
+async function operatorPool(): Promise<Pool> {
   // The connection authenticates as the bootstrap superuser on the active
   // test database and presents `ponte_rewrap_operator` via session-level
   // SET ROLE. No plaintext password is read or changed and no ALTER ROLE
   // PASSWORD is issued; the cluster-wide credential state is preserved by
   // construction. The stored verifier is read only for before/after
   // equality comparison.
+  //
+  // Derived-bootstrap-role protection: `activeUrl` must re-validate as the
+  // approved derivation (authority, `ponte_dwr_` prefix, bootstrap role)
+  // BEFORE any pool exists, and the derived target's server identity is
+  // verified on a real connection to that exact database before the
+  // principal pool — whose onConnect hook pins every connection with
+  // `SET ROLE` — is created. (The identity check must observe the
+  // authenticated bootstrap role, so it runs on the un-pinned verification
+  // connection; the principal pool then authenticates with the very same
+  // already-verified URL.)
+  const dbname = new URL(activeUrl!).pathname.slice(1);
+  deriveDisposableDatabaseUrl(bootstrapUrl, dbname, DEK_DERIVED_POLICY);
+  const verifyPool = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    dbname,
+    DEK_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 1 }),
+  );
+  try {
+    const probe = await verifyPool.connect();
+    try {
+      await verifyDerivedDisposableDatabase(
+        bootstrapUrl,
+        dbname,
+        (identitySql) => probe.query(identitySql),
+        DEK_DERIVED_POLICY,
+      );
+    } finally {
+      probe.release();
+    }
+  } finally {
+    await verifyPool.end().catch(() => {});
+  }
   return principalPool(activeUrl!, REWRAP_OPERATOR_ROLE);
 }
 
@@ -1202,7 +1287,7 @@ describe("Phase 2D.2.3 dek wrapping revisions", { skip: !provisioned }, () => {
     // ROLE on the operator pool). The AckLossPool lets the COMMIT reach
     // PostgreSQL — so the revision is genuinely committed — and then throws
     // an ambiguous connection error, modelling a lost acknowledgement.
-    const op = operatorPool();
+    const op = await operatorPool();
     try {
       const input: AppendRevisionInput = {
         evidenceRecordId: evidenceId,
@@ -1253,7 +1338,7 @@ describe("Phase 2D.2.3 dek wrapping revisions", { skip: !provisioned }, () => {
     // The COMMIT acknowledgement fails BEFORE PostgreSQL commits. The open
     // transaction is destroyed with the client, so the server rolls it back
     // and the operation is never applied.
-    const op = operatorPool();
+    const op = await operatorPool();
     try {
       const input: AppendRevisionInput = {
         evidenceRecordId: evidenceId,

@@ -37,6 +37,11 @@ import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
 import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapPool,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
+import {
   runDatabaseOperation,
   resolveProvisioningAivenDirect,
 } from "../scripts/database-operation-runner";
@@ -75,6 +80,13 @@ const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 const adminUrl =
   process.env.PONTE_ADMIN_DATABASE_URL ?? process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 const provisioned = Boolean(bootstrapUrl);
+/** Verifies the bootstrap server's identity immediately before a mutation. */
+async function verifyBootstrap(): Promise<void> {
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap!.query(sql),
+  );
+}
+
 const cliRunnable = Boolean(adminUrl);
 
 let bootstrap: Pool | undefined;
@@ -90,7 +102,11 @@ const noMigrations = async () => ({
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl!, max: 1 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl);
+  await verifyBootstrap();
 
   // Ensure the three provider-managed logins exist with the approved
   // attributes (the CI control-plane fixture creates them; locally the
@@ -108,8 +124,10 @@ before(async () => {
       .then((r) => (r.rowCount ?? 0) > 0)
       .catch(() => false);
     if (exists) {
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${role} ${attrs}`).catch(() => {});
     } else {
+      await verifyBootstrap();
       await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
     }
   }
@@ -121,10 +139,12 @@ before(async () => {
       .then((r) => (r.rowCount ?? 0) > 0)
       .catch(() => false);
     if (exists) {
+      await verifyBootstrap();
       await bootstrap
         .query(`ALTER ROLE ${role} ${ADMIN_ATTRIBUTES}`)
         .catch(() => {});
     } else {
+      await verifyBootstrap();
       await bootstrap.query(`CREATE ROLE ${role} ${ADMIN_ATTRIBUTES}`);
     }
   }
@@ -137,9 +157,11 @@ before(async () => {
     .then((r) => (r.rowCount ?? 0) > 0)
     .catch(() => false);
   if (!postgresExists) {
+    await verifyBootstrap();
     await bootstrap.query(`CREATE ROLE postgres SUPERUSER LOGIN`);
     createdPostgresGrantor = true;
   }
+  await verifyBootstrap();
   await bootstrap
     .query(`GRANT ${REWRAP_OPERATOR_ROLE} TO postgres WITH ADMIN TRUE`)
     .catch(() => {});
@@ -154,18 +176,22 @@ after(async () => {
   // test roles and the test grantor superuser.
   for (const role of providerLogins) {
     for (const member of [ADMIN_ROLE, OTHER_ADMIN_ROLE, "postgres"]) {
+      await verifyBootstrap();
       await bootstrap
         .query(`REVOKE ${role} FROM ${member} CASCADE`)
         .catch(() => {});
     }
   }
+  await verifyBootstrap();
   await bootstrap
     .query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`)
     .catch(() => {});
   for (const role of [ADMIN_ROLE, OTHER_ADMIN_ROLE]) {
+    await verifyBootstrap();
     await bootstrap.query(`DROP ROLE IF EXISTS ${role}`).catch(() => {});
   }
   if (createdPostgresGrantor) {
+    await verifyBootstrap();
     await bootstrap.query(`DROP ROLE IF EXISTS postgres`).catch(() => {});
   }
   await bootstrap.end().catch(() => {});
@@ -174,15 +200,24 @@ after(async () => {
 /** Creates a fresh database owned by `ownerRole`, plus a pool as that role. */
 async function createFreshDb(ownerRole: string): Promise<{ name: string; pool: Pool }> {
   const name = `aiven_mode_${randomUUID().slice(0, 8)}`;
+  await verifyBootstrap();
   await bootstrap!.query(`CREATE DATABASE ${name}`);
   const setup = await bootstrap!.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      setup.query(sql),
+    );
     // The provisioning identity owns the database (the Aiven avnadmin model),
     // which is what makes the database ACL steps legal for a non-superuser.
     await setup.query(`ALTER DATABASE ${name} OWNER TO ${ownerRole}`);
   } finally {
     setup.release();
   }
+  // Narrow exception (non-bootstrap role): this pool authenticates as the
+  // suite's provisioning owner role — never the bootstrap role — so the
+  // derived bootstrap-role policy does not apply; the database was just
+  // created and owner-altered over a verified bootstrap connection above,
+  // and the host/port authority comes from the approved bootstrap URL.
   const pool = safePool({
     host: new URL(bootstrapUrl!).hostname,
     port: new URL(bootstrapUrl!).port ? Number(new URL(bootstrapUrl!).port) : 5432,
@@ -194,6 +229,7 @@ async function createFreshDb(ownerRole: string): Promise<{ name: string; pool: P
 }
 
 async function dropDb(name: string): Promise<void> {
+  await verifyBootstrap();
   await bootstrap!.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
 }
 
@@ -204,6 +240,13 @@ async function grantAivenAdminMembership(role: string): Promise<void> {
   // user" and PG 18's relaxed rule), and GRANTED BY records grantor=postgres.
   const client = await bootstrap!.connect();
   try {
+    // Identity is verified on this exact connection immediately before the
+    // pinned `SET ROLE` session: mid-session verification is impossible by
+    // design (the identity check observes `current_user`, which the pin
+    // changes), so the session's GRANT runs under this verification.
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      client.query(sql),
+    );
     await client.query(`SET ROLE postgres`);
     await client.query(
       `GRANT ${REWRAP_OPERATOR_ROLE} TO ${role} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY postgres`,
@@ -246,6 +289,7 @@ const ADMIN_OPTION_ROLES = [
 
 async function grantGroupRoleAdmin(adminRole: string): Promise<void> {
   for (const role of ADMIN_OPTION_ROLES) {
+    await verifyBootstrap();
     await bootstrap!
       .query(`GRANT ${role} TO ${adminRole} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
       .catch(() => {});
@@ -254,6 +298,7 @@ async function grantGroupRoleAdmin(adminRole: string): Promise<void> {
 
 async function revokeGroupRoleAdmin(adminRole: string): Promise<void> {
   for (const role of ADMIN_OPTION_ROLES) {
+    await verifyBootstrap();
     await bootstrap!.query(`REVOKE ${role} FROM ${adminRole} CASCADE`).catch(() => {});
   }
 }
@@ -387,9 +432,11 @@ test("CLI in aiven-direct mode rejects a non-superuser identity other than avnad
   // The CLI connects as the non-superuser administrator; it needs CONNECT on
   // the shared database and ADMIN OPTION on ponte_rewrap_operator for the
   // NOINHERIT step to reach the identity check.
+  await verifyBootstrap();
   await bootstrap!.query(
     `GRANT CONNECT ON DATABASE ${new URL(adminUrl!).pathname.replace(/^\//, "")} TO ${OTHER_ADMIN_ROLE}`,
   );
+  await verifyBootstrap();
   await bootstrap!.query(
     `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH ADMIN TRUE`,
   );
@@ -408,9 +455,11 @@ test("CLI in aiven-direct mode rejects a non-superuser identity other than avnad
     assert.match(result.stderr, /avnadmin provisioning identity/);
     assert.doesNotMatch(result.stdout, /phase phase1 applied/);
   } finally {
+    await verifyBootstrap();
     await bootstrap!.query(
       `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${OTHER_ADMIN_ROLE} CASCADE`,
     ).catch(() => {});
+    await verifyBootstrap();
     await bootstrap!.query(
       `REVOKE CONNECT ON DATABASE ${new URL(adminUrl!).pathname.replace(/^\//, "")} FROM ${OTHER_ADMIN_ROLE}`,
     ).catch(() => {});
@@ -424,7 +473,9 @@ test("CLI in aiven-direct mode rejects a non-superuser identity other than avnad
 test("runner in aiven-direct mode rejects a non-superuser identity other than avnadmin", {
   skip: !provisioned,
 }, async () => {
+  await verifyBootstrap();
   await bootstrap!.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
+  await verifyBootstrap();
   await bootstrap!.query(
     `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH ADMIN TRUE`,
   );
@@ -448,6 +499,7 @@ test("runner in aiven-direct mode rejects a non-superuser identity other than av
     await fresh.pool.end().catch(() => {});
     await dropDb(fresh.name);
     await revokeGroupRoleAdmin(OTHER_ADMIN_ROLE);
+    await verifyBootstrap();
     await bootstrap!.query(
       `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${OTHER_ADMIN_ROLE} CASCADE`,
     ).catch(() => {});
@@ -457,6 +509,7 @@ test("runner in aiven-direct mode rejects a non-superuser identity other than av
 test("runner in aiven-direct mode accepts the intended non-superuser avnadmin identity", {
   skip: !provisioned,
 }, async () => {
+  await verifyBootstrap();
   await bootstrap!.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
   await grantAivenAdminMembership(ADMIN_ROLE);
   await grantGroupRoleAdmin(ADMIN_ROLE);
@@ -477,6 +530,7 @@ test("runner in aiven-direct mode accepts the intended non-superuser avnadmin id
     await fresh.pool.end().catch(() => {});
     await dropDb(fresh.name);
     await revokeGroupRoleAdmin(ADMIN_ROLE);
+    await verifyBootstrap();
     await bootstrap!.query(
       `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} CASCADE`,
     ).catch(() => {});
@@ -486,6 +540,7 @@ test("runner in aiven-direct mode accepts the intended non-superuser avnadmin id
 test("runner in neon-pooler mode preserves the existing behaviour for a non-avnadmin administrator", {
   skip: !provisioned,
 }, async () => {
+  await verifyBootstrap();
   await bootstrap!.query(
     `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH ADMIN TRUE`,
   );
@@ -505,6 +560,7 @@ test("runner in neon-pooler mode preserves the existing behaviour for a non-avna
     await fresh.pool.end().catch(() => {});
     await dropDb(fresh.name);
     await revokeGroupRoleAdmin(OTHER_ADMIN_ROLE);
+    await verifyBootstrap();
     await bootstrap!.query(
       `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${OTHER_ADMIN_ROLE} CASCADE`,
     ).catch(() => {});
@@ -514,6 +570,7 @@ test("runner in neon-pooler mode preserves the existing behaviour for a non-avna
 test("runner with an unset provider selector preserves the existing behaviour", {
   skip: !provisioned,
 }, async () => {
+  await verifyBootstrap();
   await bootstrap!.query(
     `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH ADMIN TRUE`,
   );
@@ -533,6 +590,7 @@ test("runner with an unset provider selector preserves the existing behaviour", 
     await fresh.pool.end().catch(() => {});
     await dropDb(fresh.name);
     await revokeGroupRoleAdmin(OTHER_ADMIN_ROLE);
+    await verifyBootstrap();
     await bootstrap!.query(
       `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${OTHER_ADMIN_ROLE} CASCADE`,
     ).catch(() => {});

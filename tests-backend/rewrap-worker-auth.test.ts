@@ -33,6 +33,11 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapPool,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 import { applyMigrations } from "../scripts/migrate";
 import {
   APP_LOGIN_ROLE,
@@ -46,6 +51,23 @@ import {
 } from "../src/server/rewrap/worker";
 
 const isolatedUrl = process.env.PONTE_ISOLATED_REWRAP_AUTH_DATABASE_URL;
+
+/**
+ * Exact-address discovery variable for the ISOLATED rewrap-auth cluster
+ * (host port 5433). The main service's discovered address
+ * (`PONTE_CI_POSTGRES_SERVER_ADDR`) is never accepted as proof of this
+ * cluster's identity: the workflow discovers each host port's container
+ * separately, and verification below fails closed if this variable is
+ * missing or malformed.
+ */
+const ISOLATED_CI_ADDRESS_VARIABLE = "PONTE_CI_ISOLATED_POSTGRES_SERVER_ADDR";
+
+/** Verifies the isolated cluster's server identity before a mutation. */
+async function verifyIsolatedServer(pool: Pool): Promise<void> {
+  await verifyDisposableBootstrapServer(isolatedUrl, (sql) => pool.query(sql), {
+    addressVariable: ISOLATED_CI_ADDRESS_VARIABLE,
+  });
+}
 const provisioned = Boolean(isolatedUrl);
 
 let superuserPool: Pool | undefined;
@@ -77,7 +99,12 @@ function quoteSqlLiteral(value: string): string {
  * URL is passed to pg directly; it is never logged.
  */
 function createSuperuserPool(connectionString: string): Pool {
-  return safePool({ connectionString, max: 2 });
+  // Layer 1 (profile gate) runs before the pool exists: an unapproved
+  // isolated target must be rejected before any CREATE/ALTER ROLE below.
+  assertDisposableBootstrapTarget(connectionString);
+  return guardedBootstrapPool(connectionString, (config) =>
+    safePool({ ...config, max: 2 }),
+  );
 }
 
 before(async () => {
@@ -97,14 +124,17 @@ before(async () => {
     [MIGRATOR_ROLE, "LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
     [REWRAP_OPERATOR_ROLE, "LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"],
   ];
+  await verifyIsolatedServer(superuserPool);
   for (const [role, attrs] of fixtureSpecs) {
     const exists = await superuserPool
       .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
       .then((r) => (r.rowCount ?? 0) > 0)
       .catch(() => false);
     if (exists) {
+      await verifyIsolatedServer(superuserPool);
       await superuserPool.query(`ALTER ROLE ${role} ${attrs}`).catch(() => {});
     } else {
+      await verifyIsolatedServer(superuserPool);
       await superuserPool.query(`CREATE ROLE ${role} ${attrs}`);
     }
   }
@@ -128,6 +158,7 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
     // (1) Provision the real worker role through the approved provisioning
     // path on the isolated cluster. Phase 1 creates ponte_rewrap_operator
     // as LOGIN NOINHERIT without a password.
+    await verifyIsolatedServer(superuserPool);
     await provisionDatabasePhase1(superuserPool, {
       allowScratchSchemaCreates: true,
     });
@@ -135,12 +166,14 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
     // (2) Apply migrations to create the sidecar table and SECURITY DEFINER
     // functions. This is required for the worker identity to be fully
     // provisioned.
+    await verifyIsolatedServer(superuserPool);
     await applyMigrations(superuserPool);
 
     // (3) Generate an ephemeral test-only password and set it ONLY on the
     // isolated cluster's operator role. This does NOT touch the shared CI
     // cluster's role password.
     const ephemeralPassword = generateEphemeralPassword();
+    await verifyIsolatedServer(superuserPool);
     await superuserPool.query(
       `ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD ${quoteSqlLiteral(ephemeralPassword)}`,
     );
@@ -159,6 +192,11 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
       `postgres://${REWRAP_OPERATOR_ROLE}:${encodeURIComponent(ephemeralPassword)}@`,
     );
 
+    // Narrow exception (non-bootstrap role): `operatorUrl` rewrites ONLY
+    // the credential portion of the approved isolated URL to present
+    // `ponte_rewrap_operator` — never the bootstrap role — so the derived
+    // bootstrap-role policy does not apply; the database remains the
+    // approved isolated profile database verified in before().
     operatorPool = safePool({ connectionString: operatorUrl, max: 2 });
 
     // (5) Verify the connection succeeds and reports the correct principal.
@@ -194,9 +232,11 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
       [REWRAP_OPERATOR_ROLE],
     );
     if (provisionCheck.rowCount === 0) {
+      await verifyIsolatedServer(superuserPool);
       await provisionDatabasePhase1(superuserPool, {
         allowScratchSchemaCreates: true,
       });
+      await verifyIsolatedServer(superuserPool);
       await applyMigrations(superuserPool);
     }
 
@@ -204,6 +244,7 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
     // (wrong) password. The wrong password must be rejected by PostgreSQL
     // authentication (PG 28P01 invalid_password).
     const correctPassword = generateEphemeralPassword();
+    await verifyIsolatedServer(superuserPool);
     await superuserPool.query(
       `ALTER ROLE ${REWRAP_OPERATOR_ROLE} PASSWORD ${quoteSqlLiteral(correctPassword)}`,
     );
@@ -219,6 +260,10 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
       `postgres://${REWRAP_OPERATOR_ROLE}:${encodeURIComponent(wrongPassword)}@`,
     );
 
+    // Narrow exception (non-bootstrap role): the deliberate wrong-password
+    // variant of the operator URL — same credential-only rewrite, same
+    // approved isolated profile database; it must fail authentication and
+    // never carries the bootstrap role.
     const wrongPool = safePool({ connectionString: wrongUrl, max: 1 });
     try {
       // The query must fail with an authentication error.

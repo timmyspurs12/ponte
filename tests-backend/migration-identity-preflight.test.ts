@@ -29,6 +29,14 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapClient,
+  guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 import { applyMigrations } from "../scripts/migrate";
 import {
   DEK_REWRAP_ROLE,
@@ -41,7 +49,17 @@ import {
 } from "../src/server/database-provisioning";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+
+/** Derived-disposable-database policy for this suite's fresh databases. */
+const MIGID_DERIVED_POLICY = { databasePrefix: "ponte_migid_" } as const;
 const provisioned = Boolean(bootstrapUrl);
+/** Verifies the bootstrap server's identity immediately before a mutation. */
+async function verifyBootstrap(): Promise<void> {
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap!.query(sql),
+  );
+}
+
 
 /** The bootstrap superuser connection, or undefined when not configured. */
 let bootstrap: Pool;
@@ -83,7 +101,11 @@ const LOGIN_ROLES = [APP_LOGIN_ROLE, MIGRATOR_ROLE, REWRAP_OPERATOR_ROLE];
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl);
+  await verifyBootstrap();
 });
 
 after(async () => {
@@ -92,9 +114,14 @@ after(async () => {
 
 /** Creates a fresh disposable database. */
 async function freshDatabase(prefix: string): Promise<{ name: string }> {
+  // Re-verify immediately before CREATE DATABASE on a dedicated connection.
+  assertDisposableBootstrapTarget(bootstrapUrl);
   const name = `ponte_migid_${prefix}_${randomUUID().slice(0, 8)}`;
   const admin = await bootstrap!.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`CREATE DATABASE ${name}`);
   } finally {
     admin.release();
@@ -104,9 +131,17 @@ async function freshDatabase(prefix: string): Promise<{ name: string }> {
 
 /** Drops a disposable database. */
 async function dropDatabase(name: string): Promise<void> {
-  const admin = new Pool({ connectionString: bootstrapUrl, max: 1 });
-  admin.on("error", () => {});
+  // Re-verify immediately before DROP DATABASE on the guarded connection.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  const admin = guardedBootstrapPool(bootstrapUrl, (config) => {
+    const pool = safePool(config);
+    pool.on("error", () => {});
+    return pool;
+  });
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
   } finally {
     await admin.end().catch(() => {});
@@ -119,9 +154,16 @@ async function dropDatabase(name: string): Promise<void> {
  * ponte_dek_rewrap persist across databases and must be removed.
  */
 async function dropTestRole(roleName: string): Promise<void> {
-  const admin = new Pool({ connectionString: bootstrapUrl, max: 1 });
-  admin.on("error", () => {});
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  const admin = guardedBootstrapPool(bootstrapUrl, (config) => {
+    const pool = safePool(config);
+    pool.on("error", () => {});
+    return pool;
+  });
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     // Revoke all memberships involving the test role in both directions.
     const members = await admin.query(
       `SELECT am.roleid::regrole::text AS r FROM pg_auth_members am
@@ -130,6 +172,9 @@ async function dropTestRole(roleName: string): Promise<void> {
       [roleName],
     );
     for (const row of members.rows as { r: string }[]) {
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        admin.query(sql),
+      );
       await admin
         .query(`REVOKE ${row.r} FROM ${roleName} CASCADE`)
         .catch(() => {});
@@ -141,12 +186,21 @@ async function dropTestRole(roleName: string): Promise<void> {
       [roleName],
     );
     for (const row of parents.rows as { m: string }[]) {
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        admin.query(sql),
+      );
       await admin
         .query(`REVOKE ${row.m} FROM ${roleName} CASCADE`)
         .catch(() => {});
     }
     // Drop owned objects and the role.
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`DROP OWNED BY ${roleName} CASCADE`).catch(() => {});
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`DROP ROLE IF EXISTS ${roleName}`).catch(() => {});
   } finally {
     await admin.end().catch(() => {});
@@ -168,13 +222,24 @@ async function setupDatabase(
   setupFn?: (admin: Pool, dbName: string) => Promise<void>,
 ): Promise<{ name: string; pool: Pool; admin: Pool }> {
   const { name } = await freshDatabase(prefix);
-  const connBase = bootstrapUrl!.replace(/\/[^/]*$/, "");
 
-  // Create the minimal PONTE roles on the fresh database.
-  const adminPool = safePool({
-    connectionString: `${connBase}/${name}`,
-    max: 1,
-  });
+  // Derived BOOTSTRAP-ROLE connection (bootstrap credentials, fresh
+  // `ponte_migid_` database): pass the derived-disposable-database policy
+  // before the pool exists, then verify identity on this pool — the pool
+  // the CREATE ROLE/GRANT statements below run on — before its first
+  // mutation.
+  const adminPool = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    name,
+    MIGID_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 1 }),
+  );
+  await verifyDerivedDisposableDatabase(
+    bootstrapUrl,
+    name,
+    (identitySql) => adminPool.query(identitySql),
+    MIGID_DERIVED_POLICY,
+  );
   for (const role of ALL_ROLES) {
     const isLogin = LOGIN_ROLES.includes(role);
     if (isLogin) {
@@ -207,6 +272,11 @@ async function setupDatabase(
   // Create a pool connecting as the test role. The `options` parameter
   // sets search_path at connection time so it persists across every
   // connection the pool hands out (including the one applyMigrations uses).
+  // Narrow exception (non-bootstrap role): this pool authenticates as the
+  // suite's generated test role — never the bootstrap role — so the
+  // derived bootstrap-role policy does not apply; the fresh database and
+  // its role grants were created over the verified derived bootstrap pool
+  // above.
   const pool = safePool({
     host: bootstrapParams!.host,
     port: bootstrapParams!.port,
@@ -483,11 +553,20 @@ describe("migration-identity preflight", () => {
     if (!provisioned) return; // skip
 
     const { name } = await freshDatabase("superuser");
-    const connBase = bootstrapUrl!.replace(/\/[^/]*$/, "");
-    const adminPool = safePool({
-      connectionString: `${connBase}/${name}`,
-      max: 1,
-    });
+    // Derived BOOTSTRAP-ROLE connection: same derived-disposable-database
+    // policy as setupDatabase, verified before the role loop below.
+    const adminPool = guardedDerivedBootstrapPool(
+      bootstrapUrl,
+      name,
+      MIGID_DERIVED_POLICY,
+      (config) => safePool({ ...config, max: 1 }),
+    );
+    await verifyDerivedDisposableDatabase(
+      bootstrapUrl,
+      name,
+      (identitySql) => adminPool.query(identitySql),
+      MIGID_DERIVED_POLICY,
+    );
 
     try {
       // Create minimal PONTE roles.
@@ -511,11 +590,18 @@ describe("migration-identity preflight", () => {
 
       // Run migrations as the bootstrap superuser. The `options` parameter
       // sets search_path at connection time.
-      const superPool = safePool({
-        connectionString: `${connBase}/${name}`,
-        max: 2,
-        options: `-c search_path=${name}_schema`,
-      });
+      const superPool = guardedDerivedBootstrapPool(
+        bootstrapUrl,
+        name,
+        MIGID_DERIVED_POLICY,
+        (config) => safePool({ ...config, max: 2, options: `-c search_path=${name}_schema` }),
+      );
+      await verifyDerivedDisposableDatabase(
+        bootstrapUrl,
+        name,
+        (identitySql) => superPool.query(identitySql),
+        MIGID_DERIVED_POLICY,
+      );
       const result = await applyMigrations(superPool);
       assert.ok(
         result.applied.length > 0,

@@ -40,6 +40,13 @@ import { randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import { safePool } from "./helpers/safe-pool";
 import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
+import {
   applyProvisioningPhase1,
   provisionDatabasePhase1,
   provisionDatabasePhase2,
@@ -83,6 +90,9 @@ function parsePgUrl(url: string): {
 /** The bootstrap superuser connection string, or undefined when not configured. */
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 
+/** Derived-disposable-database policy for this suite's fresh databases. */
+const AIVEN_P1_DERIVED_POLICY = { databasePrefix: "aiven_p1_" } as const;
+
 /** Parsed bootstrap connection parameters (for connecting to disposable DBs). */
 const bootstrapParams = bootstrapUrl
   ? parsePgUrl(bootstrapUrl)
@@ -102,6 +112,13 @@ const ADMIN_ROLE = AIVEN_ADMIN_ROLE;
 let createdPostgresGrantor = false;
 
 const provisioned = Boolean(bootstrapUrl);
+/** Verifies the bootstrap server's identity immediately before a mutation. */
+async function verifyBootstrap(): Promise<void> {
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap!.query(sql),
+  );
+}
+
 
 /**
  * Roles the fixture grants the test administrator explicit ADMIN OPTION on:
@@ -136,7 +153,11 @@ const providerLoginSpecs: Array<[string, string]> = [
 
 before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl);
+  await verifyBootstrap();
 
   // Clean up any leftover state from previous runs using supported SQL
   // operations only. Group roles are NOT dropped — the ADP step creates
@@ -158,15 +179,18 @@ before(async () => {
   // needed by other backend tests, so re-grant it to provider logins
   // immediately after (Phase 1 itself grants CONNECT).
   for (const role of allRoles) {
+    await verifyBootstrap();
     await bootstrap
       .query(`REVOKE ALL ON DATABASE ${dbname} FROM ${role}`)
       .catch(() => {});
   }
   for (const role of providerLogins) {
+    await verifyBootstrap();
     await bootstrap
       .query(`GRANT CONNECT ON DATABASE ${dbname} TO ${role}`)
       .catch(() => {});
   }
+  await verifyBootstrap();
   await bootstrap
     .query(`ALTER SCHEMA ${PONTE_SCHEMA} OWNER TO ${bootstrapUser}`)
     .catch(() => {});
@@ -179,6 +203,7 @@ before(async () => {
         `SELECT am.member::regrole::text AS member FROM pg_auth_members am WHERE am.roleid = '${role}'::regrole`,
       );
       for (const row of members.rows) {
+        await verifyBootstrap();
         await bootstrap
           .query(`REVOKE ${role} FROM ${row.member} CASCADE`)
           .catch(() => {});
@@ -192,6 +217,7 @@ before(async () => {
         `SELECT am.roleid::regrole::text AS granted FROM pg_auth_members am WHERE am.member = '${role}'::regrole`,
       );
       for (const row of m.rows) {
+        await verifyBootstrap();
         await bootstrap
           .query(`REVOKE ${row.granted} FROM ${role} CASCADE`)
           .catch(() => {});
@@ -203,6 +229,7 @@ before(async () => {
   // Reset attributes of existing SQL-managed group roles (corrects drift
   // from prior runs). The bootstrap superuser can ALTER any role.
   for (const role of SQL_MANAGED_GROUP_ROLES) {
+    await verifyBootstrap();
     await bootstrap
       .query(
         `ALTER ROLE ${role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`,
@@ -219,12 +246,14 @@ before(async () => {
     .then((r) => (r.rowCount ?? 0) > 0)
     .catch(() => false);
   if (adminExists) {
+    await verifyBootstrap();
     await bootstrap
       .query(
         `ALTER ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
       )
       .catch(() => {});
   } else {
+    await verifyBootstrap();
     await bootstrap.query(
       `CREATE ROLE ${ADMIN_ROLE} LOGIN CREATEROLE CREATEDB REPLICATION NOSUPERUSER NOBYPASSRLS`,
     );
@@ -236,6 +265,7 @@ before(async () => {
   // submission roles need the same rows: Phase 1's `alter-role:*` and
   // `membership:anchor-*` steps run as this identity.
   for (const role of ADMIN_OPTION_ROLES) {
+    await verifyBootstrap();
     await bootstrap
       .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
       .catch(() => {});
@@ -264,6 +294,7 @@ before(async () => {
     .then((r) => (r.rowCount ?? 0) > 0)
     .catch(() => false);
   if (!postgresGrantorExists) {
+    await verifyBootstrap();
     await bootstrap.query(`CREATE ROLE postgres SUPERUSER LOGIN`);
     createdPostgresGrantor = true;
   }
@@ -314,10 +345,12 @@ before(async () => {
       .then((r) => (r.rowCount ?? 0) > 0)
       .catch(() => false);
     if (exists) {
+      await verifyBootstrap();
       await bootstrap
         .query(`ALTER ROLE ${role} ${attrs}`)
         .catch(() => {});
     } else {
+      await verifyBootstrap();
       await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
     }
   }
@@ -325,6 +358,7 @@ before(async () => {
   // `postgres` qualifies as the GRANTED BY grantor. The bootstrap
   // superuser can grant ADMIN OPTION on any role.
   for (const role of providerLogins) {
+    await verifyBootstrap();
     await bootstrap
       .query(`GRANT ${role} TO postgres WITH ADMIN TRUE`)
       .catch(() => {});
@@ -334,6 +368,12 @@ before(async () => {
   // SET ROLE postgres satisfies both. All grants run on one pinned client.
   const grantorClient = await bootstrap.connect();
   try {
+    // Identity verified on this exact connection immediately before
+    // the pinned SET ROLE session (mid-session verification observes
+    // current_user, which the pin changes).
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      grantorClient.query(sql),
+    );
     await grantorClient.query(`SET ROLE postgres`);
     for (const role of providerLogins) {
       await grantorClient.query(
@@ -389,6 +429,7 @@ before(async () => {
 
   // Drop unexpected_member if possible (used by failure-injection tests).
   try {
+    await verifyBootstrap();
     await bootstrap.query(`DROP ROLE IF EXISTS unexpected_member`);
   } catch {
     // Ignore — dependencies may prevent the drop.
@@ -399,6 +440,10 @@ before(async () => {
   // (port 5435) and GitHub Actions PostgreSQL (port 5432) without
   // hardcoding either environment. The admin connects without a password
   // because CI uses trust host authentication.
+  // Narrow exception (non-bootstrap role): this pool authenticates as the
+  // suite's ADMIN_ROLE — never the bootstrap role — against the bootstrap
+  // database itself, so the derived bootstrap-role policy does not apply.
+  // Its authority derives from the approved bootstrap URL gated above.
   adminPool = safePool({
     host: bootstrapParams!.host,
     port: bootstrapParams!.port,
@@ -422,6 +467,7 @@ after(async () => {
     // any dependent grants). This targets only the test admin, not the
     // permanent PONTE memberships.
     for (const role of ADMIN_OPTION_ROLES) {
+      await verifyBootstrap();
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
         .catch(() => {});
@@ -429,12 +475,14 @@ after(async () => {
     // Revoke the admin's ADMIN OPTION memberships on the provider-managed
     // logins this suite created (granted via the test `postgres` grantor).
     for (const role of providerLogins) {
+      await verifyBootstrap();
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
         .catch(() => {});
     }
     for (const role of [ADMIN_ROLE, "unexpected_member"]) {
       try {
+        await verifyBootstrap();
         await bootstrap.query(`DROP ROLE IF EXISTS ${role}`);
       } catch {
         // Ignore — dependencies may prevent the drop.
@@ -455,11 +503,13 @@ after(async () => {
       // changes are needed since GRANTED BY records the grantor
       // independently of role ownership.
       for (const role of providerLogins) {
+        await verifyBootstrap();
         await bootstrap
           .query(`REVOKE ${role} FROM postgres CASCADE`)
           .catch(() => {});
       }
       try {
+        await verifyBootstrap();
         await bootstrap.query(`DROP ROLE IF EXISTS postgres`);
       } catch {
         // Ignore — dependencies may still prevent the drop.
@@ -473,6 +523,7 @@ after(async () => {
     // by other backend tests. Re-run Phase 1 on the bootstrap (CI
     // superuser) connection to restore the approved membership graph,
     // CONNECT grants, and schema ownership.
+    await verifyBootstrap();
     await provisionDatabasePhase1(bootstrap, {
       allowScratchSchemaCreates: true,
     }).catch(() => {});
@@ -487,6 +538,7 @@ after(async () => {
     // bootstrap superuser, so this cleanup is a no-op. Revoke the
     // stale membership here to keep the local environment clean.
     const afterBootstrapUser = new URL(bootstrapUrl!).username || "postgres";
+    await verifyBootstrap();
     await bootstrap
       .query(`REVOKE ${OWNER_ROLE} FROM ${afterBootstrapUser} CASCADE`)
       .catch(() => {});
@@ -496,6 +548,7 @@ after(async () => {
     // Phase 2 function EXECUTE grants). Phase 1 only restores CONNECT
     // and memberships — Phase 2 must be re-run to restore the approved
     // object-privilege matrix that subsequent backend tests depend on.
+    await verifyBootstrap();
     await provisionDatabasePhase2(bootstrap, {
       allowScratchSchemaCreates: true,
     }).catch(() => {});
@@ -558,14 +611,23 @@ after(async () => {
 /** Creates a fresh database owned by the admin, with public schema owned by admin. */
 async function createFreshDb(): Promise<{ name: string; pool: Pool }> {
   const name = `aiven_p1_${randomUUID().slice(0, 8)}`;
+  await verifyBootstrap();
   await bootstrap.query(`CREATE DATABASE ${name}`);
   // Admin owns public (like Aiven avnadmin).
   const setup = await bootstrap.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      setup.query(sql),
+    );
     await setup.query(`ALTER DATABASE ${name} OWNER TO ${ADMIN_ROLE}`);
   } finally {
     setup.release();
   }
+  // Narrow exception (non-bootstrap role): this pool authenticates as the
+  // suite's ADMIN_ROLE (the Aiven avnadmin model), not the bootstrap role,
+  // so the derived bootstrap-role policy does not apply; the database was
+  // just created and owner-altered over a verified bootstrap connection
+  // above, and its authority derives from the approved bootstrap URL.
   const pool = safePool({
     host: bootstrapParams!.host,
     port: bootstrapParams!.port,
@@ -578,6 +640,7 @@ async function createFreshDb(): Promise<{ name: string; pool: Pool }> {
 
 /** Drops a database, forcing connections closed. */
 async function dropDb(name: string): Promise<void> {
+  await verifyBootstrap();
   await bootstrap.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
 }
 
@@ -594,6 +657,7 @@ async function dropDb(name: string): Promise<void> {
 async function hideProviderRole(role: string): Promise<void> {
   const backup = `${role}_test_hidden`;
   // Rename away so the preflight sees the role as missing.
+  await verifyBootstrap();
   await bootstrap
     .query(`ALTER ROLE ${role} RENAME TO ${backup}`)
     .catch(() => {});
@@ -608,6 +672,7 @@ async function restoreProviderLogin(role: string, attrs: string): Promise<void> 
     .then((r) => (r.rowCount ?? 0) > 0)
     .catch(() => false);
   if (backupExists) {
+    await verifyBootstrap();
     await bootstrap
       .query(`ALTER ROLE ${backup} RENAME TO ${role}`)
       .catch(() => {});
@@ -618,8 +683,10 @@ async function restoreProviderLogin(role: string, attrs: string): Promise<void> 
     .then((r) => (r.rowCount ?? 0) > 0)
     .catch(() => false);
   if (exists) {
+    await verifyBootstrap();
     await bootstrap.query(`ALTER ROLE ${role} ${attrs}`).catch(() => {});
   } else {
+    await verifyBootstrap();
     await bootstrap.query(`CREATE ROLE ${role} ${attrs}`);
   }
 }
@@ -659,15 +726,32 @@ async function provisionFreshAsSuperuser(): Promise<{
   report: ProvisioningReport;
 }> {
   const name = `aiven_p1_${randomUUID().slice(0, 8)}`;
+  await verifyBootstrap();
   await bootstrap.query(`CREATE DATABASE ${name}`);
-  const superPool = safePool({
-    host: bootstrapParams!.host,
-    port: bootstrapParams!.port,
-    user: new URL(bootstrapUrl!).username || "postgres",
-    database: name,
-    max: 1,
-  });
+  // Derived BOOTSTRAP-ROLE connection (user = the approved bootstrap
+  // role, database = the fresh `aiven_p1_` database): it must pass the
+  // derived-disposable-database policy — approved bootstrap authority
+  // preserved, `aiven_p1_` prefix, bootstrap role — before the pool
+  // exists. Manually assembling host/port/user from `bootstrapParams`
+  // must not bypass that policy.
+  const superPool = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    name,
+    AIVEN_P1_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 1 }),
+  );
   try {
+    // Identity verified on a real connection from THIS pool — the pool
+    // provisionDatabasePhase1 mutates through — before its first
+    // statement: bootstrap role, current_database() == the derived
+    // database, exact CI/loopback peer. Verifying the original bootstrap
+    // pool does NOT verify this separately constructed pool.
+    await verifyDerivedDisposableDatabase(
+      bootstrapUrl,
+      name,
+      (identitySql) => superPool.query(identitySql),
+      AIVEN_P1_DERIVED_POLICY,
+    );
     const report = await provisionDatabasePhase1(superPool, {
       allowScratchSchemaCreates: false,
       aivenDirect: false,
@@ -892,6 +976,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
 
   test("6. Unsafe provider-login attributes fail closed", async () => {
     // Make ponte_app_login a superuser.
+    await verifyBootstrap();
     await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} SUPERUSER`);
     try {
       const { name, pool } = await createFreshDb();
@@ -906,6 +991,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
         await dropDb(name);
       }
     } finally {
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`);
     }
   });
@@ -935,6 +1021,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // OPTION authority, then read the catalog back to verify rolinherit=false.
     // The fixture creates ponte_rewrap_operator with INHERIT=true, so this
     // test exercises the reconciliation directly.
+    await verifyBootstrap();
     await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
     try {
       const { db, pool, report } = await provisionFresh();
@@ -958,6 +1045,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
         await dropDb(db);
       }
     } finally {
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
     }
   });
@@ -968,7 +1056,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       // Inject a membership ON ponte_rewrap_operator from a non-admin
       // identity. The new policy allows only the Aiven administrator
       // (current_user), so any other member must fail closed.
+      await verifyBootstrap();
       await bootstrap.query(`CREATE ROLE unexpected_member LOGIN`);
+      await verifyBootstrap();
       await bootstrap.query(
         `GRANT ${REWRAP_OPERATOR_ROLE} TO unexpected_member WITH INHERIT TRUE, SET FALSE`,
       );
@@ -981,7 +1071,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       await pool.end().catch(() => {});
       await dropDb(name);
+      await verifyBootstrap();
       await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM unexpected_member`).catch(() => {});
+      await verifyBootstrap();
       await bootstrap.query(`DROP ROLE IF EXISTS unexpected_member`).catch(() => {});
     }
   });
@@ -1015,7 +1107,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     const { name, pool } = await createFreshDb();
     try {
       // Create a role and grant it ADMIN OPTION on ponte_owner.
+      await verifyBootstrap();
       await bootstrap.query(`CREATE ROLE unexpected_member LOGIN`);
+      await verifyBootstrap();
       await bootstrap.query(
         `GRANT ${OWNER_ROLE} TO unexpected_member WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
       );
@@ -1028,7 +1122,9 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       await pool.end().catch(() => {});
       await dropDb(name);
+      await verifyBootstrap();
       await bootstrap.query(`REVOKE ${OWNER_ROLE} FROM unexpected_member`).catch(() => {});
+      await verifyBootstrap();
       await bootstrap.query(`DROP ROLE IF EXISTS unexpected_member`).catch(() => {});
     }
   });
@@ -1074,15 +1170,23 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       // Use a superuser connection to the disposable database for the
       // GRANT and verification (pg_proc is per-database, so the check must
       // run against the same database where the function is created).
-      const suClient = new Pool({
-        host: bootstrapParams!.host,
-        port: bootstrapParams!.port,
-        user: bootstrapParams!.user,
-        password: bootstrapParams!.password,
-        database: db,
-        max: 1,
-      });
+      // Derived BOOTSTRAP-ROLE connection to the fresh database: same
+      // derived-disposable-database policy as provisionFreshAsSuperuser.
+      const suClient = guardedDerivedBootstrapPool(
+        bootstrapUrl,
+        db,
+        AIVEN_P1_DERIVED_POLICY,
+        (config) => new Pool(config),
+      );
       try {
+        // Identity verified on THIS pool before its first mutation (the
+        // GRANT below) — not merely on the original bootstrap pool.
+        await verifyDerivedDisposableDatabase(
+          bootstrapUrl,
+          db,
+          (identitySql) => suClient.query(identitySql),
+          AIVEN_P1_DERIVED_POLICY,
+        );
         // Grant ponte_owner to admin (temp, for testing) and create a function.
         await suClient.query(`GRANT ${OWNER_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET TRUE`);
         const adminClient = await pool.connect();
@@ -1194,6 +1298,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
 
   test("16. All temporary changes disappear after injected failures", async () => {
     // Inject a failure: make ponte_app_login a superuser (provider drift).
+    await verifyBootstrap();
     await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} SUPERUSER`);
     try {
       const { name, pool } = await createFreshDb();
@@ -1221,6 +1326,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       );
       assert.equal(check.rowCount, 0, "no temp SET-enabled memberships on SQL-managed group roles after failure");
     } finally {
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`);
     }
   });
@@ -1298,10 +1404,17 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // with INHERIT=false (the observed pattern requires INHERIT=true).
     // Use SET ROLE postgres + GRANTED BY postgres so the grantor is
     // postgres (the failure is about wrong options, not wrong grantor).
+    await verifyBootstrap();
     await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
     {
       const grantClient = await bootstrap.connect();
       try {
+        // Identity verified on this exact connection immediately before
+        // the pinned SET ROLE session (mid-session verification observes
+        // current_user, which the pin changes).
+        await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+          grantClient.query(sql),
+        );
         await grantClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
         await grantClient.query(
           `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
@@ -1325,10 +1438,17 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       }
     } finally {
       // Restore the correct membership for subsequent tests.
+      await verifyBootstrap();
       await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
       {
         const restoreClient = await bootstrap.connect();
         try {
+          // Identity verified on this exact connection immediately before
+          // the pinned SET ROLE session (mid-session verification observes
+          // current_user, which the pin changes).
+          await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+            restoreClient.query(sql),
+          );
           await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
           await restoreClient.query(
             `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
@@ -1393,6 +1513,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // reconciliation step bypasses the CREATEROLE and ADMIN OPTION
     // checks. This test provisions as the bootstrap superuser to
     // faithfully simulate the Neon path.
+    await verifyBootstrap();
     await bootstrap.query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE}`);
     // Also revoke the fixture's `postgres` ADMIN OPTION membership so
     // ponte_rewrap_operator truly has zero members for this test. The
@@ -1400,6 +1521,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // was already revoked above. Use CASCADE to clear any residual
     // dependency tracking that PostgreSQL maintains on the ADMIN OPTION
     // grant even after the dependent membership is removed.
+    await verifyBootstrap();
     await bootstrap
       .query(`REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${AIVEN_GRANTOR_ROLE} CASCADE`)
       .catch(() => {});
@@ -1409,6 +1531,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // current_user is the superuser, not avnadmin) does not see avnadmin
     // as an unexpected member.
     for (const role of ADMIN_OPTION_ROLES) {
+      await verifyBootstrap();
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
         .catch(() => {});
@@ -1434,12 +1557,19 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       // GRANTED BY postgres: the grantor must be the current user (PG 16)
       // or possessed of the role's privileges (PG 18). SET ROLE postgres
       // satisfies both versions.
+      await verifyBootstrap();
       await bootstrap
         .query(`GRANT ${REWRAP_OPERATOR_ROLE} TO ${AIVEN_GRANTOR_ROLE} WITH ADMIN TRUE`)
         .catch(() => {});
       {
         const restoreClient = await bootstrap.connect();
         try {
+          // Identity verified on this exact connection immediately before
+          // the pinned SET ROLE session (mid-session verification observes
+          // current_user, which the pin changes).
+          await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+            restoreClient.query(sql),
+          );
           await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
           await restoreClient.query(
             `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
@@ -1452,6 +1582,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       // Restore the test admin's ADMIN OPTION on SQL-managed group roles
       // and the anchor-submission roles.
       for (const role of ADMIN_OPTION_ROLES) {
+        await verifyBootstrap();
         await bootstrap
           .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
           .catch(() => {});
@@ -1540,6 +1671,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     {
       const revokeClient = await bootstrap.connect();
       try {
+        // Identity verified on this exact connection immediately before
+        // the pinned SET ROLE session (mid-session verification observes
+        // current_user, which the pin changes).
+        await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+          revokeClient.query(sql),
+        );
         await revokeClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
         await revokeClient.query(
           `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
@@ -1578,6 +1715,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
 
     // Ensure ponte_rewrap_operator is INHERIT=true so the negative test
     // can verify the ALTER never ran (the role must stay INHERIT=true).
+    await verifyBootstrap();
     await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
     try {
       const { name, pool } = await createFreshDb();
@@ -1611,6 +1749,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       {
         const restoreClient = await bootstrap.connect();
         try {
+          // Identity verified on this exact connection immediately before
+          // the pinned SET ROLE session (mid-session verification observes
+          // current_user, which the pin changes).
+          await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+            restoreClient.query(sql),
+          );
           await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
           await restoreClient.query(
             `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
@@ -1703,6 +1847,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     //     suppress the REVOKE failure.
     const revokeClient = await bootstrap.connect();
     try {
+      // Identity verified on this exact connection immediately before
+      // the pinned SET ROLE session (mid-session verification observes
+      // current_user, which the pin changes).
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+        revokeClient.query(sql),
+      );
       await revokeClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
       await revokeClient.query(
         `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
@@ -1725,6 +1875,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
 
     // (D) Set ponte_rewrap_operator to INHERIT=true so the test can
     //     verify the ALTER actually changed it.
+    await verifyBootstrap();
     await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
     const inheritBefore = await bootstrap.query(
       `SELECT rolinherit FROM pg_roles WHERE rolname = '${REWRAP_OPERATOR_ROLE}'`,
@@ -1741,6 +1892,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     //     roles and the anchor-submission roles so the superuser
     //     provisioning does not fail on unexpected members.
     for (const role of ADMIN_OPTION_ROLES) {
+      await verifyBootstrap();
       await bootstrap
         .query(`REVOKE ${role} FROM ${ADMIN_ROLE} CASCADE`)
         .catch(() => {});
@@ -1766,6 +1918,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
         await dropDb(db);
       }
     } finally {
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
       // Restore the ADMIN OPTION membership via the postgres grantor using
       // a pinned client for SET ROLE / GRANT / RESET. GRANTED BY postgres
@@ -1773,6 +1926,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       // superuser as grantor per PostgreSQL docs).
       const restoreClient = await bootstrap.connect();
       try {
+        // Identity verified on this exact connection immediately before
+        // the pinned SET ROLE session (mid-session verification observes
+        // current_user, which the pin changes).
+        await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+          restoreClient.query(sql),
+        );
         await restoreClient.query(`SET ROLE ${AIVEN_GRANTOR_ROLE}`);
         await restoreClient.query(
           `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT TRUE, SET TRUE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
@@ -1807,6 +1966,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       // Restore the test admin's ADMIN OPTION on SQL-managed group roles
       // and the anchor-submission roles.
       for (const role of ADMIN_OPTION_ROLES) {
+        await verifyBootstrap();
         await bootstrap
           .query(`GRANT ${role} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`)
           .catch(() => {});
@@ -1844,6 +2004,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
         await dropDb(db);
       }
     } finally {
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} NOINHERIT`);
     }
   });
@@ -1877,6 +2038,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     try {
       // Temporarily demote postgres to non-superuser. The ADMIN OPTION
       // membership row (set up by the before hook) remains in place.
+      await verifyBootstrap();
       await bootstrap.query(`ALTER ROLE ${AIVEN_GRANTOR_ROLE} NOSUPERUSER`);
       try {
         await assert.rejects(
@@ -1887,6 +2049,7 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       } finally {
         // Restore postgres to superuser so the fixture is consistent
         // for subsequent tests and the after hook.
+        await verifyBootstrap();
         await bootstrap
           .query(`ALTER ROLE ${AIVEN_GRANTOR_ROLE} SUPERUSER`)
           .catch(() => {});

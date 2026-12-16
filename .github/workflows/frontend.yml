@@ -113,6 +113,42 @@ jobs:
           node-version: '24.22.1'
           cache: npm
       - run: npm ci
+      # Bootstrap-guard CI identity policy: discover the actual PostgreSQL
+      # service-container addresses with structured Docker JSON inspection
+      # and export them for the server-side identity checks. The guard
+      # accepts a non-loopback `inet_server_addr()` only on exact equality
+      # with the discovered value for that cluster and fails closed if it is
+      # missing or malformed — no private range is ever accepted wholesale.
+      #
+      # Docker inspect reports ports keyed by the CONTAINER-side port: both
+      # service containers publish PostgreSQL on "5432/tcp", and the host
+      # port (5432 main service, 5433 isolated rewrap-auth service) is a
+      # property of each binding (HostPort). The selection logic lives in
+      # scripts/ci-discover-pg-address.py (Python 3 standard library — no
+      # text/regex matching) so tests-backend/ci-postgres-discovery.test.ts
+      # can exercise the exact code the workflow runs. Each host port must
+      # map to exactly one running container exposing exactly one well-formed
+      # IPv4 address (validated with ipaddress.IPv4Address, which rejects
+      # invalid octets such as 256.1.2.3). The isolated cluster gets its own
+      # variable so the main service's address is never accepted as proof of
+      # the isolated service's identity.
+      - name: Discover PostgreSQL service container address
+        run: |
+          set -euo pipefail
+          ids="$(docker ps -q)"
+          if [ -z "$ids" ]; then
+            echo "no running containers to inspect" >&2
+            exit 1
+          fi
+          inspect_json="$(docker inspect $ids)"
+          main_address="$(printf '%s' "$inspect_json" | python3 scripts/ci-discover-pg-address.py --host-port 5432)"
+          isolated_address="$(printf '%s' "$inspect_json" | python3 scripts/ci-discover-pg-address.py --host-port 5433)"
+          echo "Discovered PostgreSQL service container address: $main_address"
+          echo "Discovered isolated rewrap-auth service container address: $isolated_address"
+          {
+            echo "PONTE_CI_POSTGRES_SERVER_ADDR=$main_address"
+            echo "PONTE_CI_ISOLATED_POSTGRES_SERVER_ADDR=$isolated_address"
+          } >> "$GITHUB_ENV"
       # Phase 2D.1.1: record the exact server version this leg runs against, so
       # the matrix evidence is unambiguous in the run logs.
       - name: Print PostgreSQL server version

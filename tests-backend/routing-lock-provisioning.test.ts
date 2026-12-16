@@ -61,12 +61,18 @@ import {
 } from "./helpers/fixtures";
 import {
   assertDisposableBootstrapTarget,
+  guardedBootstrapClient,
   guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
   verifyDisposableBootstrapServer,
 } from "./helpers/bootstrap-target";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 const appUrl = process.env.DATABASE_URL;
+
+/** Derived-disposable-database policy for this suite's fresh databases. */
+const ROUTING_LOCK_DERIVED_POLICY = { databasePrefix: "ponte_rl_" } as const;
 
 const provisioned = Boolean(bootstrapUrl) && fixtureScopeAvailable();
 
@@ -104,8 +110,15 @@ async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool
   } finally {
     admin.release();
   }
-  const url = bootstrapUrl!.replace(/\/[^/]*$/, `/${name}`);
-  return { name, pool: safePool({ connectionString: url, max: 1 }) };
+  // Bootstrap-role connection to a DERIVED database: pass the
+  // derived-disposable-database policy before the pool exists.
+  const pool = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    name,
+    ROUTING_LOCK_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 1 }),
+  );
+  return { name, pool };
 }
 
 async function dropDatabase(name: string): Promise<void> {
@@ -116,7 +129,7 @@ async function dropDatabase(name: string): Promise<void> {
   // WITH (FORCE)` terminates lingering connections to the dropped database,
   // and running it on the shared pool can surface that termination as an
   // error on a pooled connection that another test is using.
-  const admin = new Client({ connectionString: bootstrapUrl });
+  const admin = guardedBootstrapClient(bootstrapUrl);
   try {
       await admin.connect();
       await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
@@ -132,6 +145,29 @@ async function dropDatabase(name: string): Promise<void> {
 async function superuser(pool: Pool, sql: string, values: unknown[] = []) {
   const client = await pool.connect();
   try {
+    // Identity is verified on THIS connection — the one that executes the
+    // statement — immediately before it runs. The shared bootstrap pool is
+    // verified against the approved bootstrap database; a disposable-
+    // database pool is verified under the derived-disposable-database
+    // policy (approved authority, `ponte_rl_` prefix, bootstrap role,
+    // current_database() equal to the actual derived database). Verifying
+    // only the bootstrap pool does NOT cover a different pool connected to
+    // a derived database.
+    if (pool === bootstrap) {
+      await verifyDisposableBootstrapServer(bootstrapUrl, (identitySql) =>
+        client.query(identitySql),
+      );
+    } else {
+      const dbname = (
+        await client.query("SELECT current_database() AS d")
+      ).rows[0].d as string;
+      await verifyDerivedDisposableDatabase(
+        bootstrapUrl,
+        dbname,
+        (identitySql) => client.query(identitySql),
+        ROUTING_LOCK_DERIVED_POLICY,
+      );
+    }
     return await client.query(sql, values as never[]);
   } finally {
     client.release();

@@ -39,6 +39,14 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Client, Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
+import {
+  assertDisposableBootstrapTarget,
+  guardedBootstrapClient,
+  guardedBootstrapPool,
+  guardedDerivedBootstrapPool,
+  verifyDerivedDisposableDatabase,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 import { applyMigrations } from "../scripts/migrate";
 import {
   identityTypesOnly,
@@ -66,13 +74,22 @@ import { fixtureScopeAvailable } from "./helpers/fixtures";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 
+/** Derived-disposable-database policy for this suite's fresh databases. */
+const ANCHOR_DERIVED_POLICY = { databasePrefix: "ponte_anc_" } as const;
+
 const provisioned = Boolean(bootstrapUrl) && fixtureScopeAvailable();
 
 let bootstrap: Pool;
 
-before(() => {
+before(async () => {
   if (!provisioned) return;
-  bootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  // Fail closed before any connection exists: an unapproved bootstrap
+  // target must be rejected before CREATE/DROP DATABASE can be reached.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  bootstrap = guardedBootstrapPool(bootstrapUrl);
+  await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+    bootstrap.query(sql),
+  );
 });
 
 after(async () => {
@@ -81,21 +98,38 @@ after(async () => {
 
 /** Creates a fresh disposable database and returns its connection pool. */
 async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool }> {
+  // Re-verify immediately before CREATE DATABASE on a dedicated connection.
+  assertDisposableBootstrapTarget(bootstrapUrl);
   const name = `ponte_anc_${prefix}_${randomUUID().slice(0, 8)}`;
   const admin = await bootstrap.connect();
   try {
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`CREATE DATABASE ${name}`);
   } finally {
     admin.release();
   }
-  const url = bootstrapUrl!.replace(/\/[^/]*$/, `/${name}`);
-  return { name, pool: safePool({ connectionString: url, max: 1 }) };
+  // Bootstrap-role connection to a DERIVED database: pass the
+  // derived-disposable-database policy before the pool exists.
+  const pool = guardedDerivedBootstrapPool(
+    bootstrapUrl,
+    name,
+    ANCHOR_DERIVED_POLICY,
+    (config) => safePool({ ...config, max: 1 }),
+  );
+  return { name, pool };
 }
 
 async function dropDatabase(name: string): Promise<void> {
-  const admin = new Client({ connectionString: bootstrapUrl });
+  // Re-verify immediately before DROP DATABASE on the guarded client.
+  assertDisposableBootstrapTarget(bootstrapUrl);
+  const admin = guardedBootstrapClient(bootstrapUrl);
   try {
     await admin.connect();
+    await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
+      admin.query(sql),
+    );
     await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
   } finally {
     await admin.end().catch(() => {});
@@ -106,6 +140,25 @@ async function dropDatabase(name: string): Promise<void> {
 async function superuser(pool: Pool, sql: string, values: unknown[] = []) {
   const client = await pool.connect();
   try {
+    // Identity verified on THIS connection — the one that executes the
+    // statement — before it runs: the bootstrap pool against the approved
+    // bootstrap database, a disposable-database pool under the
+    // derived-disposable-database policy.
+    if (pool === bootstrap) {
+      await verifyDisposableBootstrapServer(bootstrapUrl, (identitySql) =>
+        client.query(identitySql),
+      );
+    } else {
+      const dbname = (
+        await client.query("SELECT current_database() AS d")
+      ).rows[0].d as string;
+      await verifyDerivedDisposableDatabase(
+        bootstrapUrl,
+        dbname,
+        (identitySql) => client.query(identitySql),
+        ANCHOR_DERIVED_POLICY,
+      );
+    }
     return await client.query(sql, values as never[]);
   } finally {
     client.release();
