@@ -15,48 +15,91 @@
  *  1. **Target-gate ordering** — every `new Pool` / `new Client` /
  *     `safePool` / `principalPool` construction whose configuration
  *     derives from a bootstrap origin (`bootstrapUrl`, `bootstrap`,
- *     `bootstrapParams`, `isolatedUrl`, `adminUrl`, plus intermediates
- *     declared from them, function returns that carry them, and parsed
- *     parameter objects) must either be one of the guarded factories
- *     (which assert before invoking the underlying factory) or sit AFTER
- *     an appropriate gate call in the SAME function:
+ *     `bootstrapParams`, `isolatedUrl`, `adminUrl`, environment-variable
+ *     aliases of `PONTE_BOOTSTRAP_DATABASE_URL` /
+ *     `PONTE_TEST_ADMIN_DATABASE_URL` /
+ *     `PONTE_ISOLATED_REWRAP_AUTH_DATABASE_URL`, plus intermediates
+ *     declared from them, function returns that carry them, parsed
+ *     parameter objects, and intermediate/spread configuration objects)
+ *     must either be one of the guarded factories (which assert before
+ *     invoking the underlying factory) or sit AFTER an appropriate gate
+ *     call in the SAME function:
  *       - bootstrap-origin → `assertDisposableBootstrapTarget` /
  *         `guardedBootstrap*`;
  *       - test-admin origin → `assertDisposableTestAdminTarget` /
  *         `guardedTestAdminClient`;
  *       - derived URLs (`.replace(…)`, `base/…` templates, or a `database`
- *         property naming another database) → the derived policy
- *         (`guardedDerivedBootstrapPool`, `deriveDisposableDatabaseUrl`,
- *         `verifyDerivedDisposableDatabase`) — a plain bootstrap assert is
- *         NOT sufficient for a derived connection.
+ *         property naming another database) → the derived policy WITH
+ *         RESULT FLOW: a `deriveDisposableDatabaseUrl()` call only gates
+ *         constructions that actually consume its returned value (directly
+ *         or through tracked intermediate variables); a call whose result
+ *         is discarded gates nothing, and a check whose database name or
+ *         source URL differs from the construction's does not count. A
+ *         plain bootstrap assert is NOT sufficient for a derived
+ *         connection.
  *
  *  2. **Server-identity ordering** — every statically-visible privileged
  *     statement (`CREATE` / `ALTER` / `DROP` / `GRANT` / `REVOKE`, which
  *     covers template clones, ownership and privilege changes) issued on a
- *     bootstrap-origin connection must be preceded — in source order — by
- *     an identity verification BOUND TO THE SAME CONNECTION (the verify
- *     call's query callback must execute on the mutating receiver, or be
- *     the file's verification helper whose internal receiver is it).
+ *     bootstrap-origin connection must be preceded — on EVERY path that
+ *     reaches the mutation — by an identity verification BOUND TO THE
+ *     SAME CONNECTION and EXECUTED (awaited) before it:
+ *       - a verification inside a function declaration only counts at an
+ *         invocation site that the scanner can see, is awaited, and whose
+ *         receivers bind to the mutating connection;
+ *       - an unawaited, fire-and-forget, or swallowed verification never
+ *         counts;
+ *       - the verification must DOMINATE the mutation: same function,
+ *         same or enclosing block (a verification inside an `if` branch,
+ *         conditional expression, or callback does not cover a mutation
+ *         outside it; a verification inside a `try` block covers a
+ *         mutation in that same `try` block);
+ *       - pools created by the guarded factories carry the runtime
+ *         per-physical-connection `onConnect` identity hook, so mutations
+ *         through such a pool (or its `connect()` clients) are covered by
+ *         that verified-pool mechanism even without a separate probe; a
+ *         one-off `pool.query()` probe on an UNGUARDED pool does not
+ *         prove the identity of every other physical connection.
  *     Verification on some other pool does not count. Startup cleanup and
  *     teardown bodies are scanned like any other code.
  *
  *  3. **Helper-mediated mutations** — calls that hand a privileged
- *     template literal to a local helper which executes it through a
- *     parameterised `query(sql)` pass only when that helper itself
- *     performs an identity verification before running the statement.
+ *     statement (literal, template, or tracked SQL variable) to a local
+ *     helper which executes it through a parameterised `query(sql)` pass
+ *     only when that helper itself performs an identity verification
+ *     before running the statement.
  *
- * Connections configured for a NON-bootstrap role (an explicit `user`
- * that does not derive from a bootstrap origin, e.g. `ADMIN_ROLE`,
- * `roleName`, `ownerRole`, or a principal-presentation role argument)
- * are outside the bootstrap-role policy; each one must be listed in the
- * narrow exception table with its reason and exact source snippet —
- * there is no wildcard exemption.
+ *  4. **SQL classification** — privileged SQL is recognised from string /
+ *     template literals, statically resolvable SQL variables (simple
+ *     assignments, constants, safe literal composition), and template
+ *     heads before the first substitution. A query on a tracked
+ *     bootstrap-derived connection whose mutating nature cannot be
+ *     established statically is reported as
+ *     `unclassified-query-on-derived-connection` unless it is routed
+ *     through a verified helper; queries inside identity-verification
+ *     callbacks are the verification SQL itself and are exempt. Known
+ *     limitation: SQL assembled dynamically beyond simple composition is
+ *     never assumed safe — it must be re-routed through a verified
+ *     helper or made statically resolvable.
+ *
+ * Connections configured for a NON-bootstrap role: an explicit `user`
+ * exempts a construction only when the scanner can INDEPENDENTLY
+ * establish the role is not `ponte` (an in-file string constant, a
+ * passed-in `roleConstants` map such as `AIVEN_ADMIN_ROLE`, or a
+ * template whose static head can never equal `ponte`). An unresolved
+ * `user` value never qualifies. Proven-role constructions still need
+ * endpoint authority (a gate in the same function or a narrow exception
+ * entry) and, where they issue privileged mutations, a same-connection
+ * identity verification carrying that exact `expectedRole`. There is no
+ * wildcard exemption.
  *
  * Known limits (documented, not hidden): mutations whose receiver is a
  * function parameter (e.g. `withAdmin(db => …)`) are not statically
  * attributable — those helpers verify on the connection they create
  * before invoking the callback. Interprocedural data flow beyond one
- * function-return level is not modelled.
+ * function-return level is not modelled. Physical-connection guarantees
+ * come from the guarded pools' runtime `onConnect` hook, not from this
+ * static analysis.
  */
 
 import ts from "typescript";
@@ -75,7 +118,8 @@ export type FindingKind =
   | "derived-construction-without-derived-policy"
   | "mutation-before-identity-verification"
   | "unverified-helper-mutation"
-  | "identity-verified-on-different-connection";
+  | "identity-verified-on-different-connection"
+  | "unclassified-query-on-derived-connection";
 
 export type CoverageFinding = {
   kind: FindingKind;
@@ -93,11 +137,24 @@ const ORIGIN_KINDS: Record<string, "bootstrap" | "test-admin"> = {
   adminUrl: "test-admin",
 };
 
+/**
+ * Environment-variable aliases: any declaration initialised from these
+ * `process.env` reads becomes an origin under whatever name the file
+ * chose, so a new bootstrap suite cannot dodge the scanner by renaming
+ * its variable.
+ */
+const ENV_ORIGIN_ALIASES: Record<string, "bootstrap" | "test-admin"> = {
+  PONTE_BOOTSTRAP_DATABASE_URL: "bootstrap",
+  PONTE_ISOLATED_REWRAP_AUTH_DATABASE_URL: "bootstrap",
+  PONTE_TEST_ADMIN_DATABASE_URL: "test-admin",
+};
+
 const GATED_CALLEES = new Set([
   "guardedBootstrapPool",
   "guardedBootstrapClient",
   "guardedTestAdminClient",
   "guardedDerivedBootstrapPool",
+  "guardedDerivedBootstrapClient",
 ]);
 
 const GATE_CALLS = new Set([
@@ -107,13 +164,14 @@ const GATE_CALLS = new Set([
   "guardedBootstrapClient",
   "guardedTestAdminClient",
   "guardedDerivedBootstrapPool",
+  "guardedDerivedBootstrapClient",
   "deriveDisposableDatabaseUrl",
 ]);
 
-const DERIVED_GATE_CALLS = new Set([
+/** Guarded factories that construct a pool carrying the onConnect hook. */
+const HOOKED_POOL_FACTORIES = new Set([
+  "guardedBootstrapPool",
   "guardedDerivedBootstrapPool",
-  "deriveDisposableDatabaseUrl",
-  "verifyDerivedDisposableDatabase",
 ]);
 
 const VERIFY_CALLS = new Set([
@@ -129,7 +187,7 @@ const PRIVILEGED =
 type Tracked = {
   kind: "bootstrap" | "test-admin";
   derived: boolean;
-  /** True when the value is known to hold a NON-bootstrap-role connection. */
+  /** True when the value is INDEPENDENTLY known to hold a NON-bootstrap-role connection. */
   roleExempt?: boolean;
   /** Name of the origin-returning helper this value came from, if any. */
   from?: string;
@@ -137,10 +195,31 @@ type Tracked = {
   scalar?: boolean;
 };
 
+/**
+ * One step on the statement ancestry from an enclosing function body down
+ * to a statement: the child statement, its parent node, and the control
+ * branch key connecting them (`block`, `if:then`, `if:else`, `try:try`,
+ * `try:catch`, `try:finally`, `loop:body`, `switch:caseN`, …). Used for
+ * conservative dominance: a verification counts only when its path is a
+ * prefix of the mutation's path (ancestor block) or both sit in the SAME
+ * block in source order.
+ */
+type PathEntry = {
+  child: ts.Node;
+  parent: ts.Node;
+  key: string;
+};
+
 type VerifySite = {
   pos: number;
   /** Normalized receivers the verification executes on. */
   receivers: string[];
+  /** Function (or source file) the verification was registered in. */
+  fn: ts.Node;
+  /** Statement ancestry from `fn` down to the verification site. */
+  path: PathEntry[];
+  /** `expectedRole` option text when the call pins a non-default role. */
+  expectedRole?: string;
 };
 
 type Construction = {
@@ -148,10 +227,22 @@ type Construction = {
   line: number;
   snippet: string;
   tracked: Tracked;
-  /** True when the connection is known NOT to authenticate as the bootstrap role. */
+  /** True when the connection is INDEPENDENTLY known NOT to authenticate as the bootstrap role. */
   roleExempt: boolean;
   derived: boolean;
   fn: ts.Node;
+  /** Source text of the configuration argument (derived-gate matching). */
+  configText: string;
+  /** Resolved configuration AST node (result-flow analysis, Issue 1). */
+  configNode?: ts.Node;
+  /** Normalized `user` property expression text when a user is configured. */
+  userText?: string;
+  /**
+   * When `roleExempt`: the established role — a literal, an in-file
+   * constant's value, or the identifier whose value is independently
+   * known to differ from `ponte`.
+   */
+  provenRole?: string;
 };
 
 /** Collapse whitespace so exception snippets stay stable under reformatting. */
@@ -208,21 +299,6 @@ function callsFunction(
   return found;
 }
 
-/** Privileged SQL head of a template/string literal argument, if any. */
-function privilegedHead(arg: ts.Expression): string | null {
-  let text: string | null = null;
-  if (ts.isTemplateExpression(arg)) {
-    text = arg.head.text;
-  } else if (ts.isNoSubstitutionTemplateLiteral(arg)) {
-    text = arg.text;
-  } else if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
-    text = arg.text;
-  }
-  if (text === null) return null;
-  const collapsed = text.replace(/\s+/g, " ").trim();
-  return PRIVILEGED.test(collapsed) ? collapsed : null;
-}
-
 /** Receiver expression text of a `X.query(...)` call, if it is one. */
 function queryReceiver(call: ts.CallExpression): string | null {
   const callee = call.expression;
@@ -269,10 +345,20 @@ function findFunctionByName(
 
 export function scanBootstrapCoverage(
   source: string,
-  options: { file?: string; exceptions?: ExceptionEntry[] } = {},
+  options: {
+    file?: string;
+    exceptions?: ExceptionEntry[];
+    /**
+     * Role constants imported from elsewhere in the repo (name → literal),
+     * so an imported `AIVEN_ADMIN_ROLE` can be proven different from
+     * `ponte` without trusting a scanner exception.
+     */
+    roleConstants?: Record<string, string>;
+  } = {},
 ): CoverageFinding[] {
   const file = options.file ?? "<anonymous>";
   const exceptions = (options.exceptions ?? []).filter((e) => e.file === file);
+  const roleConstants = options.roleConstants ?? {};
   const sf = ts.createSourceFile(
     file,
     source,
@@ -301,6 +387,222 @@ export function scanBootstrapCoverage(
   for (const [name, kind] of Object.entries(ORIGIN_KINDS)) {
     tracked.set(name, { kind, derived: false });
   }
+
+  /** In-file string constants (role literals, SQL literals, …). */
+  const constLiterals = new Map<string, string>();
+  /**
+   * Statically resolvable SQL values (Issue 4C): name → resolved text plus
+   * its privileged classification (`true` privileged, `false` a known
+   * non-privileged head, `null` unclassifiable).
+   */
+  const sqlVars = new Map<string, { text: string; privileged: boolean | null }>();
+  /** Object-literal configurations by variable name (Issue 4A). */
+  const configLiterals = new Map<string, ts.ObjectLiteralExpression>();
+  /** Post-declaration property assignments: `config.host = …`. */
+  const configProps = new Map<
+    string,
+    { prop: string; expr: ts.Expression; pos: number }[]
+  >();
+  /**
+   * Result-flow for derived-policy checks (Issue 1, Round-12): every
+   * BINDING EVENT of a name — a derive result, an alias of one, or an
+   * INVALIDATION (any redeclaration/reassignment not proven to originate
+   * from the same derived-policy call, plus parameters that shadow the
+   * name). Each event carries the span of its declaring scope, so a
+   * derivation in one function can never authorize a same-named variable
+   * used elsewhere.
+   */
+  type DeriveBinding = {
+    name: string;
+    pos: number;
+    /** Absent = invalidation: the name no longer holds a derive result. */
+    call?: ts.CallExpression;
+    scopeStart: number;
+    scopeEnd: number;
+  };
+  const deriveBindings: DeriveBinding[] = [];
+
+  /** Span of the nearest enclosing function, or the whole source file. */
+  const scopeSpan = (node: ts.Node): { start: number; end: number } => {
+    let current: ts.Node = node;
+    while (current.parent) {
+      const p = current.parent;
+      if (
+        ts.isFunctionDeclaration(p) ||
+        ts.isArrowFunction(p) ||
+        ts.isFunctionExpression(p) ||
+        ts.isMethodDeclaration(p)
+      ) {
+        return { start: p.getStart(sf), end: p.getEnd() };
+      }
+      current = p;
+    }
+    return { start: 0, end: sf.getEnd() };
+  };
+
+  /**
+   * The derive call `name` still holds at `pos`: the most recent binding
+   * event that precedes `pos` AND whose declaring scope contains `pos`.
+   * Reassignment, redeclaration, shadowing parameters, and derivations
+   * outside their scope all yield `undefined`.
+   */
+  const deriveResultAt = (
+    name: string,
+    pos: number,
+  ): ts.CallExpression | undefined => {
+    let best: DeriveBinding | undefined;
+    for (const b of deriveBindings) {
+      if (b.name !== name || b.pos > pos) continue;
+      if (pos < b.scopeStart || pos > b.scopeEnd) continue;
+      best = b;
+    }
+    return best?.call;
+  };
+
+  /** Literal value of an expression when it is statically a string. */
+  const literalValue = (expr: ts.Expression): string | undefined => {
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+      return expr.text;
+    }
+    if (ts.isIdentifier(expr)) return constLiterals.get(expr.text);
+    if (
+      ts.isParenthesizedExpression(expr) ||
+      ts.isAsExpression(expr) ||
+      ts.isNonNullExpression(expr)
+    ) {
+      return literalValue(expr.expression);
+    }
+    return undefined;
+  };
+
+  /** True when a proven non-`ponte` role can be established for `expr`. */
+  const provenNonBootstrapRole = (expr: ts.Expression): string | undefined => {
+    const lit = literalValue(expr);
+    if (lit !== undefined) return lit !== "ponte" ? lit : undefined;
+    if (ts.isIdentifier(expr) && roleConstants[expr.text] !== undefined) {
+      const v = roleConstants[expr.text];
+      return v !== "ponte" ? v : undefined;
+    }
+    if (ts.isTemplateExpression(expr)) {
+      // A non-empty static head that is not a prefix of "ponte" can never
+      // expand to exactly "ponte".
+      const head = expr.head.text;
+      if (head.length > 0 && !"ponte".startsWith(head)) return head;
+      if (head === "ponte") return undefined;
+    }
+    return undefined;
+  };
+
+  /**
+   * Resolve an expression to statically known SQL text: literals, tracked
+   * SQL variables, and safe literal-only composition. Returns `undefined`
+   * when the text cannot be established; `null` is never returned here.
+   */
+  const resolveSqlText = (expr: ts.Expression): string | undefined => {
+    const lit = literalValue(expr);
+    if (lit !== undefined) return lit;
+    if (ts.isIdentifier(expr)) return sqlVars.get(expr.text)?.text;
+    if (
+      ts.isBinaryExpression(expr) &&
+      expr.operatorToken.kind === ts.SyntaxKind.PlusToken
+    ) {
+      const l = resolveSqlText(expr.left);
+      const r = resolveSqlText(expr.right);
+      if (l !== undefined && r !== undefined) return l + r;
+    }
+    if (
+      ts.isParenthesizedExpression(expr) ||
+      ts.isAsExpression(expr) ||
+      ts.isNonNullExpression(expr)
+    ) {
+      return resolveSqlText(expr.expression);
+    }
+    return undefined;
+  };
+
+  /** Strip leading SQL line/block comments to expose the statement. */
+  const stripLeadingSqlComments = (text: string): string => {
+    let rest = text;
+    for (;;) {
+      const trimmed = rest.replace(/^\s+/, "");
+      if (trimmed.startsWith("--")) {
+        const nl = trimmed.indexOf("\n");
+        return nl < 0 ? "" : trimmed.slice(nl + 1);
+      }
+      if (trimmed.startsWith("/*")) {
+        const end = trimmed.indexOf("*/");
+        if (end < 0) return "";
+        rest = trimmed.slice(end + 2);
+        continue;
+      }
+      return trimmed;
+    }
+  };
+
+  /**
+   * Heads that establish a KNOWN-SAFE statement (DML/utility only).
+   * Round-12: nothing outside this list is ever assumed safe — `DO`
+   * blocks and `CALL` statements can execute privileged code, and an
+   * unrecognised statement is unknown, not benign.
+   */
+  const KNOWN_SAFE_HEAD =
+    /^(SELECT|INSERT|UPDATE|DELETE|WITH|VALUES|EXPLAIN|SHOW|SET|RESET|DISCARD|LISTEN|UNLISTEN|NOTIFY|BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|CHECKPOINT|LOCK|PREPARE|EXECUTE|DEALLOCATE|FETCH|MOVE|COPY|TRUNCATE|ANALYZE|VACUUM|REINDEX|CLUSTER|COMMENT|REFRESH|CLOSE|DECLARE)\b/i;
+
+  /** `DO` blocks and `CALL` may run privileged code — never known-safe. */
+  const POTENTIALLY_PRIVILEGED_HEAD = /^(DO|CALL)\b/i;
+
+  /**
+   * Classify resolved SQL fail-closed (Round-12, Issue 3): `true` when
+   * the EFFECTIVE statement (leading comments stripped) is privileged or
+   * potentially privileged (`DO`/`CALL`), `false` ONLY when it starts
+   * with an explicitly known-safe head, `null` when the statement cannot
+   * be established — unknown is never silently accepted as safe.
+   */
+  const classifySql = (text: string): boolean | null => {
+    const classifyOne = (segment: string): boolean | null => {
+      const effective = stripLeadingSqlComments(segment)
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!effective) return null; // comment-only / empty — statement unknown
+      if (PRIVILEGED.test(effective)) return true;
+      if (POTENTIALLY_PRIVILEGED_HEAD.test(effective)) return true;
+      if (KNOWN_SAFE_HEAD.test(effective)) return false;
+      return null; // unrecognised statement — fail closed
+    };
+    if (!text.includes(";")) return classifyOne(text);
+    // Multiple statements: EVERY segment must classify, and any
+    // privileged/potentially-privileged segment makes the whole text so.
+    let sawUnknown = false;
+    for (const segment of text.split(";")) {
+      const cls = classifyOne(segment);
+      if (cls === true) return true;
+      if (cls === null) sawUnknown = true;
+    }
+    return sawUnknown ? null : false;
+  };
+
+  /**
+   * Classify the static head of a template literal WITH interpolation
+   * (Round-12, Issue 3): a privileged/`DO`/`CALL` head still requires
+   * verification, but a safe-looking head can be extended or terminated
+   * by the interpolated fragment, so the effective statement cannot be
+   * established → unknown (`null`), never known-safe.
+   */
+  const classifyTemplateHead = (head: string): boolean | null => {
+    const effective = stripLeadingSqlComments(head)
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!effective) return null; // dynamic or comment-only head
+    if (PRIVILEGED.test(effective)) return true;
+    if (POTENTIALLY_PRIVILEGED_HEAD.test(effective)) return true;
+    // The static head establishes a known-safe statement CLASS and no
+    // statement is completed before the interpolation (a ';' would let
+    // the fragment open a new, unknown statement).
+    if (KNOWN_SAFE_HEAD.test(effective) && !effective.includes(";")) {
+      return false;
+    }
+    return null;
+  };
 
   const trackExpr = (
     expr: ts.Expression,
@@ -393,8 +695,106 @@ export function scanBootstrapCoverage(
   // Two sweeps so later declarations see earlier functions.
   for (let sweep = 0; sweep < 2; sweep += 1) {
     const visit = (node: ts.Node): void => {
+      // Round-12: a parameter shadows any same-named binding for the
+      // whole function body — it invalidates derive provenance there.
+      if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
+        const span = scopeSpan(node);
+        deriveBindings.push({
+          name: node.name.text,
+          pos: node.getStart(sf),
+          scopeStart: span.start,
+          scopeEnd: span.end,
+        });
+      }
       if (ts.isVariableDeclaration(node) && node.initializer) {
-        const value = trackExpr(node.initializer);
+        const init = node.initializer;
+        const initText = init.getText();
+        // Environment-variable aliases (Issue 4D): any name bound from a
+        // known bootstrap/test-admin env var becomes an origin.
+        if (ts.isIdentifier(node.name)) {
+          for (const [envName, kind] of Object.entries(ENV_ORIGIN_ALIASES)) {
+            if (initText.includes(`process.env.${envName}`)) {
+              tracked.set(node.name.text, { kind, derived: false });
+              break;
+            }
+          }
+        }
+        // In-file string constants (role literals, names, …).
+        if (ts.isIdentifier(node.name)) {
+          const lit =
+            literalValue(init) ??
+            (ts.isIdentifier(init) && roleConstants[init.text] !== undefined
+              ? roleConstants[init.text]
+              : undefined);
+          if (lit !== undefined) constLiterals.set(node.name.text, lit);
+        }
+        // Statically resolvable SQL variables (Issue 4C).
+        if (ts.isIdentifier(node.name)) {
+          const resolved = resolveSqlText(init);
+          if (resolved !== undefined) {
+            sqlVars.set(node.name.text, {
+              text: resolved,
+              privileged: classifySql(resolved),
+            });
+          } else if (ts.isTemplateExpression(init)) {
+            const head = init.head.text;
+            const effective = stripLeadingSqlComments(head)
+              .replace(/\s+/g, " ")
+              .trim();
+            if (effective.length > 0) {
+              sqlVars.set(node.name.text, {
+                text: effective,
+                privileged: classifyTemplateHead(head),
+              });
+            }
+          }
+        }
+        // Intermediate configuration objects (Issue 4A).
+        if (ts.isIdentifier(node.name) && ts.isObjectLiteralExpression(init)) {
+          configLiterals.set(node.name.text, init);
+        }
+        // Derived-policy result flow (Issue 1, Round-12): a declaration
+        // binds the name to the derive result (directly, through await,
+        // or through an alias) — or INVALIDATES any earlier provenance.
+        if (ts.isIdentifier(node.name)) {
+          const declPos = node.getStart(sf);
+          const span = scopeSpan(node);
+          const deriveInit = ts.isAwaitExpression(init)
+            ? init.expression
+            : init;
+          let call: ts.CallExpression | undefined;
+          if (
+            ts.isCallExpression(deriveInit) &&
+            calleeName(deriveInit.expression) === "deriveDisposableDatabaseUrl"
+          ) {
+            call = deriveInit;
+          } else if (ts.isIdentifier(init)) {
+            call = deriveResultAt(init.text, declPos);
+          }
+          deriveBindings.push({
+            name: node.name.text,
+            pos: declPos,
+            call,
+            scopeStart: span.start,
+            scopeEnd: span.end,
+          });
+        } else if (ts.isObjectBindingPattern(node.name)) {
+          // A destructured declaration is a fresh binding, never a proven
+          // derive result — it invalidates same-named provenance.
+          const declPos = node.getStart(sf);
+          const span = scopeSpan(node);
+          for (const element of node.name.elements) {
+            if (element.name && ts.isIdentifier(element.name)) {
+              deriveBindings.push({
+                name: element.name.text,
+                pos: declPos,
+                scopeStart: span.start,
+                scopeEnd: span.end,
+              });
+            }
+          }
+        }
+        const value = trackExpr(init);
         if (value && ts.isIdentifier(node.name)) {
           tracked.set(node.name.text, value);
         } else if (value && ts.isObjectBindingPattern(node.name)) {
@@ -420,6 +820,46 @@ export function scanBootstrapCoverage(
       ) {
         const value = trackExpr(node.right);
         if (value) tracked.set(node.left.text, value);
+        // Round-12: a reassignment to anything not proven to originate
+        // from the same derived-policy call INVALIDATES the name.
+        const assignPos = node.getStart(sf);
+        const span = scopeSpan(node);
+        const deriveRight = ts.isAwaitExpression(node.right)
+          ? node.right.expression
+          : node.right;
+        let assignCall: ts.CallExpression | undefined;
+        if (
+          ts.isCallExpression(deriveRight) &&
+          calleeName(deriveRight.expression) === "deriveDisposableDatabaseUrl"
+        ) {
+          assignCall = deriveRight;
+        } else if (ts.isIdentifier(node.right)) {
+          assignCall = deriveResultAt(node.right.text, assignPos);
+        }
+        deriveBindings.push({
+          name: node.left.text,
+          pos: assignPos,
+          call: assignCall,
+          scopeStart: span.start,
+          scopeEnd: span.end,
+        });
+        const lit = literalValue(node.right);
+        if (lit !== undefined) constLiterals.set(node.left.text, lit);
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        ts.isIdentifier(node.left.expression)
+      ) {
+        // `config.host = bootstrapParams.host` style updates (Issue 4A).
+        const target = node.left.expression.text;
+        const list = configProps.get(target) ?? [];
+        list.push({
+          prop: node.left.name.text,
+          expr: node.right,
+          pos: node.getStart(sf),
+        });
+        configProps.set(target, list);
       } else if (
         (ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node)) &&
         node
@@ -492,10 +932,9 @@ export function scanBootstrapCoverage(
   const constructions: Construction[] = [];
   const gateSites: { pos: number; fn: ts.Node; name: string }[] = [];
   const verifySites: VerifySite[] = [];
-  const aliasReceivers = new Map<string, string[]>();
   const deferredHelpers = new Map<
     string,
-    { hasVerify: boolean; sqlParamIndex: number }
+    { hasVerify: boolean; sqlParamIndex: number; verifyRoles: string[] }
   >();
 
   const enclosingFunction = (node: ts.Node): ts.Node => {
@@ -537,6 +976,216 @@ export function scanBootstrapCoverage(
     return receivers;
   };
 
+  /**
+   * True when the call's result is awaited (directly or through
+   * parentheses/as-expressions). Chained `.catch(…)`/`.then(…)` handlers
+   * are NOT accepted: a swallowed verification never counts.
+   */
+  const isAwaitedCall = (call: ts.CallExpression): boolean => {
+    let cur: ts.Node = call;
+    while (cur.parent) {
+      const p = cur.parent;
+      if (ts.isAwaitExpression(p)) return true;
+      if (
+        ts.isParenthesizedExpression(p) ||
+        ts.isAsExpression(p) ||
+        ts.isNonNullExpression(p)
+      ) {
+        cur = p;
+        continue;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  const controlKey = (parent: ts.Node, child: ts.Node): string => {
+    if (ts.isIfStatement(parent)) {
+      return parent.thenStatement === child ? "if:then" : "if:else";
+    }
+    if (ts.isTryStatement(parent)) {
+      if (parent.tryBlock === child) return "try:try";
+      if (parent.catchClause && parent.catchClause.block === child)
+        return "try:catch";
+      return "try:finally";
+    }
+    if (ts.isCatchClause(parent)) return "try:catch";
+    if (
+      ts.isWhileStatement(parent) ||
+      ts.isDoStatement(parent) ||
+      ts.isForStatement(parent) ||
+      ts.isForOfStatement(parent) ||
+      ts.isForInStatement(parent)
+    ) {
+      return "loop:body";
+    }
+    if (ts.isCaseClause(parent)) {
+      return `switch:case:${parent.expression.getText()}`;
+    }
+    if (ts.isDefaultClause(parent)) return "switch:default";
+    if (ts.isConditionalExpression(parent)) {
+      return parent.whenTrue === child ? "cond:then" : "cond:else";
+    }
+    if (ts.isBlock(parent)) return "block";
+    if (ts.isSourceFile(parent)) return "top";
+    if (
+      ts.isFunctionDeclaration(parent) ||
+      ts.isArrowFunction(parent) ||
+      ts.isFunctionExpression(parent) ||
+      ts.isMethodDeclaration(parent)
+    ) {
+      return "fn";
+    }
+    return `other:${parent.kind}`;
+  };
+
+  /**
+   * Statement ancestry from `fn` down to `node` for dominance checks
+   * (Issue 2). Entries are recorded for statements/blocks and for
+   * expressions that are direct children of control-flow statements, so
+   * branch membership (`if` then/else, `try`/`catch`/`finally`, loops) is
+   * visible through parent identity. The path is marked unreliable when a
+   * conditional expression or `&&`/`||` short-circuit sits between the
+   * site and its statement — such a site never dominates anything.
+   */
+  const statementPath = (fn: ts.Node, node: ts.Node): PathEntry[] => {
+    const path: PathEntry[] = [];
+    let child: ts.Node = node;
+    while (child.parent && child !== fn) {
+      const p = child.parent;
+      if (
+        ts.isConditionalExpression(p) ||
+        (ts.isBinaryExpression(p) &&
+          (p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+            p.operatorToken.kind === ts.SyntaxKind.BarBarToken))
+      ) {
+        path.unshift({ child: p, parent: p, key: "unreliable" });
+        child = p;
+        continue;
+      }
+      if (
+        ts.isStatement(child) ||
+        ts.isBlock(child) ||
+        (ts.isExpression(child) &&
+          (ts.isIfStatement(p) ||
+            ts.isTryStatement(p) ||
+            ts.isCatchClause(p) ||
+            ts.isWhileStatement(p) ||
+            ts.isDoStatement(p) ||
+            ts.isForStatement(p) ||
+            ts.isForOfStatement(p) ||
+            ts.isForInStatement(p) ||
+            ts.isSwitchStatement(p) ||
+            ts.isCaseClause(p) ||
+            ts.isDefaultClause(p)))
+      ) {
+        // Record the CONTROL LEVEL (the parent node), never the statement
+        // itself: two statements in the same block share an identical
+        // path, so a prefix comparison expresses "the site sits in an
+        // enclosing block" and equality expresses "same block" — the
+        // caller then orders the two by source position.
+        path.unshift({ child: p, parent: p, key: controlKey(p, child) });
+      }
+      child = p;
+    }
+    return path;
+  };
+
+  /**
+   * Conservative dominance: the verification's path must be a prefix of
+   * the mutation's path (verification in an enclosing block) or both must
+   * sit in the SAME block in source order. Branch divergence, deeper
+   * placement, and unreliable (conditional/short-circuit) sites fail.
+   */
+  const dominates = (
+    v: VerifySite,
+    mutationFn: ts.Node,
+    mutationPath: PathEntry[],
+    mutationPos: number,
+  ): boolean => {
+    if (v.fn !== mutationFn) return false;
+    if (v.path.some((e) => e.key === "unreliable")) return false;
+    if (v.path.length > mutationPath.length) return false;
+    for (let i = 0; i < v.path.length; i++) {
+      const a = v.path[i];
+      const b = mutationPath[i];
+      if (a.child !== b.child || a.parent !== b.parent || a.key !== b.key) {
+        return false;
+      }
+    }
+    // Identical control chain — same block, or the site sits in an
+    // enclosing block that the mutation only enters later. Either way the
+    // verification must be the earlier statement in source order.
+    return v.pos < mutationPos;
+  };
+
+  const extractExpectedRole = (call: ts.CallExpression): string | undefined => {
+    for (const arg of call.arguments) {
+      if (!ts.isObjectLiteralExpression(arg)) continue;
+      for (const prop of arg.properties) {
+        if (!ts.isPropertyAssignment(prop)) continue;
+        const key = ts.isIdentifier(prop.name)
+          ? prop.name.text
+          : prop.name.getText();
+        if (key !== "expectedRole") continue;
+        const v = prop.initializer;
+        if (ts.isStringLiteral(v) || ts.isNoSubstitutionTemplateLiteral(v)) {
+          return v.text;
+        }
+        // Issue 4B/5: resolve identifiers (in-file constants, role
+        // constants) to their VALUE so role comparisons are exact.
+        const resolved =
+          literalValue(v) ??
+          (ts.isIdentifier(v) ? roleConstants[v.text] : undefined);
+        return resolved ?? normalizeReceiver(v.getText());
+      }
+    }
+    return undefined;
+  };
+
+  /** True when `node` sits inside an identity-verification query callback. */
+  const inVerifyCallback = (node: ts.Node): boolean => {
+    let cur: ts.Node = node;
+    while (cur.parent) {
+      const p = cur.parent;
+      if (
+        (ts.isArrowFunction(p) || ts.isFunctionExpression(p)) &&
+        ts.isCallExpression(p.parent) &&
+        VERIFY_CALLS.has(calleeName(p.parent.expression))
+      ) {
+        return true;
+      }
+      cur = p;
+    }
+    return false;
+  };
+
+  /**
+   * Classify a query's first argument (Issue 4C): privileged / known
+   * non-privileged / unknown (`null`).
+   */
+  const classifyQueryArg = (
+    arg: ts.Expression,
+  ): { privileged: boolean | null; head: string } => {
+    if (ts.isIdentifier(arg)) {
+      const sv = sqlVars.get(arg.text);
+      if (sv) return { privileged: sv.privileged, head: sv.text ?? "" };
+      return { privileged: null, head: "" };
+    }
+    const resolved = resolveSqlText(arg);
+    if (resolved !== undefined) {
+      return { privileged: classifySql(resolved), head: resolved };
+    }
+    if (ts.isTemplateExpression(arg)) {
+      const head = arg.head.text;
+      const effective = stripLeadingSqlComments(head)
+        .replace(/\s+/g, " ")
+        .trim();
+      return { privileged: classifyTemplateHead(head), head: effective };
+    }
+    return { privileged: null, head: "" };
+  };
+
   const visitB = (node: ts.Node): void => {
     // Gate calls and constructions (both `f(…)` and `new X(…)`).
     const callLike: ts.CallExpression | ts.NewExpression | undefined =
@@ -549,48 +1198,87 @@ export function scanBootstrapCoverage(
       const name = callLike.expression ? calleeName(callLike.expression) : "";
       const args = callLike.arguments ?? [];
       if (ts.isCallExpression(callLike)) {
-      if (GATE_CALLS.has(name)) {
-        gateSites.push({
-          pos: callLike.getStart(sf),
-          fn: enclosingFunction(callLike),
-          name,
-        });
-      }
-      if (VERIFY_CALLS.has(name)) {
-        verifySites.push({
-          pos: callLike.getStart(sf),
-          receivers: extractVerifyReceivers(callLike),
-        });
-      }
-      // Zero-argument verification helpers (verifyBootstrap) act as
-      // verifies bound to their internal receiver.
-      if (
-        VERIFY_CALLS.size > 0 &&
-        !callLike.arguments.length &&
-        aliasReceivers.has(name)
-      ) {
-        verifySites.push({
-          pos: callLike.getStart(sf),
-          receivers: aliasReceivers.get(name)!,
-        });
-      }
+        if (GATE_CALLS.has(name)) {
+          gateSites.push({
+            pos: callLike.getStart(sf),
+            fn: enclosingFunction(callLike),
+            name,
+          });
+        }
+        if (VERIFY_CALLS.has(name)) {
+          // Issue 2: only an AWAITED verification registers an execution
+          // event, and it is bound to its own function and statement
+          // path — a definition inside a helper never serves mutations
+          // outside that helper (invocations are registered separately
+          // once the helper table is known).
+          if (isAwaitedCall(callLike)) {
+            const fn = enclosingFunction(callLike);
+            verifySites.push({
+              pos: callLike.getStart(sf),
+              receivers: extractVerifyReceivers(callLike),
+              fn,
+              path: statementPath(fn, callLike),
+              expectedRole: extractExpectedRole(callLike),
+            });
+          }
+        }
+      } // end `isCallExpression(callLike)` — gates/verifies.
 
-      } // end `isCallExpression(callLike)` — gates/verifies/aliases.
+      // Issue 4A: resolve identifier/spread/property-assignment
+      // configuration objects back to their effective properties.
+      const resolveConfigLiteral = (
+        expr: ts.Expression,
+        depth = 0,
+      ): ts.ObjectLiteralExpression | undefined => {
+        if (ts.isObjectLiteralExpression(expr)) return expr;
+        if (depth >= 5) return undefined;
+        if (ts.isIdentifier(expr)) return configLiterals.get(expr.text);
+        if (
+          ts.isAwaitExpression(expr) ||
+          ts.isAsExpression(expr) ||
+          ts.isParenthesizedExpression(expr) ||
+          ts.isNonNullExpression(expr)
+        ) {
+          return resolveConfigLiteral(expr.expression, depth + 1);
+        }
+        return undefined;
+      };
+      const effectiveProps = (
+        lit: ts.ObjectLiteralExpression,
+        depth = 0,
+      ): { key: string; init: ts.Expression }[] => {
+        const out: { key: string; init: ts.Expression }[] = [];
+        if (depth >= 5) return out;
+        for (const prop of lit.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            const key = ts.isIdentifier(prop.name)
+              ? prop.name.text
+              : prop.name.getText();
+            out.push({ key, init: prop.initializer });
+          } else if (ts.isShorthandPropertyAssignment(prop)) {
+            out.push({ key: prop.name.text, init: prop.name });
+          } else if (ts.isSpreadAssignment(prop)) {
+            const spreadLit = resolveConfigLiteral(prop.expression, depth + 1);
+            if (spreadLit) {
+              out.push(...effectiveProps(spreadLit, depth + 1));
+            }
+          }
+        }
+        return out;
+      };
 
       // Constructions (calls and `new`).
       const isNew =
         ts.isNewExpression(callLike) &&
         ["Pool", "Client"].includes(name);
       const isKnownCall = ts.isCallExpression(callLike) && CONSTRUCTION_CALLEES.has(name);
+      const objectConfig = args.length > 0 ? resolveConfigLiteral(args[0]) : undefined;
       const isObjectFactory =
         ts.isCallExpression(callLike) &&
-        args.length > 0 &&
-        ts.isObjectLiteralExpression(args[0]) &&
-        args[0].properties.some(
+        objectConfig !== undefined &&
+        effectiveProps(objectConfig).some(
           (p) =>
-            ts.isPropertyAssignment(p) &&
-            ts.isIdentifier(p.name) &&
-            (p.name.text === "connectionString" || p.name.text === "host"),
+            p.key === "connectionString" || p.key === "host",
         );
       const looksLikeConstruction =
         (isNew || isKnownCall || isObjectFactory) && !GATED_CALLEES.has(name);
@@ -599,24 +1287,34 @@ export function scanBootstrapCoverage(
         const config = args[0];
         let origin: Tracked | undefined;
         let roleExempt = false;
+        let provenRole: string | undefined;
+        let userExpr: ts.Expression | undefined;
         let derived = false;
-        if (config && ts.isObjectLiteralExpression(config)) {
-          let userTracked: Tracked | undefined;
+        const configLit = config ? resolveConfigLiteral(config) : undefined;
+        const props = configLit ? effectiveProps(configLit) : [];
+        // Property-assignment updates tracked against an identifier config.
+        if (config && ts.isIdentifier(config)) {
+          for (const upd of configProps.get(config.text) ?? []) {
+            if (upd.pos < callLike.getStart(sf)) {
+              const idx = props.findIndex((p) => p.key === upd.prop);
+              if (idx >= 0) props[idx] = { key: upd.prop, init: upd.expr };
+              else props.push({ key: upd.prop, init: upd.expr });
+            }
+          }
+        }
+        const cfgNode = configLit ?? config;
+        if (configLit && props.length) {
           let hasUser = false;
           let dbProp: ts.Expression | undefined;
           let csProp: ts.Expression | undefined;
           let hostProp: ts.Expression | undefined;
-          for (const prop of config.properties) {
-            if (!ts.isPropertyAssignment(prop)) continue;
-            const key = ts.isIdentifier(prop.name)
-              ? prop.name.text
-              : prop.name.getText();
+          for (const { key, init } of props) {
             if (key === "user") {
               hasUser = true;
-              userTracked = trackExpr(prop.initializer);
-            } else if (key === "database") dbProp = prop.initializer;
-            else if (key === "connectionString") csProp = prop.initializer;
-            else if (key === "host") hostProp = prop.initializer;
+              userExpr = init;
+            } else if (key === "database") dbProp = init;
+            else if (key === "connectionString") csProp = init;
+            else if (key === "host") hostProp = init;
           }
           const base = csProp
             ? trackExpr(csProp)
@@ -634,23 +1332,35 @@ export function scanBootstrapCoverage(
               ) {
                 derived = true;
               }
-            } else if (hostProp) {
-              // Params-style: derived when the database is not the
-              // bootstrap database itself (no `pathname` derivation).
-              derived = Boolean(
-                dbProp && !dbProp.getText().includes("pathname"),
-              );
+            }
+            if (dbProp && !dbProp.getText().includes("pathname")) {
+              // A database property naming another database makes the
+              // connection derived even alongside a connectionString.
+              derived = true;
             }
             if (name === "principalPool") {
               // Authenticates from the URL argument, then SET ROLE — the
               // auth role is the URL's, so this is bootstrap-role.
               roleExempt = false;
-            } else if (hasUser) {
-              roleExempt = userTracked === undefined;
+            } else if (hasUser && userExpr) {
+              // Issue 4B: an explicit user exempts only when the role is
+              // INDEPENDENTLY established as different from `ponte`.
+              const proven = provenNonBootstrapRole(userExpr);
+              if (proven !== undefined) {
+                roleExempt = true;
+                provenRole = proven;
+              } else {
+                roleExempt = false;
+              }
             }
-          } else if (hasUser) {
-            // host/port with no origin reference at all — not ours.
-            roleExempt = true;
+          } else if (hasUser && userExpr) {
+            // host/port with no origin reference at all — not ours, but
+            // the role still has to be independently established.
+            const proven = provenNonBootstrapRole(userExpr);
+            if (proven !== undefined) {
+              roleExempt = true;
+              provenRole = proven;
+            }
           }
         } else if (config) {
           // principalPool(url, role) — first argument carries the origin.
@@ -666,6 +1376,10 @@ export function scanBootstrapCoverage(
             roleExempt,
             derived,
             fn: enclosingFunction(callLike),
+            configText: cfgNode ? normalize(cfgNode.getText()) : "",
+            configNode: cfgNode,
+            userText: userExpr ? normalize(userExpr.getText()) : undefined,
+            provenRole,
           });
         }
       }
@@ -679,11 +1393,29 @@ export function scanBootstrapCoverage(
     ) {
       const paramNames = new Set(node.parameters.map((p) => p.getText()));
       let deferred = false;
-      let hasVerify = false;
+      // Round-12 (Issue 4): an awaited verification inside the helper is
+      // only a CANDIDATE — it must later be shown to execute
+      // unconditionally, on the same connection, dominating every
+      // parameterised query.
+      const verifyCandidates: {
+        pos: number;
+        receivers: string[];
+        path: PathEntry[];
+        role?: string;
+      }[] = [];
+      const querySites: { pos: number; recv: string; path: PathEntry[] }[] =
+        [];
       const scan = (n: ts.Node): void => {
         if (ts.isCallExpression(n)) {
           const name = calleeName(n.expression);
-          if (VERIFY_CALLS.has(name)) hasVerify = true;
+          if (VERIFY_CALLS.has(name) && isAwaitedCall(n)) {
+            verifyCandidates.push({
+              pos: n.getStart(sf),
+              receivers: extractVerifyReceivers(n),
+              path: statementPath(node, n),
+              role: extractExpectedRole(n),
+            });
+          }
           const recv = queryReceiver(n);
           if (recv && n.arguments.length > 0) {
             const firstArg = n.arguments[0];
@@ -692,6 +1424,11 @@ export function scanBootstrapCoverage(
               paramNames.has(firstArg.text)
             ) {
               deferred = true;
+              querySites.push({
+                pos: n.getStart(sf),
+                recv,
+                path: statementPath(node, n),
+              });
             }
           }
         }
@@ -699,12 +1436,43 @@ export function scanBootstrapCoverage(
       };
       scan(node);
       if (deferred && ts.isFunctionDeclaration(node) && node.name) {
+        // Execution dominance (Round-12, Issue 4): the helper "hasVerify"
+        // only when a single awaited verification runs unconditionally
+        // (identical control chain, earlier in source order) and executes
+        // on the SAME connection as every parameterised query. A verify in
+        // another branch, after the mutation, or never awaited never
+        // authorises the helper's privileged statements.
+        const qualifying = verifyCandidates.filter((v) =>
+          querySites.every(
+            (q) =>
+              v.receivers.some((r) => r === q.recv) &&
+              dominates(
+                {
+                  pos: v.pos,
+                  receivers: v.receivers,
+                  fn: node,
+                  path: v.path,
+                },
+                node,
+                q.path,
+                q.pos,
+              ),
+          ),
+        );
+        const hasVerify = querySites.length > 0 && qualifying.length > 0;
+        const verifyRoles: string[] = [];
+        for (const v of qualifying) {
+          if (v.role !== undefined && !verifyRoles.includes(v.role)) {
+            verifyRoles.push(v.role);
+          }
+        }
         const sqlIndex = node.parameters.findIndex((p) =>
           /sql|statement|text/i.test(p.getText()),
         );
         deferredHelpers.set(node.name.text, {
           hasVerify,
           sqlParamIndex: sqlIndex >= 0 ? sqlIndex : node.parameters.length - 1,
+          verifyRoles,
         });
       }
     }
@@ -713,13 +1481,19 @@ export function scanBootstrapCoverage(
   };
   visitB(sf);
 
-  // Verification helpers: zero-arg aliases (verifyBootstrap) bind their
-  // internal receiver; parameterised helpers (verifyIsolatedServer(pool))
-  // bind the connection argument the caller passes.
-  const paramVerifyHelpers = new Map<
-    string,
-    { paramName: string; index: number }
-  >();
+  // Verification helpers (Issue 2): a `/^verify/` helper containing a
+  // verification call is a reusable DEFINITION — it only counts at an
+  // AWAITED invocation site, bound to the actual argument (parameterised
+  // helpers) or the helper's internal receivers, and only when the
+  // helper's own verification is unconditional (a verification behind a
+  // branch inside the helper never promises it ran).
+  type VerifyHelper = {
+    paramIndex?: number;
+    receivers: string[];
+    expectedRole?: string;
+    unconditional: boolean;
+  };
+  const verifyHelpers = new Map<string, VerifyHelper>();
   const scanVerifyHelpers = (node: ts.Node): void => {
     let fn:
       | ts.FunctionDeclaration
@@ -741,30 +1515,34 @@ export function scanBootstrapCoverage(
       fnName = node.name.text;
     }
     if (fn && fnName && /^verify/.test(fnName)) {
-      let zeroArgReceivers: string[] | undefined;
-      let paramVerify:
-        | { paramName: string; index: number }
-        | undefined;
+      let paramIndex: number | undefined;
+      const receivers: string[] = [];
+      let expectedRole: string | undefined;
+      let unconditional = true;
+      let sawVerify = false;
       const scan = (n: ts.Node): void => {
         if (ts.isCallExpression(n)) {
           const called = calleeName(n.expression);
           if (VERIFY_CALLS.has(called)) {
-            const receivers = extractVerifyReceivers(n);
-            if (fn!.parameters.length === 0 && receivers.length) {
-              zeroArgReceivers = receivers;
+            sawVerify = true;
+            expectedRole ??= extractExpectedRole(n);
+            const path = statementPath(fn!, n);
+            if (
+              path.some(
+                (e) =>
+                  e.key !== "block" && e.key !== "top" && e.key !== "fn",
+              )
+            ) {
+              unconditional = false;
             }
-            // A receiver that IS one of this function's parameters makes
-            // the helper a parameterised verifier for that connection.
-            for (const recv of receivers) {
+            for (const recv of extractVerifyReceivers(n)) {
               const idx = fn!.parameters.findIndex(
-                (p) =>
-                  ts.isIdentifier(p.name) && p.name.text === recv,
+                (p) => ts.isIdentifier(p.name) && p.name.text === recv,
               );
-              if (idx >= 0 && !paramVerify) {
-                paramVerify = {
-                  paramName: recv,
-                  index: idx,
-                };
+              if (idx >= 0) {
+                paramIndex = idx;
+              } else if (!receivers.includes(recv)) {
+                receivers.push(recv);
               }
             }
           }
@@ -772,55 +1550,51 @@ export function scanBootstrapCoverage(
         ts.forEachChild(n, scan);
       };
       scan(fn);
-      if (zeroArgReceivers && fn.parameters.length === 0) {
-        aliasReceivers.set(fnName, zeroArgReceivers);
-      }
-      if (paramVerify) {
-        paramVerifyHelpers.set(fnName, paramVerify);
+      if (sawVerify && (paramIndex !== undefined || receivers.length)) {
+        verifyHelpers.set(fnName, {
+          paramIndex,
+          receivers,
+          expectedRole,
+          unconditional,
+        });
       }
     }
     ts.forEachChild(node, scanVerifyHelpers);
   };
   scanVerifyHelpers(sf);
 
-  // Call sites of parameterised verification helpers verify the argument
-  // they were given, at the call position.
-  const registerParamVerifyCalls = (node: ts.Node): void => {
+  // Awaited invocations of verification helpers register execution events
+  // in the CALLER's function/statement path (Issue 2). Unawaited, branch-
+  // conditional, and never-called helpers register nothing.
+  const registerVerifyInvocations = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       const name = calleeName(node.expression);
-      const helper = paramVerifyHelpers.get(name);
-      if (helper) {
-        const arg = node.arguments[helper.index];
-        if (arg) {
+      const helper = verifyHelpers.get(name);
+      if (helper && helper.unconditional && isAwaitedCall(node)) {
+        const receivers: string[] = [];
+        if (helper.paramIndex !== undefined) {
+          const arg = node.arguments[helper.paramIndex];
+          if (arg) receivers.push(normalizeReceiver(arg.getText()));
+        }
+        for (const r of helper.receivers) {
+          if (!receivers.includes(r)) receivers.push(r);
+        }
+        if (receivers.length) {
+          const fn = enclosingFunction(node);
           verifySites.push({
             pos: node.getStart(sf),
-            receivers: [normalizeReceiver(arg.getText())],
+            receivers,
+            fn,
+            path: statementPath(fn, node),
+            expectedRole: helper.expectedRole,
           });
         }
       }
     }
-    ts.forEachChild(node, registerParamVerifyCalls);
+    ts.forEachChild(node, registerVerifyInvocations);
   };
-  registerParamVerifyCalls(sf);
-  // Re-scan for alias CALLS now that aliases are known.
-  const aliasCallSites: { pos: number; receivers: string[] }[] = [];
-  const visitAliases = (node: ts.Node): void => {
-    if (
-      ts.isCallExpression(node) &&
-      !node.arguments.length &&
-      aliasReceivers.has(calleeName(node.expression))
-    ) {
-      aliasCallSites.push({
-        pos: node.getStart(sf),
-        receivers: aliasReceivers.get(node.expression.getText()) ?? [],
-      });
-    }
-    ts.forEachChild(node, visitAliases);
-  };
-  visitAliases(sf);
-  for (const site of aliasCallSites) {
-    verifySites.push({ pos: site.pos, receivers: site.receivers });
-  }
+  registerVerifyInvocations(sf);
+
 
   // A helper returns a NON-bootstrap-role connection when its body builds
   // one (or it delegates to a helper that does): `const { pool } =
@@ -876,50 +1650,162 @@ export function scanBootstrapCoverage(
     }
   }
 
-  // -------------------------------------------------------------------------
-  // Pass C — rule1: gate ordering per construction.
+  // Pass C — rule1: gate ordering per construction, with result-flow
+  // tracking for the derived-disposable policy (Issue 1) and proven-role
+  // exemption enforcement (Issue 4B).
   // -------------------------------------------------------------------------
   const exceptionMatched = (snippet: string): ExceptionEntry | undefined =>
     exceptions.find((e) => snippet.includes(e.snippet));
 
-  for (const c of constructions) {
-    if (c.roleExempt) {
-      if (!exceptionMatched(c.snippet)) {
-        findings.push({
-          kind: "construction-without-target-gate",
-          line: c.line,
-          detail:
-            "connection configured outside the bootstrap role is not listed " +
-            "in the narrow exception table",
-          snippet: c.snippet,
-        });
+  /**
+   * The identifier `name` is used inside `root` as a bare value feeding
+   * the EFFECTIVE `connectionString` property (possibly through
+   * await/paren/as wrappers) — never as `name.something`, `name(...)`,
+   * or any other transform, and never as an unrelated configuration
+   * property (Round-12). A derived URL that is modified, substituted,
+   * consumed opaquely, or placed elsewhere is NOT a clean flow.
+   */
+  const cleanDeriveUse = (root: ts.Node, name: string): boolean => {
+    let found = false;
+    let clean = true;
+    const visit = (n: ts.Node): void => {
+      if (!clean) return;
+      if (ts.isIdentifier(n) && n.text === name) {
+        found = true;
+        let p = n.parent;
+        while (
+          p &&
+          (ts.isNonNullExpression(p) ||
+            ts.isParenthesizedExpression(p) ||
+            ts.isAsExpression(p) ||
+            ts.isAwaitExpression(p))
+        ) {
+          p = p.parent;
+        }
+        if (ts.isPropertyAssignment(p)) {
+          const key = ts.isIdentifier(p.name)
+            ? p.name.text
+            : p.name.getText();
+          if (key !== "connectionString") clean = false;
+        } else if (ts.isShorthandPropertyAssignment(p)) {
+          if (p.name.text !== "connectionString") clean = false;
+        } else {
+          clean = false;
+        }
       }
+      ts.forEachChild(n, visit);
+    };
+    visit(root);
+    return found && clean;
+  };
+
+  /** Unwrap await/paren/as/non-null to the underlying expression. */
+  const unwrapFlow = (expr: ts.Expression): ts.Expression => {
+    let current = expr;
+    for (;;) {
+      if (
+        ts.isAwaitExpression(current) ||
+        ts.isParenthesizedExpression(current) ||
+        ts.isAsExpression(current) ||
+        ts.isNonNullExpression(current)
+      ) {
+        current = current.expression;
+        continue;
+      }
+      return current;
+    }
+  };
+
+  /** Initializer of the effective `connectionString` property, if any. */
+  const connectionStringInit = (root: ts.Node): ts.Expression | undefined => {
+    if (!ts.isObjectLiteralExpression(root)) return undefined;
+    for (const prop of root.properties) {
+      if (!ts.isPropertyAssignment(prop)) continue;
+      const key = ts.isIdentifier(prop.name)
+        ? prop.name.text
+        : prop.name.getText();
+      if (key === "connectionString") return prop.initializer;
+    }
+    return undefined;
+  };
+
+  /**
+   * Issue 1 / Round-12 — result flow ONLY. A derived construction is
+   * gated when its EFFECTIVE connection-string property consumes a
+   * `deriveDisposableDatabaseUrl(...)` result: directly (the property
+   * initializer IS the derive call), or through an unmodified identifier
+   * chain (aliases allowed) whose provenance has not been invalidated by
+   * reassignment, redeclaration, or shadowing elsewhere. Textual config
+   * matching and derive-argument matching are gone: discarded results,
+   * derivations in unrelated properties, and unrelated derives never
+   * satisfy the gate.
+   */
+  const derivedGateCovers = (c: Construction): boolean => {
+    if (c.configNode) {
+      const csInit = connectionStringInit(c.configNode);
+      if (csInit) {
+        const unwrapped = unwrapFlow(csInit);
+        if (
+          ts.isCallExpression(unwrapped) &&
+          calleeName(unwrapped.expression) === "deriveDisposableDatabaseUrl"
+        ) {
+          return true;
+        }
+      }
+      const names = new Set(deriveBindings.map((b) => b.name));
+      for (const name of names) {
+        if (deriveResultAt(name, c.pos) === undefined) continue;
+        if (cleanDeriveUse(c.configNode, name)) return true;
+      }
+    }
+    return false;
+  };
+
+  for (const c of constructions) {
+    const exc = exceptionMatched(c.snippet);
+    if (c.roleExempt) {
+      // Issue 4B: a connection outside the bootstrap role must be listed
+      // in the exception table (independent evidence: exact connection,
+      // proven non-ponte role) — a bootstrap gate never substitutes for
+      // that evidence.
+      if (exc) continue;
+      findings.push({
+        kind: "construction-without-target-gate",
+        line: c.line,
+        detail:
+          "connection configured outside the bootstrap role is not listed " +
+          "in the narrow exception table",
+        snippet: c.snippet,
+      });
       continue;
     }
     const gatesInScope = gateSites.filter(
       (g) => g.fn === c.fn && g.pos < c.pos,
     );
-    const hasGate =
-      c.derived
-        ? gatesInScope.some((g) => DERIVED_GATE_CALLS.has(g.name))
-        : gatesInScope.some((g) => GATE_CALLS.has(g.name));
-    if (hasGate) continue;
-    if (exceptionMatched(c.snippet)) continue;
+    // Issue 1: a derived construction is gated ONLY by result flow —
+    // an unrelated or discarded `deriveDisposableDatabaseUrl` call that
+    // merely precedes it never counts.
+    const hasGate = c.derived
+      ? derivedGateCovers(c)
+      : gatesInScope.some((g) => GATE_CALLS.has(g.name));
+    if (hasGate || exc) continue;
     findings.push({
       kind: c.derived
         ? "derived-construction-without-derived-policy"
         : "construction-without-target-gate",
       line: c.line,
       detail: c.derived
-        ? "derived connection is not created through (or gated by) the " +
-          "derived-disposable-database policy before the factory runs"
+        ? "derived connection does not consume a derived-database result " +
+          "(discarded, different database/URL, or unrelated derive)"
         : "no target-gate call precedes this construction in the same function",
       snippet: c.snippet,
     });
   }
 
-  // -------------------------------------------------------------------------
-  // Pass D — rule2/3: privileged mutations need same-connection verifies.
+  // Pass D — rule2/3: privileged mutations need same-connection verifies
+  // with execution/awaiting/control-flow tracking (Issue 2), proven-role
+  // binding (Issue 4B), hooked-pool bypass (Issue 3), and dynamic-SQL
+  // classification (Issue 4D).
   // -------------------------------------------------------------------------
   // Position-aware variable state: the same name can be bound in
   // different functions, so every lookup resolves the most recent
@@ -934,6 +1820,12 @@ export function scanBootstrapCoverage(
     from?: string;
     /** Direct exemption recorded at a construction site. */
     roleExempt?: boolean;
+    /** Bound through a pool factory that installs identity hooks (Issue 3). */
+    hooked?: boolean;
+    /** Position of the construction that created this binding (Issue 4B). */
+    constructionPos?: number;
+    /** Origin kind of the underlying target (Issue 4D). */
+    originKind?: "bootstrap" | "test-admin";
   };
   const varHistory = new Map<string, VarEntry[]>();
   const recordVar = (
@@ -955,7 +1847,11 @@ export function scanBootstrapCoverage(
     for (const e of list) if (e.pos <= pos) best = e;
     return best;
   };
-  const entryExempt = (e: VarEntry | undefined, pos: number, depth = 0): boolean => {
+  const entryExempt = (
+    e: VarEntry | undefined,
+    pos: number,
+    depth = 0,
+  ): boolean => {
     if (!e) return false;
     if (e.connectOf && depth < 3) {
       return entryExempt(bindingBefore(e.connectOf, pos), pos, depth + 1);
@@ -971,6 +1867,7 @@ export function scanBootstrapCoverage(
       pool: name,
       from: t.from,
       roleExempt: t.roleExempt,
+      originKind: t.kind,
     };
   };
 
@@ -990,6 +1887,11 @@ export function scanBootstrapCoverage(
         recordVar(name, pos, {
           pool: name,
           roleExempt: c?.roleExempt ?? false,
+          // Issue 3/4B/4D: hook provenance, the proving construction, and
+          // the origin kind travel with the binding.
+          constructionPos: c?.pos,
+          hooked: HOOKED_POOL_FACTORIES.has(callee),
+          originKind: c?.tracked.kind,
         });
         return;
       }
@@ -1005,7 +1907,11 @@ export function scanBootstrapCoverage(
         return;
       }
       if (originReturning.has(callee)) {
-        recordVar(name, pos, { pool: name, from: callee });
+        recordVar(name, pos, {
+          pool: name,
+          from: callee,
+          originKind: originReturning.get(callee)?.kind,
+        });
         return;
       }
     }
@@ -1015,6 +1921,7 @@ export function scanBootstrapCoverage(
         pool: name,
         from: t.from,
         roleExempt: t.roleExempt,
+        originKind: t.kind,
       });
     }
   };
@@ -1046,12 +1953,30 @@ export function scanBootstrapCoverage(
         const exempt = originReturning.has(callee)
           ? fnRoleExempt.has(callee)
           : undefined;
+        // Issue 3/4B: inherit the callee's INTERNAL binding of the same
+        // name when it is visible in this file — `const { adminPool } =
+        // await setupDatabase()` must keep the hooked-pool provenance or
+        // the proving construction of the pool that helper actually
+        // returned, not whatever else that helper happens to construct.
+        const calleeNode = findFunctionByName(sf, callee);
+        const fnStart = calleeNode ? calleeNode.getStart(sf) : -1;
+        const fnEnd = calleeNode ? calleeNode.getEnd() : -1;
         for (const el of node.name.elements) {
           if (el.name && ts.isIdentifier(el.name)) {
+            const inner =
+              fnStart >= 0
+                ? (varHistory.get(el.name.text) ?? [])
+                    .filter((b) => b.pos >= fnStart && b.pos <= fnEnd)
+                    .at(-1)
+                : undefined;
             recordVar(el.name.text, node.getStart(sf), {
               pool: el.name.text,
-              from,
-              roleExempt: exempt,
+              from: inner?.from ?? from,
+              roleExempt: inner?.roleExempt ?? exempt,
+              hooked: inner?.hooked,
+              constructionPos: inner?.constructionPos,
+              originKind: inner?.originKind ??
+                originReturning.get(callee)?.kind,
             });
           }
         }
@@ -1086,61 +2011,313 @@ export function scanBootstrapCoverage(
   const isRoleExemptReceiver = (receiver: string, pos: number): boolean =>
     entryExempt(resolveEntry(receiver, pos), pos);
 
+  /**
+   * Issue 2: a verification site is live at `node` only when it was
+   * registered in the same function, its statement path is a prefix of
+   * the mutation's path (identical branches), and it dominates the
+   * mutation. Verification in an unrelated function, an unawaited call,
+   * a fire-and-forget chain, or a branch the mutation does not take is
+   * never live.
+   */
+  const verifyLiveAt = (site: VerifySite, node: ts.Node): boolean => {
+    const fn = enclosingFunction(node);
+    if (site.fn !== fn) return false;
+    const mutPath = statementPath(fn, node);
+    return dominates(site, fn, mutPath, node.getStart(sf));
+  };
+
+  /** Hooked-factory provenance, resolved through connect() chains (Issue 3). */
+  const entryHooked = (
+    e: VarEntry | undefined,
+    pos: number,
+    depth = 0,
+  ): boolean => {
+    if (!e) return false;
+    if (e.hooked) return true;
+    if (e.connectOf && depth < 3) {
+      return entryHooked(bindingBefore(e.connectOf, pos), pos, depth + 1);
+    }
+    return false;
+  };
+
+  /** The proving construction for this binding (Issue 4B). */
+  const entryConstruction = (
+    e: VarEntry | undefined,
+    pos: number,
+    depth = 0,
+  ): Construction | undefined => {
+    if (!e) return undefined;
+    if (e.constructionPos !== undefined) {
+      return constructions.find((c) => c.pos === e.constructionPos);
+    }
+    if (e.connectOf && depth < 3) {
+      return entryConstruction(bindingBefore(e.connectOf, pos), pos, depth + 1);
+    }
+    if (e.from) {
+      return constructions.find(
+        (c) =>
+          enclosingFunctionName(c.fn) === e.from &&
+          c.provenRole !== undefined,
+      );
+    }
+    return undefined;
+  };
+
+  /** Origin kind of the underlying target (Issue 4D). */
+  const entryOriginKind = (
+    e: VarEntry | undefined,
+    pos: number,
+    depth = 0,
+  ): "bootstrap" | "test-admin" | undefined => {
+    if (!e) return undefined;
+    if (e.originKind) return e.originKind;
+    if (e.connectOf && depth < 3) {
+      return entryOriginKind(bindingBefore(e.connectOf, pos), pos, depth + 1);
+    }
+    if (e.from) return originReturning.get(e.from)?.kind;
+    return entryConstruction(e, pos)?.tracked.kind;
+  };
+
+  /** Independently established role of the receiver's construction (4B). */
+  const provenRoleFor = (receiver: string, pos: number): string | undefined =>
+    entryConstruction(resolveEntry(receiver, pos), pos)?.provenRole;
+
+  /** Parameters of a function-shaped node, if it is one. */
+  const paramsOf = (
+    fnNode: ts.Node,
+  ): readonly ts.ParameterDeclaration[] | undefined => {
+    if (
+      ts.isFunctionDeclaration(fnNode) ||
+      ts.isArrowFunction(fnNode) ||
+      ts.isFunctionExpression(fnNode) ||
+      ts.isMethodDeclaration(fnNode)
+    ) {
+      return fnNode.parameters;
+    }
+    return undefined;
+  };
+
+  /** True when the function declares or reassigns `name` itself. */
+  const bindsName = (fnNode: ts.Node, name: string): boolean => {
+    let found = false;
+    const scan = (n: ts.Node): void => {
+      if (found) return;
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === name
+      ) {
+        found = true;
+        return;
+      }
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(n.left) &&
+        n.left.text === name
+      ) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, scan);
+    };
+    scan(fnNode);
+    return found;
+  };
+
+  /**
+   * Issue 2 supported pattern — verification exported with the
+   * connection: when a call PASSES a verified connection into another
+   * function (a named helper's parameter, or a callback bound through a
+   * parameter of the caller), the verification travels with it and
+   * covers that function's matching parameter — but only while the
+   * target never rebinds the name (a rebinding would create a different
+   * connection). This is the documented pass-through limit: coverage is
+   * by parameter position, and a target that rebinds the name is not
+   * covered.
+   */
+  const exportedKeys = new Set<string>();
+  const runExportRounds = (): void => {
+    for (let round = 0; round < 6; round++) {
+      let changed = false;
+      const visit = (node: ts.Node): void => {
+        if (ts.isCallExpression(node)) {
+          const callerFn = enclosingFunction(node);
+          const callee = calleeName(node.expression);
+          node.arguments.forEach((arg, i) => {
+            if (!ts.isIdentifier(arg)) return;
+            const argName = arg.text;
+            const source = verifySites.find(
+              (v) => v.receivers.includes(argName) && verifyLiveAt(v, node),
+            );
+            if (!source) return;
+            const targets: { fn: ts.Node; param: string }[] = [];
+            const named = findFunctionByName(sf, callee);
+            const namedParams = named ? paramsOf(named) : undefined;
+            if (named && namedParams && i < namedParams.length) {
+              const p = namedParams[i].name;
+              if (ts.isIdentifier(p)) {
+                targets.push({ fn: named, param: p.text });
+              }
+            } else {
+              // The callee may itself be a parameter of the caller (a
+              // callback value like `fn(client)`); resolve it through the
+              // caller's own call sites — EVERY function argument bound
+              // to that parameter receives the export.
+              const callerParams = paramsOf(callerFn);
+              const callerName = enclosingFunctionName(callerFn);
+              const pidx =
+                callerParams?.findIndex(
+                  (p) => ts.isIdentifier(p.name) && p.name.text === callee,
+                ) ?? -1;
+              if (callerName && pidx >= 0) {
+                const findCalls = (n: ts.Node): void => {
+                  if (
+                    ts.isCallExpression(n) &&
+                    calleeName(n.expression) === callerName
+                  ) {
+                    const a = n.arguments[pidx];
+                    if (
+                      a &&
+                      (ts.isArrowFunction(a) || ts.isFunctionExpression(a))
+                    ) {
+                      const ps = paramsOf(a);
+                      if (ps && i < ps.length && ts.isIdentifier(ps[i].name)) {
+                        targets.push({ fn: a, param: ps[i].name.text });
+                      }
+                    }
+                  }
+                  ts.forEachChild(n, findCalls);
+                };
+                findCalls(sf);
+              }
+            }
+            for (const target of targets) {
+              const key = `${target.fn.pos}-${target.param}`;
+              if (exportedKeys.has(key)) continue;
+              if (bindsName(target.fn, target.param)) continue; // rebinding
+              exportedKeys.add(key);
+              verifySites.push({
+                pos: 0,
+                receivers: [target.param],
+                fn: target.fn,
+                path: [],
+                expectedRole: source.expectedRole,
+              });
+              changed = true;
+            }
+          });
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      if (!changed) break;
+    }
+  };
+  runExportRounds();
+
   const visitD = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       const name = calleeName(node.expression);
       const pos = node.getStart(sf);
       const line = sf.getLineAndCharacterOfPosition(pos).line + 1;
 
-      // Direct privileged mutation on a tracked receiver.
+      // Direct query on a tracked receiver.
       const recv = queryReceiver(node);
       if (recv && node.arguments.length > 0) {
-        const head = privilegedHead(node.arguments[0]);
+        const arg = node.arguments[0];
+        const cls = classifyQueryArg(arg);
         const pool = resolveReceiverPool(recv, pos);
-        if (head && pool && !isRoleExemptReceiver(recv, pos)) {
-          const before = verifySites.filter(
-            (v) => v.pos < pos && verifyBinds(v.receivers, recv),
-          );
-          if (!before.length) {
-            // A verify bound to the pool counts for a connect()-derived
-            // receiver only when it executes on that same client — it does
-            // not; require the receiver itself.
+        const entry = resolveEntry(recv, pos);
+        const originKind = entryOriginKind(entry, pos);
+
+        if (cls.privileged === null && pool && originKind === "bootstrap") {
+          // Issue 4D: SQL that cannot be classified on a bootstrap
+          // connection is itself a finding — unless this sits inside an
+          // identity-verification callback (checked by the verify call).
+          if (!inVerifyCallback(node)) {
             findings.push({
-              kind: "mutation-before-identity-verification",
+              kind: "unclassified-query-on-derived-connection",
               line,
               detail:
-                `${head.slice(0, 60)}… runs on \`${recv}\` with no identity ` +
-                "verification bound to that connection before it",
+                "SQL text is dynamic (unclassifiable) on a bootstrap " +
+                "connection",
               snippet: normalize(node.getText()).slice(0, 200),
             });
+          }
+        } else if (cls.privileged === true && pool) {
+          // Issue 3: hooked pool factories verify every physical client
+          // before it becomes available — no per-call verify is needed.
+          if (!entryHooked(entry, pos)) {
+            const before = verifySites.filter(
+              (v) =>
+                v.pos < pos &&
+                verifyBinds(v.receivers, recv) &&
+                verifyLiveAt(v, node),
+            );
+            // Issue 4B/5: an independently established non-bootstrap role
+            // must be the role the live verification asserted.
+            const role = provenRoleFor(recv, pos);
+            const ok = before.some(
+              (v) => role === undefined || v.expectedRole === role,
+            );
+            if (!ok) {
+              findings.push({
+                kind: "mutation-before-identity-verification",
+                line,
+                detail:
+                  `${cls.head.slice(0, 60)}… runs on \`${recv}\` with no ` +
+                  "identity verification bound to that connection before it" +
+                  (role !== undefined ? ` (expected role ${role})` : ""),
+                snippet: normalize(node.getText()).slice(0, 200),
+              });
+            }
           }
         }
       }
 
-      // Helper-mediated privileged mutation.
+      // Helper-mediated privileged mutation (deferred mutators).
       if (deferredHelpers.has(name)) {
         const helper = deferredHelpers.get(name)!;
         const privilegedArg = node.arguments.find(
-          (a) => privilegedHead(a) !== null,
+          (a) => classifyQueryArg(a).privileged === true,
         );
         if (privilegedArg) {
           const firstArg = node.arguments[0];
+          const entry =
+            firstArg && ts.isIdentifier(firstArg)
+              ? resolveEntry(firstArg.text, pos)
+              : undefined;
           const receiverPool =
             firstArg && ts.isIdentifier(firstArg)
               ? resolveReceiverPool(firstArg.text, pos)
               : null;
-          const exempt =
-            firstArg &&
-            ts.isIdentifier(firstArg) &&
-            isRoleExemptReceiver(firstArg.text, pos);
-          if (!helper.hasVerify && receiverPool && !exempt) {
+          const hooked = entryHooked(entry, pos);
+          const role =
+            firstArg && ts.isIdentifier(firstArg)
+              ? provenRoleFor(firstArg.text, pos)
+              : undefined;
+          // Issue 2/4B: the helper's verification must be awaited (raw
+          // sites are await-gated at registration) and must assert the
+          // proven role when one is established.
+          const helperVerified =
+            helper.hasVerify &&
+            (role === undefined || helper.verifyRoles.includes(role));
+          if (receiverPool && !hooked && !helperVerified) {
             findings.push({
               kind: "unverified-helper-mutation",
               line,
               detail:
                 `privileged statement passed to \`${name}()\`, which runs it ` +
                 "through a parameterised query without an identity " +
-                "verification on that connection",
+                "verification on that connection" +
+                (role !== undefined
+                  ? ` (expected role ${role})`
+                  : firstArg &&
+                      ts.isIdentifier(firstArg) &&
+                      isRoleExemptReceiver(firstArg.text, pos)
+                    ? " (receiver carries an exempt role)"
+                    : ""),
               snippet: normalize(node.getText()).slice(0, 200),
             });
           }

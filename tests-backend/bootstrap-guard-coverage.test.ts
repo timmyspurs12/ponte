@@ -36,11 +36,10 @@
  * Recorded exceptions:
  *   - `bootstrap-target-guard.test.ts` is the policy suite itself (it
  *     exercises the guard against synthetic URLs and connects nowhere);
- *   - `production-parity-inventory.test.ts` derives every fixture URL
- *     through `fixtureAdminUrl()`, which asserts first and may
- *     legitimately fall back to the admin identity (different role) —
- *     it never passes the bootstrap URL raw to a pool, and it verifies
- *     identity on the exact connection before CREATE/DROP.
+ *   - every remaining `SCANNER_EXCEPTIONS` entry names one exact
+ *     construction snippet whose explicit non-bootstrap role (or
+ *     derived target) is independently established at the site, with
+ *     the evidence recorded in its reason.
  *
  * The two separate-target findings are asserted here rather than being
  * silently marked as bootstrap-protected:
@@ -70,14 +69,28 @@ const REPO_ROOT = join(TESTS_DIR, "..");
 /** The policy suite itself — no live connections, synthetic URLs only. */
 const EXEMPT_POLICY_SUITE = "bootstrap-target-guard.test.ts";
 
-/** Recorded structural exceptions (rationale kept next to the name). */
-const EXEMPT_FROM_GUARDED_FACTORY = new Map([
+/**
+ * Role constants imported from application code (Issue 4B): the scanner
+ * must resolve them to their values so an explicit non-bootstrap role is
+ * proven, never assumed.
+ */
+const ROLE_CONSTANTS: Record<string, string> = {
+  AIVEN_ADMIN_ROLE: "avnadmin",
+};
+
+/**
+ * Suites excluded from the scanner universe, each with its reason
+ * (Issue 4E: the universe is every `*.test.ts` file, not one hard-coded
+ * variable name; exclusions are explicit and reviewable).
+ */
+const SCANNER_UNIVERSE_EXCLUSIONS = new Map([
   [
-    "production-parity-inventory.test.ts",
-    "every fixture URL derives through fixtureAdminUrl(), which runs " +
-      "assertDisposableBootstrapTarget() before returning anything, and the " +
-      "admin fallback carries a different role by design; the suite verifies " +
-      "server identity immediately before CREATE/DROP DATABASE",
+    "bootstrap-guard-coverage.test.ts",
+    "this structural inventory itself — reads sources, connects nowhere",
+  ],
+  [
+    "bootstrap-target-guard.test.ts",
+    "the policy suite itself — synthetic URLs only, connects nowhere",
   ],
 ]);
 
@@ -153,23 +166,6 @@ const SCANNER_EXCEPTIONS: ExceptionEntry[] = [
       "traced to the suite's bootstrap gate (exception comment at the site)",
   },
   {
-    file: "production-parity-inventory.test.ts",
-    snippet: "new Client({ connectionString: urlForDb('postgres') })",
-    reason:
-      "maintenance/template-database connection: fixtureAdminUrl() asserts " +
-      "before deriving and the dual-identity fallback may carry the admin " +
-      "role by design; server identity is verified on the exact connection " +
-      "(admin/cleaner) before CREATE/DROP",
-  },
-  {
-    file: "production-parity-inventory.test.ts",
-    snippet: "new Client({ connectionString: urlForDb(name) })",
-    reason:
-      "fixture-database client: derivation is gated inside fixtureAdminUrl() " +
-      "and the suite verifies identity on this exact client before the " +
-      "fixture body's first statement",
-  },
-  {
     file: "rewrap-worker-auth.test.ts",
     snippet: "safePool({ connectionString: operatorUrl, max: 2 })",
     reason:
@@ -232,12 +228,11 @@ describe("bootstrap guard coverage inventory", () => {
   const bootstrapFiles = files.filter((f) =>
     read(f).includes("PONTE_BOOTSTRAP_DATABASE_URL"),
   );
-  // The scanner's universe is slightly wider than the env-var inventory:
-  // suites that build on the approved isolated origin are scanned too.
+  // Issue 4E: the scanner's universe is every test suite in the
+  // directory except the explicitly excluded structural files — a new
+  // suite cannot dodge the scanner by renaming its bootstrap variable.
   const scannerUniverse = files.filter(
-    (f) =>
-      read(f).includes("PONTE_BOOTSTRAP_DATABASE_URL") ||
-      read(f).includes("isolatedUrl"),
+    (f) => !SCANNER_UNIVERSE_EXCLUSIONS.has(f),
   );
 
   test("the inventory discovers every live bootstrap suite (13 target suites + 4 already-covered suites)", () => {
@@ -248,6 +243,7 @@ describe("bootstrap guard coverage inventory", () => {
       "anchor-confirmation-boundary.test.ts",
       "anchor-operator-cli.test.ts",
       "anchor-submission-provisioning.test.ts",
+      "bootstrap-pool-lifecycle.test.ts",
       "bootstrap-target-guard.test.ts",
       "dek-wrapping-revision.test.ts",
       "evidence-outbox-audit-guard.test.ts",
@@ -274,6 +270,7 @@ describe("bootstrap guard coverage inventory", () => {
       const findings = scanBootstrapCoverage(read(file), {
         file,
         exceptions: SCANNER_EXCEPTIONS,
+        roleConstants: ROLE_CONSTANTS,
       });
       for (const finding of findings) {
         const excepted = SCANNER_EXCEPTIONS.some(
@@ -302,7 +299,10 @@ describe("bootstrap guard coverage inventory", () => {
     );
     const matched = new Set<string>();
     for (const file of scannerUniverse) {
-      const all = scanBootstrapCoverage(read(file), { file });
+      const all = scanBootstrapCoverage(read(file), {
+        file,
+        roleConstants: ROLE_CONSTANTS,
+      });
       for (const finding of all) {
         for (const entry of SCANNER_EXCEPTIONS) {
           if (
@@ -373,19 +373,16 @@ describe("bootstrap guard coverage inventory", () => {
     }
   });
 
-  test("every bootstrap suite except the recorded exceptions uses a guarded factory", () => {
+  test("every bootstrap suite uses a guarded factory", () => {
     for (const file of bootstrapFiles) {
       if (file === EXEMPT_POLICY_SUITE) continue;
-      if (EXEMPT_FROM_GUARDED_FACTORY.has(file)) continue;
       assert.match(
         read(file),
-        /guardedBootstrapPool\(|guardedBootstrapClient\(|guardedDerivedBootstrapPool\(/,
+        /guardedBootstrapPool\(|guardedBootstrapClient\(|guardedDerivedBootstrapPool\(|guardedDerivedBootstrapClient\(/,
         `${file} must construct bootstrap connections through ` +
           "the guarded factories",
       );
     }
-    // The recorded exception still carries its rationale in this file.
-    assert.ok(EXEMPT_FROM_GUARDED_FACTORY.has("production-parity-inventory.test.ts"));
   });
 
   test("no suite wires a raw pool/client straight to the bootstrap URL", () => {

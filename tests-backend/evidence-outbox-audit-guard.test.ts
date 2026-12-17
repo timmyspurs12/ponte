@@ -28,7 +28,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Client, Pool, type PoolClient } from "pg";
 import { fixtureScopeAvailable, fixtures, fixturesRead } from "./helpers/fixtures";
-import { testDatabaseIdentities } from "./helpers/database-identities";
+import {
+  APP_LOGIN_ROLE,
+  testDatabaseIdentities,
+} from "./helpers/database-identities";
 import { safePool } from "./helpers/safe-pool";
 import {
   assertDisposableBootstrapTarget,
@@ -36,6 +39,7 @@ import {
   guardedBootstrapClient,
   guardedBootstrapPool,
   verifyDisposableBootstrapServer,
+  TEST_ADMIN_ROLE,
 } from "./helpers/bootstrap-target";
 
 const provisioned =
@@ -358,6 +362,14 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
       try {
         const client = new Client({ connectionString: requireAppUrl() });
         await client.connect();
+        // Same-connection identity verification: the app login is the
+        // approved non-bootstrap role for this suite, asserted on this
+        // exact client before its first statement.
+        await verifyDisposableBootstrapServer(
+          requireAppUrl(),
+          (sql) => client.query(sql),
+          { expectedRole: APP_LOGIN_ROLE },
+        );
         try {
           await client.query("CREATE TABLE e1_guard_attack_app(id int)");
           await client.query(
@@ -390,6 +402,12 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
             "characterization: the writer-with-CREATE residual must still land (this is NOT a protection claim)",
           );
         } finally {
+          // The finally path is not covered by the verification above.
+          await verifyDisposableBootstrapServer(
+            requireAppUrl(),
+            (sql) => client.query(sql),
+            { expectedRole: APP_LOGIN_ROLE },
+          );
           await client
             .query("DROP TABLE IF EXISTS e1_guard_attack_app")
             .catch(() => {});
@@ -422,6 +440,11 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
       await assertDisposableTestAdminTarget(requireAdminUrl());
       const client = new Client({ connectionString: requireAdminUrl() });
       await client.connect();
+      await verifyDisposableBootstrapServer(
+        requireAdminUrl(),
+        (sql) => client.query(sql),
+        { expectedRole: TEST_ADMIN_ROLE },
+      );
       const before = await fixturesRead(
         "SELECT count(*)::int AS n FROM evidence_outbox_audit WHERE session_user_name = 'forged-owner'",
       );
@@ -450,6 +473,11 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
         throw error;
       } finally {
         try {
+          await verifyDisposableBootstrapServer(
+            requireAdminUrl(),
+            (sql) => client.query(sql),
+            { expectedRole: TEST_ADMIN_ROLE },
+          );
           await client.query("BEGIN");
           await client.query("SET LOCAL ROLE ponte_owner");
           await client
@@ -484,6 +512,11 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
       await assertDisposableTestAdminTarget(requireAdminUrl());
       const client = new Client({ connectionString: requireAdminUrl() });
       await client.connect();
+      await verifyDisposableBootstrapServer(
+        requireAdminUrl(),
+        (sql) => client.query(sql),
+        { expectedRole: TEST_ADMIN_ROLE },
+      );
       try {
         await client.query("BEGIN");
         await client.query("SET LOCAL ROLE ponte_owner");
@@ -506,6 +539,11 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
       } finally {
         // Re-enable unconditionally, in its own transaction, whatever happened.
         try {
+          await verifyDisposableBootstrapServer(
+            requireAdminUrl(),
+            (sql) => client.query(sql),
+            { expectedRole: TEST_ADMIN_ROLE },
+          );
           await client.query("BEGIN");
           await client.query("SET LOCAL ROLE ponte_owner");
           await client.query(

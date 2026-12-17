@@ -40,6 +40,7 @@ import {
   resetFixturesAdmin,
 } from "./helpers/admin-fixtures";
 import { adminPool, testDatabaseIdentities } from "./helpers/database-identities";
+import { assertDisposableTestAdminTarget } from "./helpers/bootstrap-target";
 import { safePool } from "./helpers/safe-pool";
 import { auditDigest } from "./helpers/audit-digest";
 
@@ -162,6 +163,7 @@ async function withRole<T>(
   work: (db: PoolClient) => Promise<T>,
 ): Promise<T> {
   if (!adminUrl) throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
+  await assertDisposableTestAdminTarget(adminUrl);
   const client = new Client({ connectionString: adminUrl });
   await client.connect();
   try {
@@ -391,6 +393,7 @@ describe("evidence_outbox audit capture", { skip: !provisioned }, () => {
     const row = await seedAnchorRow();
     const before = (await auditRowsFor(row.outboxId)).length;
     if (!adminUrl) throw new Error("PONTE_TEST_ADMIN_DATABASE_URL is required");
+    await assertDisposableTestAdminTarget(adminUrl);
     const client = new Client({ connectionString: adminUrl });
     await client.connect();
     try {

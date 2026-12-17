@@ -36,6 +36,7 @@ import { Pool, type PoolClient } from "pg";
 import { safePool } from "./helpers/safe-pool";
 import {
   assertDisposableBootstrapTarget,
+  deriveDisposableDatabaseUrl,
   guardedBootstrapPool,
   guardedDerivedBootstrapPool,
   verifyDerivedDisposableDatabase,
@@ -72,6 +73,51 @@ async function verifyBootstrap(): Promise<void> {
   await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
     bootstrap!.query(sql),
   );
+}
+
+/**
+ * Checks out ONE physical connection from the suite's ADMIN_ROLE pool
+ * and verifies its identity THROUGH THAT EXACT CLIENT before handing it
+ * back: the expected database is the fresh disposable `name` (derived
+ * from the approved bootstrap URL under the suite's policy) and the
+ * expected role is the explicit ADMIN_ROLE — never the bootstrap role.
+ *
+ * Round-12 (Issue 1): pool-level verification is never used. With
+ * `max: 2` a verification issued through `pool.query()` can execute on
+ * a different physical connection than the mutation that follows it, so
+ * a pool-level check can never authorise a later pool-level statement.
+ * Every caller runs its mutation on the returned client and releases it
+ * in a `finally` block — including failure and cleanup paths. The
+ * checkout is a `/^verify/` helper whose internal client keeps the
+ * `adminConn` name: the scanner binds the verification to the caller's
+ * `adminConn` variable at each awaited invocation.
+ *
+ * If identity verification fails, the checked-out client is released
+ * before the error propagates — a client that is never released would
+ * block `pool.end()` forever.
+ */
+async function verifyAdminCheckout(
+  pool: Pool,
+  name: string,
+  url: string | undefined = bootstrapUrl,
+): Promise<PoolClient> {
+  // The derivation runs BEFORE any checkout: a rejected derivation must
+  // never leave a checked-out client behind.
+  const derivedUrl = await deriveDisposableDatabaseUrl(
+    url,
+    name,
+    DERIVED_DATABASE_POLICY,
+  );
+  const adminConn = await pool.connect();
+  await verifyDisposableBootstrapServer(
+    derivedUrl,
+    (sql) => adminConn.query(sql),
+    { expectedRole: ADMIN_ROLE },
+  ).catch((error: unknown) => {
+    adminConn.release();
+    throw error;
+  });
+  return adminConn;
 }
 
 
@@ -917,10 +963,16 @@ describe(
           },
         );
 
-        // Restore the approved membership for the cluster fixture (grantor = admin).
-        await pool.query(
-          `GRANT ${ROUTING_LOCK_ROLE} TO ${OWNER_ROLE} WITH INHERIT FALSE, SET TRUE`,
-        );
+        // Restore the approved membership for the cluster fixture
+        // (grantor = admin) on ONE verified physical connection.
+        const adminConn = await verifyAdminCheckout(pool, name);
+        try {
+          await adminConn.query(
+            `GRANT ${ROUTING_LOCK_ROLE} TO ${OWNER_ROLE} WITH INHERIT FALSE, SET TRUE`,
+          );
+        } finally {
+          adminConn.release();
+        }
       } finally {
         await pool.end().catch(() => {});
         await dropDatabase(name);
@@ -1006,15 +1058,31 @@ describe(
         // Grant temp CREATE to the target so the ONLY failure is the wrong
         // transferring identity (the admin is the database owner and holds
         // CREATE WITH GRANT OPTION on public, so it can issue this grant).
-        await pool.query(
-          `GRANT CREATE ON SCHEMA ${PONTE_SCHEMA} TO ${ROUTING_LOCK_ROLE}`,
-        );
+        // `adminConn` is the checkout's documented variable name: the
+        // scanner binds the helper's verification to it at each awaited
+        // invocation (block-scoped, shadowed below where nested).
+        const adminConn = await verifyAdminCheckout(pool, name);
         try {
-          // The administrator does not own the function → 42501.
-          await pool.query(
-            `ALTER FUNCTION ${PONTE_SCHEMA}.ponte_wrong_role_probe() OWNER TO ${ROUTING_LOCK_ROLE};`,
+          await adminConn.query(
+            `GRANT CREATE ON SCHEMA ${PONTE_SCHEMA} TO ${ROUTING_LOCK_ROLE}`,
           );
-          assert.fail("the transfer as the non-owner must fail, but succeeded");
+        } finally {
+          adminConn.release();
+        }
+        try {
+          // The administrator does not own the function → 42501. The
+          // mutation runs on the SAME verified physical connection.
+          const adminConn = await verifyAdminCheckout(pool, name);
+          try {
+            await adminConn.query(
+              `ALTER FUNCTION ${PONTE_SCHEMA}.ponte_wrong_role_probe() OWNER TO ${ROUTING_LOCK_ROLE};`,
+            );
+            assert.fail(
+              "the transfer as the non-owner must fail, but succeeded",
+            );
+          } finally {
+            adminConn.release();
+          }
         } catch (error) {
           assert.equal(
             (error as { code?: string }).code,
@@ -1022,11 +1090,18 @@ describe(
             `expected 42501 must be owner of function, got ${String(error)}`,
           );
         } finally {
-          await pool
-            .query(
-              `REVOKE CREATE ON SCHEMA ${PONTE_SCHEMA} FROM ${ROUTING_LOCK_ROLE}`,
-            )
-            .catch(() => {});
+          // Cleanup path: still one verified physical connection for the
+          // revoke, released before the superuser teardown below.
+          const adminConn = await verifyAdminCheckout(pool, name);
+          try {
+            await adminConn
+              .query(
+                `REVOKE CREATE ON SCHEMA ${PONTE_SCHEMA} FROM ${ROUTING_LOCK_ROLE}`,
+              )
+              .catch(() => {});
+          } finally {
+            adminConn.release();
+          }
           await superuser(
             pool,
             `DROP FUNCTION IF EXISTS ${PONTE_SCHEMA}.ponte_wrong_role_probe()`,
@@ -1542,3 +1617,209 @@ describe(
     });
   },
 );
+
+
+// ---------------------------------------------------------------------------
+// Round-12 (Issue 1): same-connection verification on a `max: 2` pool.
+//
+// These tests are OFFLINE: a controlled fake pool with two physical
+// connections round-robins every pool-level statement across them, exactly
+// like a real `max: 2` pool. They demonstrate why a verification query on
+// one physical connection can never authorise a mutation that lands on
+// another, and they pin `verifyAdminCheckout`'s same-client behaviour plus
+// its release-on-failure cleanup path (a leaked checked-out client would
+// block `pool.end()` forever).
+// ---------------------------------------------------------------------------
+
+/** One physical connection of the controlled fake pool. */
+class FakePhysicalConnection {
+  readonly statements: string[] = [];
+  identityChecks = 0;
+  constructor(
+    readonly id: number,
+    private readonly role: string = ADMIN_ROLE,
+  ) {}
+  async query(sql: string): Promise<{
+    rows: Record<string, unknown>[];
+    rowCount: number;
+  }> {
+    if (sql.includes("current_user")) {
+      this.identityChecks += 1;
+      return {
+        rows: [
+          {
+            role: this.role,
+            database: "ponte_p2_offline",
+            addr: "127.0.0.1",
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    this.statements.push(sql);
+    return { rows: [], rowCount: 0 };
+  }
+}
+
+/** A `max: 2` pool whose statements round-robin across two connections. */
+class FakeAdminPool {
+  readonly connections = [
+    new FakePhysicalConnection(0),
+    new FakePhysicalConnection(1),
+  ];
+  private cursor = 0;
+  checkedOut = 0;
+  constructor(role?: string) {
+    if (role !== undefined) {
+      this.connections = [
+        new FakePhysicalConnection(0, role),
+        new FakePhysicalConnection(1, role),
+      ];
+    }
+  }
+  private next(): FakePhysicalConnection {
+    const conn = this.connections[this.cursor % this.connections.length];
+    this.cursor += 1;
+    return conn;
+  }
+  async query(sql: string) {
+    return this.next().query(sql);
+  }
+  async connect(): Promise<{
+    query: (sql: string) => ReturnType<FakePhysicalConnection["query"]>;
+    release: () => void;
+  }> {
+    const conn = this.next();
+    this.checkedOut += 1;
+    let released = false;
+    return {
+      query: (sql: string) => conn.query(sql),
+      release: () => {
+        if (released) return;
+        released = true;
+        this.checkedOut -= 1;
+      },
+    };
+  }
+}
+
+/** Approved local URL for offline wiring checks (no I/O is ever opened). */
+const OFFLINE_ADMIN_URL = "postgres://ponte@localhost:5432/ponte_test";
+
+describe("same-connection admin verification on a max: 2 pool (Round-12)", () => {
+  test("a pool-level verification cannot authorise a mutation on another physical connection", async () => {
+    const fakePool = new FakeAdminPool();
+    // The unsafe pattern: verify THROUGH the pool, then mutate THROUGH
+    // the pool. With max: 2 the two statements round-robin onto
+    // different physical connections.
+    await fakePool.query("SELECT current_user AS role");
+    await fakePool.query("GRANT ponte_owner TO ponte_routing_lock");
+    const verified = fakePool.connections.filter((c) => c.identityChecks > 0);
+    const mutated = fakePool.connections.filter((c) =>
+      c.statements.some((sql) => sql.startsWith("GRANT")),
+    );
+    assert.equal(verified.length, 1, "exactly one connection saw the check");
+    assert.equal(mutated.length, 1, "exactly one connection saw the mutation");
+    assert.notEqual(
+      verified[0],
+      mutated[0],
+      "the mutation's physical connection was never identity-verified — " +
+        "a pool-level check cannot authorise it",
+    );
+  });
+
+  test("verifyAdminCheckout verifies and mutates on the SAME physical connection", async () => {
+    const saved = {
+      GITHUB_ACTIONS: process.env.GITHUB_ACTIONS,
+      PONTE_TEST_DATABASE: process.env.PONTE_TEST_DATABASE,
+    };
+    try {
+      // Activate the documented CI disposable profile so the offline URL
+      // passes the derivation gate (no connection is ever opened).
+      process.env.GITHUB_ACTIONS = "true";
+      process.env.PONTE_TEST_DATABASE = "1";
+      const fakePool = new FakeAdminPool();
+      const adminConn = await verifyAdminCheckout(
+        fakePool as never,
+        "ponte_p2_offline",
+        OFFLINE_ADMIN_URL,
+      );
+      try {
+        await adminConn.query("GRANT CREATE ON SCHEMA public TO ponte_owner");
+      } finally {
+        adminConn.release();
+      }
+      const checked = fakePool.connections.filter(
+        (c) => c.identityChecks > 0,
+      );
+      assert.equal(checked.length, 1, "one connection ran the identity check");
+      assert.ok(
+        checked[0].statements.some((sql) => sql.startsWith("GRANT")),
+        "the mutation must run on the very connection the identity check ran on",
+      );
+      const otherMutated = fakePool.connections.filter(
+        (c) =>
+          c !== checked[0] &&
+          c.statements.some((sql) => sql.startsWith("GRANT")),
+      );
+      assert.equal(
+        otherMutated.length,
+        0,
+        "no other physical connection may carry the mutation",
+      );
+      assert.equal(fakePool.checkedOut, 0, "the client must be released");
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  test("failure paths release the checkout so pool.end() can never hang", async () => {
+    // (a) A rejected derivation happens BEFORE any checkout: nothing to
+    // release, nothing leaked.
+    await assert.rejects(() =>
+      verifyAdminCheckout(
+        new FakeAdminPool() as never,
+        "ponte_p2_offline",
+        undefined,
+      ),
+    );
+    const untouched = new FakeAdminPool();
+    assert.equal(untouched.checkedOut, 0);
+
+    // (b) A failed identity check releases the already-checked-out client
+    // before the error propagates (the cleanup-path audit).
+    const saved = {
+      GITHUB_ACTIONS: process.env.GITHUB_ACTIONS,
+      PONTE_TEST_DATABASE: process.env.PONTE_TEST_DATABASE,
+    };
+    try {
+      process.env.GITHUB_ACTIONS = "true";
+      process.env.PONTE_TEST_DATABASE = "1";
+      const wrongRolePool = new FakeAdminPool("ponte");
+      await assert.rejects(() =>
+        verifyAdminCheckout(
+          wrongRolePool as never,
+          "ponte_p2_offline",
+          OFFLINE_ADMIN_URL,
+        ),
+      );
+      assert.equal(
+        wrongRolePool.checkedOut,
+        0,
+        "the failed checkout must release its client",
+      );
+      // The pool still terminates cleanly — no checked-out client is
+      // left to block end().
+      await wrongRolePool.connect().then((c) => c.release());
+      assert.equal(wrongRolePool.checkedOut, 0);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+});

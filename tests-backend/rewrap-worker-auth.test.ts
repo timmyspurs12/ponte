@@ -101,9 +101,14 @@ function quoteSqlLiteral(value: string): string {
 function createSuperuserPool(connectionString: string): Pool {
   // Layer 1 (profile gate) runs before the pool exists: an unapproved
   // isolated target must be rejected before any CREATE/ALTER ROLE below.
+  // The pool's per-connection identity hook verifies every physical client
+  // against the ISOLATED cluster's exact discovered address — the main
+  // service's address is never accepted as proof of this cluster.
   assertDisposableBootstrapTarget(connectionString);
-  return guardedBootstrapPool(connectionString, (config) =>
-    safePool({ ...config, max: 2 }),
+  return guardedBootstrapPool(
+    connectionString,
+    (config) => safePool({ ...config, max: 2 }),
+    { addressVariable: ISOLATED_CI_ADDRESS_VARIABLE },
   );
 }
 

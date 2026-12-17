@@ -41,6 +41,7 @@ import { Pool, type PoolClient } from "pg";
 import { safePool } from "./helpers/safe-pool";
 import {
   assertDisposableBootstrapTarget,
+  deriveDisposableDatabaseUrl,
   guardedBootstrapPool,
   guardedDerivedBootstrapPool,
   verifyDerivedDisposableDatabase,
@@ -1191,6 +1192,19 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
         await suClient.query(`GRANT ${OWNER_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET TRUE`);
         const adminClient = await pool.connect();
         try {
+          // Same-connection identity verification: this client carries the
+          // explicit ADMIN_ROLE on the freshly derived database, so the
+          // check must name that database and assert that exact role
+          // before the first mutation on this connection.
+          await verifyDisposableBootstrapServer(
+            await deriveDisposableDatabaseUrl(
+              bootstrapUrl,
+              db,
+              AIVEN_P1_DERIVED_POLICY,
+            ),
+            (sql) => adminClient.query(sql),
+            { expectedRole: ADMIN_ROLE },
+          );
           // SET LOCAL ROLE requires a transaction block.
           await adminClient.query("BEGIN");
           await adminClient.query(`SET LOCAL ROLE ${OWNER_ROLE}`);
@@ -1470,6 +1484,13 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     // ADP step uses for temporary elevation memberships.
     const adminClient = await adminPool.connect();
     try {
+      // Same-connection identity verification (explicit ADMIN_ROLE on the
+      // bootstrap database) before the first mutation on this client.
+      await verifyDisposableBootstrapServer(
+        bootstrapUrl,
+        (sql) => adminClient.query(sql),
+        { expectedRole: ADMIN_ROLE },
+      );
       // Self-grant a second membership row without ADMIN OPTION (PostgreSQL
       // refuses self-granting ADMIN OPTION). The grantor is ADMIN_ROLE
       // (non-superuser), and admin_option is false — the check fires
@@ -1493,7 +1514,13 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     } finally {
       // Remove only the self-grant row (grantor = ADMIN_ROLE), preserving
       // the original Aiven administrator membership (grantor = bootstrap
-      // superuser).
+      // superuser). Re-verify on this same connection first: a
+      // verification inside the try block does not cover the finally path.
+      await verifyDisposableBootstrapServer(
+        bootstrapUrl,
+        (sql) => adminClient.query(sql),
+        { expectedRole: ADMIN_ROLE },
+      );
       await adminClient
         .query(
           `REVOKE ${REWRAP_OPERATOR_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${ADMIN_ROLE}`,

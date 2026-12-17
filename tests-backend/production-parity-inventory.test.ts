@@ -4,8 +4,13 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { Client } from 'pg';
 import {
   assertDisposableBootstrapTarget,
+  deriveDisposableDatabaseUrl,
+  guardedDerivedBootstrapClient,
+  guardedTestAdminClient,
   verifyDisposableBootstrapServer,
   assertDisposableTestAdminTarget,
+  UnapprovedBootstrapTargetError,
+  TEST_ADMIN_ROLE,
 } from './helpers/bootstrap-target';
 
 const inventorySql = readFileSync('docs/production-parity-inventory/inventory.sql', 'utf8');
@@ -306,24 +311,46 @@ function rowOf(rows: ReportRow[], id: string): ReportRow {
 // afterwards. No production or external target is ever touched.
 // ---------------------------------------------------------------------------
 
-// Disposable-database setup needs CREATEDB: CI's
-// PONTE_TEST_ADMIN_DATABASE_URL is the NOCREATEDB `ponte_migrator`, so the
-// fixtures use the bootstrap superuser when present (repo convention —
-// PONTE_BOOTSTRAP_DATABASE_URL, as the provisioning suites do) and fall
-// back to the admin URL in dev environments where it is a superuser.
+// Disposable-database fixtures run ONLY against the approved bootstrap
+// target (Issue 5): there is no admin-identity fallback. An absent
+// bootstrap URL makes every fixture test SKIP (see `fixturesCapable`);
+// an unapproved/remote target throws before any client exists.
+const FIXTURE_DATABASE_PREFIX = 'ponte_inv_';
+const FIXTURE_DERIVED_POLICY = {
+  databasePrefix: FIXTURE_DATABASE_PREFIX,
+  exactDatabaseNames: ['postgres'],
+} as const;
+
 function fixtureAdminUrl(): string {
+  const url = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+  if (!url) {
+    throw new UnapprovedBootstrapTargetError(
+      'bootstrap disposable target is unavailable',
+    );
+  }
   // Fail closed before any CREATE/DROP DATABASE: every fixture URL derives
   // from here, so the target must positively verify as an approved
-  // disposable (loopback) test server first — the bootstrap URL when set,
-  // otherwise the admin fallback. An unapproved/remote target throws before
-  // a client is constructed, hence before any mutation.
-  const url = process.env.PONTE_BOOTSTRAP_DATABASE_URL ?? adminUrl;
+  // disposable (loopback) test server first.
   assertDisposableBootstrapTarget(url);
   return url;
 }
 
+/**
+ * Strict derivation (Issue 5): only from the approved bootstrap URL,
+ * preserving its authority/settings and the bootstrap role, and only for
+ * the maintenance `postgres` database or the suite's declared fixture
+ * prefix — anything else is rejected before a connection exists.
+ */
 function urlForDb(dbName: string): string {
-  return fixtureAdminUrl().replace(/\/[^/?]+$/, `/${dbName}`);
+  if (
+    dbName !== 'postgres' &&
+    !dbName.startsWith(FIXTURE_DATABASE_PREFIX)
+  ) {
+    throw new UnapprovedBootstrapTargetError(
+      'fixture database name is outside the declared fixture policy',
+    );
+  }
+  return deriveDisposableDatabaseUrl(fixtureAdminUrl(), dbName, FIXTURE_DERIVED_POLICY);
 }
 
 function dbNameOf(url: string): string {
@@ -334,27 +361,18 @@ function dbNameOf(url: string): string {
   return name;
 }
 
-// The fixtures need a role with CREATEDB: the bootstrap superuser when
-// PONTE_BOOTSTRAP_DATABASE_URL is set (the CI convention), otherwise an
-// admin URL whose role holds CREATEDB. Without either capability they skip,
-// matching how the provisioning suites gate on the bootstrap URL.
+// The fixtures need the approved bootstrap target (CREATEDB comes from
+// the bootstrap superuser of the disposable cluster). Without it every
+// fixture test SKIPS with an explicit reason — the admin URL is never a
+// fallback for bootstrap-fixture work (Issue 5).
 let fixturesCapability: Promise<boolean> | undefined;
 function fixturesCapable(): Promise<boolean> {
   fixturesCapability ??= (async () => {
-    if (process.env.PONTE_BOOTSTRAP_DATABASE_URL) return true;
-    if (adminUrl === '') return false;
+    const url = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+    if (!url) return false;
     try {
-      await assertDisposableTestAdminTarget(adminUrl);
-      const probe = new Client({ connectionString: adminUrl });
-      await probe.connect();
-      try {
-        const result = await probe.query(
-          'SELECT rolcreatedb FROM pg_roles WHERE rolname = current_user',
-        );
-        return result.rows[0]?.rolcreatedb === true;
-      } finally {
-        await probe.end();
-      }
+      assertDisposableBootstrapTarget(url);
+      return true;
     } catch {
       return false;
     }
@@ -367,7 +385,11 @@ async function withTemplateCopy<T>(
   fn: (client: Client) => Promise<T>,
 ): Promise<T> {
   const template = dbNameOf(fixtureAdminUrl());
-  const admin = new Client({ connectionString: urlForDb('postgres') });
+  const admin = guardedDerivedBootstrapClient(
+    fixtureAdminUrl(),
+    'postgres',
+    FIXTURE_DERIVED_POLICY,
+  );
   await admin.connect();
   try {
     // Server-side identity must verify before the DROP/CREATE … TEMPLATE
@@ -404,7 +426,11 @@ async function withTemplateCopy<T>(
   } finally {
     await admin.end();
   }
-  const client = new Client({ connectionString: urlForDb(name) });
+  const client = guardedDerivedBootstrapClient(
+    fixtureAdminUrl(),
+    name,
+    FIXTURE_DERIVED_POLICY,
+  );
   await client.connect();
   try {
     // Identity verified on this exact connection before the fixture's
@@ -415,7 +441,11 @@ async function withTemplateCopy<T>(
     return await fn(client);
   } finally {
     await client.end();
-    const cleaner = new Client({ connectionString: urlForDb('postgres') });
+    const cleaner = guardedDerivedBootstrapClient(
+      fixtureAdminUrl(),
+      'postgres',
+      FIXTURE_DERIVED_POLICY,
+    );
     await cleaner.connect();
     try {
       await verifyDisposableBootstrapServer(urlForDb('postgres'), (sql) =>
@@ -435,8 +465,13 @@ async function withTemplateCopy<T>(
 test('stage=post against the provisioned database: exact clean report', async () => {
   if (!provisioned) return;
   await assertDisposableTestAdminTarget(adminUrl);
-  const client = new Client({ connectionString: adminUrl });
+  const client = guardedTestAdminClient(adminUrl);
   await client.connect();
+  await verifyDisposableBootstrapServer(
+    adminUrl,
+    (sql) => client.query(sql),
+    { expectedRole: TEST_ADMIN_ROLE },
+  );
   try {
     const rows = await runInventory(client, 'post');
     assertWellFormed(rows);
@@ -481,8 +516,13 @@ test('stage=post against the provisioned database: exact clean report', async ()
 test('stage=pre against the post-019 database: ledger/stage/orphan conflicts only, audit checks N/A', async () => {
   if (!provisioned) return;
   await assertDisposableTestAdminTarget(adminUrl);
-  const client = new Client({ connectionString: adminUrl });
+  const client = guardedTestAdminClient(adminUrl);
   await client.connect();
+  await verifyDisposableBootstrapServer(
+    adminUrl,
+    (sql) => client.query(sql),
+    { expectedRole: TEST_ADMIN_ROLE },
+  );
   try {
     const rows = await runInventory(client, 'pre');
     assertWellFormed(rows);
@@ -539,8 +579,13 @@ test('stage=pre against the post-019 database: ledger/stage/orphan conflicts onl
 test('refuses to run when no stage was selected', async () => {
   if (adminUrl === '') return;
   await assertDisposableTestAdminTarget(adminUrl);
-  const client = new Client({ connectionString: adminUrl });
+  const client = guardedTestAdminClient(adminUrl);
   await client.connect();
+  await verifyDisposableBootstrapServer(
+    adminUrl,
+    (sql) => client.query(sql),
+    { expectedRole: TEST_ADMIN_ROLE },
+  );
   try {
     await assert.rejects(client.query(inventorySql), (err: Error) => {
       assert.match(
@@ -557,8 +602,13 @@ test('refuses to run when no stage was selected', async () => {
 test('refuses an invalid stage value', async () => {
   if (adminUrl === '') return;
   await assertDisposableTestAdminTarget(adminUrl);
-  const client = new Client({ connectionString: adminUrl });
+  const client = guardedTestAdminClient(adminUrl);
   await client.connect();
+  await verifyDisposableBootstrapServer(
+    adminUrl,
+    (sql) => client.query(sql),
+    { expectedRole: TEST_ADMIN_ROLE },
+  );
   try {
     await client.query("SET ponte.inventory_stage = 'auto'");
     await assert.rejects(client.query(inventorySql), (err: Error) => {
@@ -573,8 +623,11 @@ test('refuses an invalid stage value', async () => {
   }
 });
 
-test('missing ledger blocks: LEDGER-02 reports <ledger missing>', async () => {
-  if (!(await fixturesCapable())) return;
+test('missing ledger blocks: LEDGER-02 reports <ledger missing>', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_nolerger', async (client) => {
     await client.query('DROP TABLE schema_migrations');
     const rows = await runInventory(client, 'post');
@@ -596,8 +649,11 @@ test('missing ledger blocks: LEDGER-02 reports <ledger missing>', async () => {
   });
 });
 
-test('incomplete migration history blocks: a missing entry is reported exactly', async () => {
-  if (!(await fixturesCapable())) return;
+test('incomplete migration history blocks: a missing entry is reported exactly', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_gap', async (client) => {
     await client.query(
       "DELETE FROM schema_migrations WHERE name = '007_evidence_outbox_pending_default'",
@@ -617,8 +673,11 @@ test('incomplete migration history blocks: a missing entry is reported exactly',
   });
 });
 
-test('an unexpected later migration blocks: unfamiliar entries are reported exactly', async () => {
-  if (!(await fixturesCapable())) return;
+test('an unexpected later migration blocks: unfamiliar entries are reported exactly', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_later', async (client) => {
     await client.query(
       "INSERT INTO schema_migrations(name) VALUES ('020_future_thing')",
@@ -638,8 +697,11 @@ test('an unexpected later migration blocks: unfamiliar entries are reported exac
   });
 });
 
-test('orphaned migration-019 functions, sequence and trigger block in pre-stage', async () => {
-  if (!(await fixturesCapable())) return;
+test('orphaned migration-019 functions, sequence and trigger block in pre-stage', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_orphan', async (client) => {
     // A pre-stage ledger (001-018) with the audit table reverted, but with
     // orphaned 019 residue left behind: the three functions, the identity
@@ -683,8 +745,11 @@ test('orphaned migration-019 functions, sequence and trigger block in pre-stage'
   });
 });
 
-test('genuine healthy pre-019 profile on an isolated disposable database', async () => {
-  if (!(await fixturesCapable())) return;
+test('genuine healthy pre-019 profile on an isolated disposable database', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_pre', async (client) => {
     // Migration 019 is purely additive (no ALTER of existing objects), so
     // reverting exactly its objects from a copy of the provisioned database
@@ -751,8 +816,11 @@ async function applyGuardedState(client: Client): Promise<void> {
   );
 }
 
-test('stage=guarded against a 001-020 database: exact clean report', async () => {
-  if (!(await fixturesCapable())) return;
+test('stage=guarded against a 001-020 database: exact clean report', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_guarded', async (client) => {
     await applyGuardedState(client);
     const rows = await runInventory(client, 'guarded');
@@ -792,8 +860,11 @@ test('stage=guarded against a 001-020 database: exact clean report', async () =>
   });
 });
 
-test('stage=post against a guarded database blocks: 020 is unexpected', async () => {
-  if (!(await fixturesCapable())) return;
+test('stage=post against a guarded database blocks: 020 is unexpected', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_guarded_post', async (client) => {
     await applyGuardedState(client);
     const rows = await runInventory(client, 'post');
@@ -820,8 +891,11 @@ test('stage=post against a guarded database blocks: 020 is unexpected', async ()
   });
 });
 
-test('VAL-01 blocks the guarded stage when the NaN guard is absent', async () => {
-  if (!(await fixturesCapable())) return;
+test('VAL-01 blocks the guarded stage when the NaN guard is absent', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_val_absent', async (client) => {
     await applyGuardedState(client);
     await client.query(
@@ -838,8 +912,11 @@ test('VAL-01 blocks the guarded stage when the NaN guard is absent', async () =>
   });
 });
 
-test('VAL-02 blocks the guarded stage when the confirmed_at guard is unvalidated', async () => {
-  if (!(await fixturesCapable())) return;
+test('VAL-02 blocks the guarded stage when the confirmed_at guard is unvalidated', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_val_unvalidated', async (client) => {
     await applyGuardedState(client);
     await client.query(
@@ -859,8 +936,11 @@ test('VAL-02 blocks the guarded stage when the confirmed_at guard is unvalidated
   });
 });
 
-test('VAL-03 blocks the guarded stage when the last_failure_at guard is semantically wrong', async () => {
-  if (!(await fixturesCapable())) return;
+test('VAL-03 blocks the guarded stage when the last_failure_at guard is semantically wrong', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_val_semantic', async (client) => {
     await applyGuardedState(client);
     await client.query(
@@ -888,8 +968,11 @@ test('VAL-03 blocks the guarded stage when the last_failure_at guard is semantic
 // fragment check would report OK) yet enforces nothing — the VAL rows must
 // reject them on whole-definition predicate equality.
 
-test('VAL-01 blocks the guarded stage when the NaN guard is a tautology containing the expected fragments', async () => {
-  if (!(await fixturesCapable())) return;
+test('VAL-01 blocks the guarded stage when the NaN guard is a tautology containing the expected fragments', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_val_taut_nan', async (client) => {
     await applyGuardedState(client);
     await client.query(
@@ -917,8 +1000,11 @@ test('VAL-01 blocks the guarded stage when the NaN guard is a tautology containi
   });
 });
 
-test('VAL-02 blocks the guarded stage when the confirmed_at guard is a tautology containing the expected fragments', async () => {
-  if (!(await fixturesCapable())) return;
+test('VAL-02 blocks the guarded stage when the confirmed_at guard is a tautology containing the expected fragments', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_val_taut_conf', async (client) => {
     await applyGuardedState(client);
     await client.query(
@@ -943,8 +1029,11 @@ test('VAL-02 blocks the guarded stage when the confirmed_at guard is a tautology
   });
 });
 
-test('VAL-03 blocks the guarded stage when the last_failure_at guard is a tautology containing the expected fragments', async () => {
-  if (!(await fixturesCapable())) return;
+test('VAL-03 blocks the guarded stage when the last_failure_at guard is a tautology containing the expected fragments', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_val_taut_fail', async (client) => {
     await applyGuardedState(client);
     await client.query(
@@ -969,8 +1058,11 @@ test('VAL-03 blocks the guarded stage when the last_failure_at guard is a tautol
   });
 });
 
-test('dropped identity blocks: SEQ-02/SEQ-03 detect the missing identity relationship', async () => {
-  if (!(await fixturesCapable())) return;
+test('dropped identity blocks: SEQ-02/SEQ-03 detect the missing identity relationship', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_noident', async (client) => {
     // DROP IDENTITY removes attidentity and the owned sequence together:
     // the identity attribute check, the pg_depend link check, SEQ-01's
@@ -1000,8 +1092,11 @@ test('dropped identity blocks: SEQ-02/SEQ-03 detect the missing identity relatio
   });
 });
 
-test('detached identity sequence blocks: SEQ-03 requires the pg_depend link, not name and owner', async () => {
-  if (!(await fixturesCapable())) return;
+test('detached identity sequence blocks: SEQ-03 requires the pg_depend link, not name and owner', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_detach', async (client) => {
     // Sever only the catalogue link: the sequence keeps its name, its
     // ponte_owner ownership and its ACL, and the column keeps
@@ -1038,8 +1133,11 @@ test('detached identity sequence blocks: SEQ-03 requires the pg_depend link, not
   });
 });
 
-test('missing primary key blocks: PK-01 detects the dropped constraint', async () => {
-  if (!(await fixturesCapable())) return;
+test('missing primary key blocks: PK-01 detects the dropped constraint', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_nopk', async (client) => {
     await client.query(
       'ALTER TABLE evidence_outbox_audit DROP CONSTRAINT evidence_outbox_audit_pkey',
@@ -1058,8 +1156,11 @@ test('missing primary key blocks: PK-01 detects the dropped constraint', async (
   });
 });
 
-test('missing evidence_id index blocks: IDX-01 detects the dropped index', async () => {
-  if (!(await fixturesCapable())) return;
+test('missing evidence_id index blocks: IDX-01 detects the dropped index', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_noidx', async (client) => {
     await client.query('DROP INDEX evidence_outbox_audit_evidence_id_idx');
     const rows = await runInventory(client, 'post');
@@ -1076,8 +1177,11 @@ test('missing evidence_id index blocks: IDX-01 detects the dropped index', async
   });
 });
 
-test('invalid evidence_id index blocks: IDX-01 detects indisvalid = false', async () => {
-  if (!(await fixturesCapable())) return;
+test('invalid evidence_id index blocks: IDX-01 detects indisvalid = false', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_badidx', async (client) => {
     // An invalid index still exists by name — only the validity bit gives
     // it away (as after a failed REINDEX CONCURRENTLY).
@@ -1102,8 +1206,11 @@ test('invalid evidence_id index blocks: IDX-01 detects indisvalid = false', asyn
   });
 });
 
-test('downgraded dependency deptype blocks: SEQ-03 requires deptype = i exactly', async () => {
-  if (!(await fixturesCapable())) return;
+test('downgraded dependency deptype blocks: SEQ-03 requires deptype = i exactly', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_deptype', async (client) => {
     // Change only the dependency type: the sequence keeps its name, its
     // ponte_owner ownership and ACL, the column keeps attidentity='a', and
@@ -1141,8 +1248,11 @@ test('downgraded dependency deptype blocks: SEQ-03 requires deptype = i exactly'
   });
 });
 
-test('INCLUDE column blocks: IDX-01 rejects an extra non-key column', async () => {
-  if (!(await fixturesCapable())) return;
+test('INCLUDE column blocks: IDX-01 rejects an extra non-key column', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_include', async (client) => {
     // An otherwise valid B-tree index on evidence_id with an INCLUDE
     // column: key checks still pass (one key column, evidence_id) but
@@ -1169,8 +1279,11 @@ test('INCLUDE column blocks: IDX-01 rejects an extra non-key column', async () =
   });
 });
 
-test('partial index blocks: IDX-01 requires an unpredicated index', async () => {
-  if (!(await fixturesCapable())) return;
+test('partial index blocks: IDX-01 requires an unpredicated index', async (t) => {
+  if (!(await fixturesCapable())) {
+    t.skip('bootstrap disposable target is unavailable');
+    return;
+  }
   await withTemplateCopy('ponte_inv_partial', async (client) => {
     // An otherwise valid B-tree index on evidence_id with a WHERE clause:
     // indnatts = 1 and the key is right, but indpred is present, so the

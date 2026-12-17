@@ -394,18 +394,60 @@ export function guardedTestAdminClient(
 }
 
 /**
+ * Wraps a pool config with the per-physical-connection identity hook.
+ *
+ * Installed dependency semantics (verified against `node_modules/pg-pool`,
+ * version 3.14.0, `newClient()`): after a physical client connects, the
+ * pool runs `this.options.onConnect(client)` through `_promiseTry` and only
+ * calls `_afterConnect()` — which makes the client available to callers —
+ * once that promise resolves. A rejected hook removes the client from the
+ * pool, ends it, and fails the pending checkout with the hook's error
+ * (`node_modules/pg-pool/index.js`, `onConnect` branch). The hook therefore
+ * runs on EVERY newly established physical connection (max: 1, max: 2,
+ * reconnects, replacements) before that connection can serve a query.
+ *
+ * The identity SQL is executed through the exact `client` the pool just
+ * opened — not through the pool — so every physical connection reports its
+ * own `current_user` / `current_database()` / `inet_server_addr()`.
+ */
+export function withPoolIdentityVerification(
+  config: PoolConfig,
+  verify: (query: IdentityQuery) => Promise<void>,
+): PoolConfig {
+  return {
+    ...config,
+    onConnect: async (client) => {
+      await verify((sql) => client.query(sql));
+    },
+  };
+}
+
+/**
  * The guarded way to open a bootstrap pool for suites that issue
  * `CREATE DATABASE`/`DROP DATABASE` through it: profile approval runs before
  * the pool factory is invoked, so an unapproved target never reaches a
  * connection — and therefore never reaches a mutation. `poolFactory` exists
  * so tests can prove the factory is never called for a rejected URL.
+ *
+ * Every physical connection this pool creates is identity-verified through
+ * the awaited `onConnect` hook above before it can serve a query; a failed
+ * identity check prevents that client from ever becoming available.
+ * `identity` selects the exact-address discovery variable when the pool
+ * targets a cluster other than the main service (the isolated rewrap-auth
+ * cluster passes `PONTE_CI_ISOLATED_POSTGRES_SERVER_ADDR`).
  */
 export function guardedBootstrapPool(
   connectionString: string | undefined,
   poolFactory: (config: PoolConfig) => Pool = safePool,
+  identity: BootstrapServerVerifyOptions = {},
 ): Pool {
   assertDisposableBootstrapTarget(connectionString);
-  return poolFactory({ connectionString, max: 1 });
+  return poolFactory(
+    withPoolIdentityVerification(
+      { connectionString, max: 1 },
+      (query) => verifyDisposableBootstrapServer(connectionString, query, identity),
+    ),
+  );
 }
 
 /**
@@ -616,11 +658,20 @@ export async function verifyDisposableBootstrapServer(
 /**
  * Constraints every derived disposable database connection must satisfy.
  * The derived URL keeps the approved bootstrap URL's host/port authority
- * and changes only the database name, which must carry `databasePrefix`.
+ * and changes only the database name, which must carry `databasePrefix`
+ * (or be one of the exact `exactDatabaseNames`, e.g. the maintenance
+ * `postgres` database used only for template cloning).
  */
 export type DerivedDisposableDatabasePolicy = {
   /** Approved test prefix, e.g. `ponte_p2_`. Plain identifier chars only. */
   databasePrefix: string;
+  /**
+   * Exact additional database names this policy may derive, beyond the
+   * prefix rule — used only for names that cannot carry a test prefix
+   * (the maintenance database `postgres`). Entries must be plain
+   * identifiers; the list is exact-match only, never a wildcard.
+   */
+  exactDatabaseNames?: readonly string[];
 };
 
 const PLAIN_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -648,7 +699,16 @@ export function deriveDisposableDatabaseUrl(
       "the derived-database prefix policy is not a plain identifier (fail closed)",
     );
   }
-  if (!databaseName.startsWith(policy.databasePrefix)) {
+  if (
+    policy.exactDatabaseNames?.some((n) => !PLAIN_IDENTIFIER.test(n)) === true
+  ) {
+    throw new UnapprovedBootstrapTargetError(
+      "the derived-database exact-name policy contains a non-identifier (fail closed)",
+    );
+  }
+  const exactNameAllowed =
+    policy.exactDatabaseNames?.includes(databaseName) ?? false;
+  if (!exactNameAllowed && !databaseName.startsWith(policy.databasePrefix)) {
     throw new UnapprovedBootstrapTargetError(
       "the derived database name does not carry the approved test prefix",
     );
@@ -694,19 +754,60 @@ export function deriveDisposableDatabaseUrl(
  * rejected derivation (unapproved bootstrap URL, wrong prefix, altered
  * authority) never reaches a pool — and therefore never reaches a
  * mutation issued through it.
+ *
+ * Every physical connection this pool creates is identity-verified through
+ * the awaited `onConnect` hook before it can serve a query: approved
+ * bootstrap role, `current_database()` equal to the derived database name,
+ * and the exact discovered CI address (or loopback policy) — with a failed
+ * check preventing that client from becoming available. `identity` selects
+ * an alternative exact-address discovery variable for non-main clusters.
  */
 export function guardedDerivedBootstrapPool(
   connectionString: string | undefined,
   databaseName: string,
   policy: DerivedDisposableDatabasePolicy,
   poolFactory: (config: PoolConfig) => Pool = safePool,
+  identity: BootstrapServerVerifyOptions = {},
 ): Pool {
   const derivedUrl = deriveDisposableDatabaseUrl(
     connectionString,
     databaseName,
     policy,
   );
-  return poolFactory({ connectionString: derivedUrl, max: 1 });
+  return poolFactory(
+    withPoolIdentityVerification(
+      { connectionString: derivedUrl, max: 1 },
+      // `deriveDisposableDatabaseUrl` above already re-ran the full
+      // derived-target policy for this exact URL; the hook verifies the
+      // connected client's server identity against it (with the cluster's
+      // address policy) before the client can serve a query.
+      (query) => verifyDisposableBootstrapServer(derivedUrl, query, identity),
+    ),
+  );
+}
+
+/**
+ * The client counterpart of {@link guardedDerivedBootstrapPool}: the full
+ * derived-target policy (approved bootstrap source, exact/prefixed database
+ * name, preserved authority, approved role) runs before the client factory
+ * is invoked, so a rejected derivation never reaches a `Client` — and
+ * therefore never reaches a mutation issued through one. Clients have no
+ * connection hook: callers still verify server identity on the connected
+ * client before its first mutation (the suites do this today).
+ */
+export function guardedDerivedBootstrapClient(
+  connectionString: string | undefined,
+  databaseName: string,
+  policy: DerivedDisposableDatabasePolicy,
+  clientFactory: (config: ClientConfig) => Client = (config) =>
+    new Client(config),
+): Client {
+  const derivedUrl = deriveDisposableDatabaseUrl(
+    connectionString,
+    databaseName,
+    policy,
+  );
+  return clientFactory({ connectionString: derivedUrl });
 }
 
 /**

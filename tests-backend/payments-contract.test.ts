@@ -12,6 +12,11 @@ import {
 import { execute, ApiError, __testOnlyExecute } from "../src/server/service";
 import { fixtures } from "./helpers/fixtures";
 import { adminPool } from "./helpers/database-identities";
+import { testDatabaseIdentities } from "./helpers/database-identities";
+import {
+  verifyDisposableBootstrapServer,
+  TEST_ADMIN_ROLE,
+} from "./helpers/bootstrap-target";
 import { openDbTransactionDepth } from "../src/server/tx-boundary";
 import {
   __testOnlyGetFakeCharge,
@@ -2469,6 +2474,15 @@ test("adjustment composite foreign keys reject every cross-context reference", a
   assert.ok(admin, "administrative identity required for DDL");
   const widenIntent = await admin.connect();
   try {
+    // Same-connection identity verification before any DDL (the admin
+    // identity is the explicit test-admin role, never the bootstrap one).
+    const { adminUrl: widenAdminUrl } = testDatabaseIdentities();
+    assert.ok(widenAdminUrl, "administrative identity required for DDL");
+    await verifyDisposableBootstrapServer(
+      widenAdminUrl,
+      (sql) => widenIntent.query(sql),
+      { expectedRole: TEST_ADMIN_ROLE },
+    );
     await widenIntent.query("BEGIN");
     await widenIntent.query("SET LOCAL ROLE ponte_owner");
     await widenIntent.query(
@@ -2507,6 +2521,13 @@ test("adjustment composite foreign keys reject every cross-context reference", a
   // inbox — same widened-CHECK, rolled-back technique as (5).
   const widenEvent = await admin.connect();
   try {
+    const { adminUrl: widenAdminUrl } = testDatabaseIdentities();
+    assert.ok(widenAdminUrl, "administrative identity required for DDL");
+    await verifyDisposableBootstrapServer(
+      widenAdminUrl,
+      (sql) => widenEvent.query(sql),
+      { expectedRole: TEST_ADMIN_ROLE },
+    );
     await widenEvent.query("BEGIN");
     await widenEvent.query("SET LOCAL ROLE ponte_owner");
     await widenEvent.query(

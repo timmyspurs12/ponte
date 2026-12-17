@@ -39,6 +39,7 @@
  */
 
 import { test } from "node:test";
+import { assertDisposableTestAdminTarget } from "./helpers/bootstrap-target";
 import assert from "node:assert/strict";
 import { Client } from "pg";
 import {
@@ -157,6 +158,7 @@ async function runLockOrderScenario(
       "PONTE_TEST_ADMIN_DATABASE_URL is required for the fixture-reset lock-order test",
     );
 
+  await assertDisposableTestAdminTarget(adminUrl);
   const reader = new Client({ connectionString: adminUrl }); // session A
   const reset = new Client({ connectionString: adminUrl }); // session B
   const observer = new Client({ connectionString: adminUrl });
@@ -278,6 +280,7 @@ async function runInvertedLockOrderScenario(label: string): Promise<void> {
       "PONTE_TEST_ADMIN_DATABASE_URL is required for the fixture-reset lock-order test",
     );
 
+  await assertDisposableTestAdminTarget(adminUrl);
   const reader = new Client({ connectionString: adminUrl });
   const reset = new Client({ connectionString: adminUrl });
   const observer = new Client({ connectionString: adminUrl });
