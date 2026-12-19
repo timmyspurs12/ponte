@@ -186,6 +186,10 @@ const PRIVILEGED =
 
 type Tracked = {
   kind: "bootstrap" | "test-admin";
+  /** All independently recognized origin kinds, even when classification is mixed. */
+  possibleKinds?: readonly ("bootstrap" | "test-admin")[];
+  /** Different possible origins or exemptions cannot be safely collapsed. */
+  mixedOrigin?: boolean;
   derived: boolean;
   /** True when the value is INDEPENDENTLY known to hold a NON-bootstrap-role connection. */
   roleExempt?: boolean;
@@ -224,6 +228,7 @@ type VerifySite = {
 
 type Construction = {
   pos: number;
+  node: ts.CallExpression | ts.NewExpression;
   line: number;
   snippet: string;
   tracked: Tracked;
@@ -359,13 +364,59 @@ export function scanBootstrapCoverage(
   const file = options.file ?? "<anonymous>";
   const exceptions = (options.exceptions ?? []).filter((e) => e.file === file);
   const roleConstants = options.roleConstants ?? {};
+  // A one-file program gives the scanner TypeScript's lexical binder without
+  // importing project files or relying on types, network access, or a DB.
+  const sourceName = "bootstrap-scanner-input.ts";
   const sf = ts.createSourceFile(
-    file,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
+    sourceName, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS,
   );
+  const host = ts.createCompilerHost({ noLib: true, noResolve: true });
+  host.getSourceFile = (name) => name === sourceName ? sf : undefined;
+  host.fileExists = (name) => name === sourceName;
+  host.readFile = (name) => name === sourceName ? source : undefined;
+  const checker = ts.createProgram([sourceName], { noLib: true, noResolve: true }, host).getTypeChecker();
+  // Accept merged symbols only when every declaration is a compatible
+  // function-scoped var in the same function or module, optionally with
+  // its single simple parameter. Other merges stay ambiguous.
+  const varScope = (node: ts.Node): ts.Node => {
+    let current: ts.Node | undefined = node.parent;
+    while (current && !ts.isSourceFile(current) && !ts.isFunctionLike(current)) {
+      current = current.parent;
+    }
+    return current ?? sf;
+  };
+  const bindingOf = (id: ts.Identifier): ts.Symbol | undefined => {
+    const symbol = ts.isShorthandPropertyAssignment(id.parent) && id.parent.name === id
+      ? checker.getShorthandAssignmentValueSymbol(id.parent)
+      : checker.getSymbolAtLocation(id);
+    const declarations = symbol?.declarations;
+    if (!symbol || !declarations?.length) return undefined;
+    if (declarations.length === 1) return symbol;
+    if (!(symbol.flags & ts.SymbolFlags.FunctionScopedVariable)) return undefined;
+    let scope: ts.Node | undefined;
+    let parameterCount = 0;
+    for (const declaration of declarations) {
+      if ((!ts.isParameter(declaration) && !ts.isVariableDeclaration(declaration) &&
+           !ts.isBindingElement(declaration)) ||
+          !ts.isIdentifier(declaration.name) || declaration.name.text !== id.text) {
+        return undefined;
+      }
+      if (ts.isParameter(declaration)) {
+        if (++parameterCount > 1 || !ts.isFunctionLike(declaration.parent)) return undefined;
+      } else {
+        let owner: ts.Node = declaration;
+        while (ts.isBindingElement(owner) || ts.isObjectBindingPattern(owner) ||
+               ts.isArrayBindingPattern(owner)) owner = owner.parent;
+        if (!ts.isVariableDeclaration(owner) ||
+            !ts.isVariableDeclarationList(owner.parent) ||
+            (owner.parent.flags & ts.NodeFlags.BlockScoped)) return undefined;
+      }
+      const current = varScope(declaration);
+      if (scope && scope !== current) return undefined;
+      scope = current;
+    }
+    return symbol;
+  };
   const findings: CoverageFinding[] = [];
 
   // -------------------------------------------------------------------------
@@ -390,12 +441,6 @@ export function scanBootstrapCoverage(
 
   /** In-file string constants (role literals, SQL literals, …). */
   const constLiterals = new Map<string, string>();
-  /**
-   * Statically resolvable SQL values (Issue 4C): name → resolved text plus
-   * its privileged classification (`true` privileged, `false` a known
-   * non-privileged head, `null` unclassifiable).
-   */
-  const sqlVars = new Map<string, { text: string; privileged: boolean | null }>();
   /** Object-literal configurations by variable name (Issue 4A). */
   const configLiterals = new Map<string, ts.ObjectLiteralExpression>();
   /** Post-declaration property assignments: `config.host = …`. */
@@ -403,60 +448,268 @@ export function scanBootstrapCoverage(
     string,
     { prop: string; expr: ts.Expression; pos: number }[]
   >();
-  /**
-   * Result-flow for derived-policy checks (Issue 1, Round-12): every
-   * BINDING EVENT of a name — a derive result, an alias of one, or an
-   * INVALIDATION (any redeclaration/reassignment not proven to originate
-   * from the same derived-policy call, plus parameters that shadow the
-   * name). Each event carries the span of its declaring scope, so a
-   * derivation in one function can never authorize a same-named variable
-   * used elsewhere.
-   */
+  /** A write event is distinct from the symbol it writes. */
   type DeriveBinding = {
-    name: string;
-    pos: number;
-    /** Absent = invalidation: the name no longer holds a derive result. */
+    binding: ts.Symbol;
+    node: ts.Node;
     call?: ts.CallExpression;
-    scopeStart: number;
-    scopeEnd: number;
   };
-  const deriveBindings: DeriveBinding[] = [];
+  // Keyed by AST node so the two tracking sweeps do not duplicate events.
+  const deriveBindings = new Map<ts.Node, DeriveBinding>();
+  const declTracked = new Map<ts.Symbol, Tracked>();
+  const originEvents = new Map<ts.Node, { binding: ts.Symbol; node: ts.Node; value?: Tracked }>();
 
-  /** Span of the nearest enclosing function, or the whole source file. */
-  const scopeSpan = (node: ts.Node): { start: number; end: number } => {
-    let current: ts.Node = node;
-    while (current.parent) {
-      const p = current.parent;
-      if (
-        ts.isFunctionDeclaration(p) ||
-        ts.isArrowFunction(p) ||
-        ts.isFunctionExpression(p) ||
-        ts.isMethodDeclaration(p)
-      ) {
-        return { start: p.getStart(sf), end: p.getEnd() };
+  const executionScope = (node: ts.Node): ts.Node => {
+    let current: ts.Node | undefined = node;
+    while (current && !ts.isSourceFile(current) && !ts.isFunctionLike(current)) {
+      current = current.parent;
+    }
+    return current ?? sf;
+  };
+  const within = (node: ts.Node, ancestor: ts.Node): boolean => {
+    let current: ts.Node | undefined = node;
+    while (current) {
+      if (current === ancestor) return true;
+      current = current.parent;
+    }
+    return false;
+  };
+  /** Control regions that must be entered for this event to execute. */
+  const eventRegions = (event: ts.Node): { regions: ts.Node[]; uncertain: boolean } => {
+    const regions: ts.Node[] = [];
+    let uncertain = false;
+    let child = event;
+    while (child.parent && child.parent !== executionScope(event)) {
+      const p = child.parent;
+      if (ts.isIfStatement(p) && (p.thenStatement === child || p.elseStatement === child)) {
+        regions.push(child);
+      } else if (ts.isWhileStatement(p) || ts.isDoStatement(p) ||
+                 ts.isForStatement(p) || ts.isForInStatement(p) || ts.isForOfStatement(p)) {
+        if (p.statement === child) regions.push(child);
+        else if (!ts.isForStatement(p) || p.initializer !== child) uncertain = true;
+      } else if (ts.isCaseClause(p) || ts.isDefaultClause(p) ||
+                 ts.isCatchClause(p)) {
+        regions.push(p);
+      } else if (ts.isTryStatement(p)) {
+        regions.push(child);
+      } else if (ts.isConditionalExpression(p) ||
+                 (ts.isBinaryExpression(p) &&
+                  [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken,
+                   ts.SyntaxKind.QuestionQuestionToken].includes(p.operatorToken.kind))) {
+        uncertain = true;
       }
-      current = p;
+      child = p;
     }
-    return { start: 0, end: sf.getEnd() };
+    return { regions, uncertain };
   };
-
-  /**
-   * The derive call `name` still holds at `pos`: the most recent binding
-   * event that precedes `pos` AND whose declaring scope contains `pos`.
-   * Reassignment, redeclaration, shadowing parameters, and derivations
-   * outside their scope all yield `undefined`.
-   */
-  const deriveResultAt = (
-    name: string,
-    pos: number,
-  ): ts.CallExpression | undefined => {
-    let best: DeriveBinding | undefined;
-    for (const b of deriveBindings) {
-      if (b.name !== name || b.pos > pos) continue;
-      if (pos < b.scopeStart || pos > b.scopeEnd) continue;
-      best = b;
+  const eventDominates = (event: ts.Node, use: ts.Node): boolean => {
+    if (executionScope(event) !== executionScope(use)) return false;
+    const { regions, uncertain } = eventRegions(event);
+    return !uncertain && regions.every((region) => within(use, region));
+  };
+  const conditionalEvent = (event: ts.Node): boolean => {
+    const { regions, uncertain } = eventRegions(event);
+    return uncertain || regions.length > 0;
+  };
+  // Entering a for-in/of body implies its iteration target was written;
+  // after the loop, zero iterations remain possible.
+  const iterationWriteDominates = (event: ts.Node, use: ts.Node): boolean => {
+    if (executionScope(event) !== executionScope(use)) return false;
+    let current: ts.Node | undefined = event.parent;
+    while (current && current !== executionScope(event)) {
+      if ((ts.isForOfStatement(current) || ts.isForInStatement(current)) &&
+          within(event, current.initializer) && within(use, current.statement)) return true;
+      current = current.parent;
     }
-    return best?.call;
+    return false;
+  };
+  /** Merge possible values without granting an origin or role exemption
+   * that is true for only one control-flow path. Mixed values fail closed. */
+  const mergeOrigins = (a: Tracked, b: Tracked): Tracked => ({
+    kind: a.kind === b.kind ? a.kind : "bootstrap",
+    possibleKinds: [...new Set([...(a.possibleKinds ?? [a.kind]), ...(b.possibleKinds ?? [b.kind])])],
+    mixedOrigin: a.mixedOrigin || b.mixedOrigin || a.kind !== b.kind ||
+      Boolean(a.roleExempt) !== Boolean(b.roleExempt) || a.from !== b.from,
+    derived: a.derived || b.derived,
+    roleExempt: Boolean(a.roleExempt) && Boolean(b.roleExempt),
+    from: a.from === b.from ? a.from : undefined,
+    scalar: Boolean(a.scalar) && Boolean(b.scalar),
+  });
+  /** An unknown alternative may have a different origin and role. */
+  const mergeUnknownOrigin = (known: Tracked): Tracked => ({
+    ...known,
+    kind: "bootstrap",
+    possibleKinds: known.possibleKinds ?? [known.kind],
+    mixedOrigin: true,
+    derived: true,
+    roleExempt: false,
+    from: undefined,
+    scalar: false,
+  });
+  const recordOrigin = (binding: ts.Symbol, value: Tracked, node: ts.Node): void => {
+    originEvents.set(node, { binding, node, value });
+    const previous = declTracked.get(binding);
+    declTracked.set(binding, previous && conditionalEvent(node)
+      ? mergeOrigins(previous, value)
+      : value);
+  };
+  const clearOrigin = (binding: ts.Symbol, node: ts.Node): void => {
+    originEvents.set(node, { binding, node });
+    const previous = declTracked.get(binding);
+    if (!conditionalEvent(node)) declTracked.delete(binding);
+    else if (previous) declTracked.set(binding, mergeUnknownOrigin(previous));
+  };
+  const sharesLoopBody = (event: ts.Node, use: ts.Node): boolean => {
+    let current: ts.Node | undefined = event.parent;
+    while (current && current !== executionScope(use)) {
+      if ((ts.isWhileStatement(current) || ts.isDoStatement(current) ||
+           ts.isForStatement(current) || ts.isForInStatement(current) ||
+           ts.isForOfStatement(current)) && within(use, current.statement)) return true;
+      current = current.parent;
+    }
+    return false;
+  };
+  // Resolve local callable aliases by symbol, not spelling. This deliberately
+  // declines ambiguous or reassigned callable bindings.
+  const localFunction = (expr: ts.Expression, seen = new Set<ts.Symbol>()): ts.FunctionLikeDeclaration | undefined => {
+    while (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) expr = expr.expression;
+    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return expr;
+    if (!ts.isIdentifier(expr)) return undefined;
+    const symbol = bindingOf(expr);
+    if (!symbol || seen.has(symbol) || symbol.declarations?.length !== 1) return undefined;
+    seen.add(symbol);
+    const declaration = symbol.declarations[0];
+    if (ts.isFunctionDeclaration(declaration)) return declaration;
+    if (ts.isVariableDeclaration(declaration) && declaration.initializer &&
+        ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const)) {
+      return localFunction(declaration.initializer, seen);
+    }
+    return undefined;
+  };
+  // A captured write is possible only after its closure is invoked or passed
+  // out. Nested callable bodies are traversed only through visible calls.
+  const capturedWritesAt = (binding: ts.Symbol, use: ts.Node): { value?: Tracked }[] => {
+    const scope = executionScope(use);
+    const writes: { value?: Tracked }[] = [];
+    const scanned = new Set<ts.Node>();
+    const scanFunction = (fn: ts.FunctionLikeDeclaration): void => {
+      if (scanned.has(fn) || !fn.body) return;
+      scanned.add(fn);
+      for (const event of originEvents.values()) {
+        if (event.binding === binding && executionScope(event.node) === fn) writes.push(event);
+      }
+      const walk = (part: ts.Node): void => {
+        if (part !== fn.body && ts.isFunctionLike(part)) return;
+        if (ts.isCallExpression(part) || ts.isNewExpression(part)) {
+          const called = localFunction(part.expression);
+          if (called) scanFunction(called);
+          for (const argument of part.arguments ?? []) {
+            const callback = localFunction(argument);
+            if (callback) scanFunction(callback);
+          }
+        }
+        if (ts.isReturnStatement(part) && part.expression) {
+          const escaped = localFunction(part.expression);
+          if (escaped) scanFunction(escaped);
+        }
+        ts.forEachChild(part, walk);
+      };
+      walk(fn.body);
+    };
+    const scan = (part: ts.Node): void => {
+      if (part.getStart(sf) >= use.getStart(sf)) return;
+      if (part !== scope && ts.isFunctionLike(part)) return;
+      if (ts.isCallExpression(part) || ts.isNewExpression(part)) {
+        const called = localFunction(part.expression);
+        if (called) scanFunction(called);
+        for (const argument of part.arguments ?? []) {
+          const callback = localFunction(argument);
+          if (callback) scanFunction(callback);
+        }
+      } else if (ts.isBinaryExpression(part) && part.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                 (ts.isPropertyAccessExpression(part.left) || ts.isElementAccessExpression(part.left))) {
+        const escaped = localFunction(part.right);
+        if (escaped) scanFunction(escaped);
+      }
+      ts.forEachChild(part, scan);
+    };
+    scan(scope);
+    return writes;
+  };
+  const originAt = (binding: ts.Symbol, use: ts.Identifier): Tracked | undefined => {
+    const events = [...originEvents.values()].filter((event) =>
+      event.binding === binding && within(use, executionScope(event.node)),
+    ).sort((a, b) => a.node.getEnd() - b.node.getEnd());
+    let result: Tracked | undefined;
+    let seen = false;
+    for (const event of events) {
+      if (event.node.getEnd() > use.getStart(sf)) break;
+      seen = true;
+      if (conditionalEvent(event.node)) {
+        if (event.value) {
+          result = result
+            ? mergeOrigins(result, event.value)
+            : eventDominates(event.node, use) || iterationWriteDominates(event.node, use)
+              ? event.value : mergeUnknownOrigin(event.value);
+        } else if (result) {
+          result = mergeUnknownOrigin(result);
+        }
+      } else {
+        result = event.value;
+      }
+    }
+    // A hoisted var can be referenced before its initializer. Retain a
+    // conservative origin in that case, never after an actual clearing write.
+    if (!seen) {
+      for (const event of events) {
+        if (event.value) {
+          result = result
+            ? mergeOrigins(result, event.value)
+            : event.value;
+        }
+      }
+    }
+    // Writes later in a loop may have occurred in an earlier iteration.
+    for (const event of events) {
+      if (event.node.getEnd() <= use.getStart(sf) || !sharesLoopBody(event.node, use)) continue;
+      if (event.value) {
+        result = result
+          ? mergeOrigins(result, event.value)
+          : event.value;
+      } else if (result) {
+        result = mergeUnknownOrigin(result);
+      }
+    }
+    for (const write of capturedWritesAt(binding, use)) {
+      if (write.value) result = result ? mergeOrigins(result, write.value) : mergeUnknownOrigin(write.value);
+      else if (result) result = mergeUnknownOrigin(result);
+    }
+    return result;
+  };
+  const deriveResultAt = (id: ts.Identifier, use: ts.Node): ts.CallExpression | undefined => {
+    const binding = bindingOf(id);
+    if (!binding) return undefined;
+    let result: ts.CallExpression | undefined;
+    const events = [...deriveBindings.values()]
+      .filter((event) => event.binding === binding &&
+        executionScope(event.node) === executionScope(use) &&
+        event.node.getEnd() <= use.getStart(sf))
+      .sort((a, b) => a.node.getStart(sf) - b.node.getStart(sf));
+    for (const event of events) {
+      // Even a conditional unsafe write may execute. A conditional safe
+      // write cannot establish provenance unless it dominates this use.
+      result = event.call && eventDominates(event.node, use) ? event.call : undefined;
+    }
+    // A later unsafe write in a surrounding loop may have executed in a
+    // previous iteration before this use; source order alone cannot rule it out.
+    for (const event of deriveBindings.values()) {
+      if (event.binding !== binding || event.call ||
+          executionScope(event.node) !== executionScope(use) ||
+          event.node.getStart(sf) <= use.getStart(sf)) continue;
+      if (sharesLoopBody(event.node, use)) return undefined;
+    }
+    if (capturedWritesAt(binding, use).length) return undefined;
+    return result;
   };
 
   /** Literal value of an expression when it is statically a string. */
@@ -493,29 +746,349 @@ export function scanBootstrapCoverage(
     return undefined;
   };
 
-  /**
-   * Resolve an expression to statically known SQL text: literals, tracked
-   * SQL variables, and safe literal-only composition. Returns `undefined`
-   * when the text cannot be established; `null` is never returned here.
-   */
-  const resolveSqlText = (expr: ts.Expression): string | undefined => {
-    const lit = literalValue(expr);
-    if (lit !== undefined) return lit;
-    if (ts.isIdentifier(expr)) return sqlVars.get(expr.text)?.text;
-    if (
-      ts.isBinaryExpression(expr) &&
-      expr.operatorToken.kind === ts.SyntaxKind.PlusToken
-    ) {
-      const l = resolveSqlText(expr.left);
-      const r = resolveSqlText(expr.right);
-      if (l !== undefined && r !== undefined) return l + r;
+  // SQL values are resolved at the use site, from symbol-identified write
+  // events. This is separate from role literals, which serve other checks.
+  type SqlWrite = { binding: ts.Symbol; node: ts.Node; value?: ts.Expression; declaration?: boolean };
+  const sqlWrites: SqlWrite[] = [];
+  const sqlCalls: ts.CallExpression[] = [];
+  // These conditions are SQL-specific: the general provenance model has its
+  // own dominance rules. Optional-chain children can be skipped; later case
+  // expressions can be skipped when an earlier clause matches.
+  const sqlWriteMayBeSkipped = (event: ts.Node): boolean => {
+    let child = event;
+    while (child.parent && child.parent !== executionScope(event)) {
+      const parent = child.parent;
+      if ((ts.isElementAccessExpression(parent) || ts.isCallExpression(parent)) &&
+          ts.isOptionalChain(parent) && parent.expression !== child) return true;
+      if (ts.isCaseClause(parent) && parent.expression === child) {
+        const clauses = parent.parent.clauses;
+        if (clauses.some((clause) => clause !== parent && ts.isCaseClause(clause) &&
+            clause.getStart(sf) < parent.getStart(sf))) return true;
+      }
+      child = parent;
     }
-    if (
-      ts.isParenthesizedExpression(expr) ||
-      ts.isAsExpression(expr) ||
-      ts.isNonNullExpression(expr)
-    ) {
-      return resolveSqlText(expr.expression);
+    return false;
+  };
+  // Unlike sharesLoopBody, this also recognizes repeatedly evaluated headers.
+  // A for initializer and a for-in/of iterable are evaluated only once.
+  const sharesSqlRepeatedLoop = (event: ts.Node, use: ts.Node): boolean => {
+    let loop: ts.Node | undefined = use.parent;
+    while (loop && loop !== executionScope(use)) {
+      if ((ts.isWhileStatement(loop) || ts.isDoStatement(loop) || ts.isForStatement(loop) ||
+           ts.isForInStatement(loop) || ts.isForOfStatement(loop)) && within(event, loop)) {
+        const useRepeats = within(use, loop.statement) ||
+          ((ts.isWhileStatement(loop) || ts.isDoStatement(loop)) && within(use, loop.expression)) ||
+          (ts.isForStatement(loop) && Boolean((loop.condition && within(use, loop.condition)) ||
+            (loop.incrementor && within(use, loop.incrementor))));
+        const eventRepeats = within(event, loop.statement) ||
+          ((ts.isWhileStatement(loop) || ts.isDoStatement(loop)) && within(event, loop.expression)) ||
+          (ts.isForStatement(loop) && Boolean((loop.condition && within(event, loop.condition)) ||
+            (loop.incrementor && within(event, loop.incrementor))));
+        if (useRepeats && eventRepeats) return true;
+      }
+      loop = loop.parent;
+    }
+    return false;
+  };
+  const recordSqlTargets = (target: ts.Node, node: ts.Node, value?: ts.Expression, declaration = false): void => {
+    if (ts.isIdentifier(target)) {
+      const binding = bindingOf(target);
+      if (binding) sqlWrites.push({ binding, node, value, declaration });
+    } else if (ts.isVariableDeclarationList(target)) {
+      target.declarations.forEach((decl) => recordSqlTargets(decl.name, node));
+    } else if (ts.isObjectBindingPattern(target) || ts.isArrayBindingPattern(target)) {
+      target.elements.forEach((element) => {
+        if (ts.isBindingElement(element)) recordSqlTargets(element.name, node);
+      });
+    } else if (ts.isObjectLiteralExpression(target)) {
+      target.properties.forEach((prop) => {
+        if (ts.isShorthandPropertyAssignment(prop)) recordSqlTargets(prop.name, node);
+        else if (ts.isPropertyAssignment(prop)) recordSqlTargets(prop.initializer, node);
+        else if (ts.isSpreadAssignment(prop)) recordSqlTargets(prop.expression, node);
+      });
+    } else if (ts.isArrayLiteralExpression(target)) {
+      target.elements.forEach((element) => { if (!ts.isOmittedExpression(element)) recordSqlTargets(element, node); });
+    } else if (ts.isSpreadElement(target) || ts.isParenthesizedExpression(target)) {
+      recordSqlTargets(target.expression, node);
+    } else if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      recordSqlTargets(target.left, node);
+    }
+  };
+  const collectSqlWrites = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) sqlCalls.push(node);
+    if (ts.isVariableDeclaration(node)) {
+      recordSqlTargets(node.name, node, ts.isIdentifier(node.name) ? node.initializer : undefined, true);
+    } else if (ts.isBinaryExpression(node) &&
+               node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+               node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      const value = node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)
+        ? node.right : undefined;
+      recordSqlTargets(node.left, node, value);
+    } else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+               (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+      recordSqlTargets(node.operand, node);
+    } else if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+      recordSqlTargets(node.initializer, node.initializer);
+    }
+    ts.forEachChild(node, collectSqlWrites);
+  };
+  collectSqlWrites(sf);
+
+  // noLib intentionally supplies no standard-library declarations. An
+  // unresolved eval identifier is the intrinsic candidate; a locally bound
+  // identifier is not. The compiler creates a declaration-less globalThis
+  // symbol even with noLib, so check declarations rather than symbol presence.
+  const isUnbound = (id: ts.Identifier): boolean =>
+    !checker.getSymbolAtLocation(id)?.declarations?.length;
+  const unwrapEvalExpr = (expression: ts.Expression): ts.Expression => {
+    while (ts.isParenthesizedExpression(expression) || ts.isAsExpression(expression) ||
+           ts.isNonNullExpression(expression) || ts.isTypeAssertionExpression(expression)) {
+      expression = expression.expression;
+    }
+    return expression;
+  };
+  // Resolve immutable global-object aliases by binding, never by their names.
+  // An unresolved receiver is handled separately as a possible eval source.
+  const isIntrinsicGlobal = (expression: ts.Expression, seen = new Set<ts.Symbol>()): boolean => {
+    const value = unwrapEvalExpr(expression);
+    if (!ts.isIdentifier(value)) return false;
+    if (value.text === "globalThis" && isUnbound(value)) return true;
+    const symbol = bindingOf(value);
+    if (!symbol || seen.has(symbol) || symbol.declarations?.length !== 1) return false;
+    const declaration = symbol.declarations[0];
+    if (!ts.isVariableDeclaration(declaration) || !declaration.initializer ||
+        !ts.isVariableDeclarationList(declaration.parent) ||
+        !(declaration.parent.flags & ts.NodeFlags.Const)) return false;
+    const next = new Set(seen);
+    next.add(symbol);
+    return isIntrinsicGlobal(declaration.initializer, next);
+  };
+  const mayAccessEvalProperty = (expression: ts.Expression): boolean => {
+    if (ts.isPropertyAccessExpression(expression)) return expression.name.text === "eval";
+    if (!ts.isElementAccessExpression(expression)) return false;
+    const key = unwrapEvalExpr(expression.argumentExpression);
+    if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) return key.text === "eval";
+    if (ts.isNumericLiteral(key)) return false;
+    // A dynamic property could be "eval", even on an unresolved receiver.
+    return true;
+  };
+  const evalPropertyOrigin = (value: ts.Expression): "intrinsic" | "unresolved" | undefined => {
+    if ((!ts.isPropertyAccessExpression(value) && !ts.isElementAccessExpression(value)) ||
+        !mayAccessEvalProperty(value)) return undefined;
+    // An unknown receiver might hold eval too, so retain uncertainty.
+    return isIntrinsicGlobal(value.expression) ? "intrinsic" : "unresolved";
+  };
+  const evalAliases = new Set<ts.Symbol>();
+  const mayBeEval = (expression: ts.Expression): boolean => {
+    const value = unwrapEvalExpr(expression);
+    if (ts.isIdentifier(value)) {
+      if (value.text === "eval" && isUnbound(value)) return true;
+      const binding = bindingOf(value);
+      return Boolean(binding && evalAliases.has(binding));
+    }
+    if (evalPropertyOrigin(value) !== undefined) return true;
+    // Branches and comma expressions may select an eval value. Do not infer
+    // helper returns, object properties, or callbacks from their contents.
+    if (ts.isConditionalExpression(value)) return mayBeEval(value.whenTrue) || mayBeEval(value.whenFalse);
+    if (ts.isBinaryExpression(value)) {
+      if (value.operatorToken.kind === ts.SyntaxKind.CommaToken ||
+          value.operatorToken.kind === ts.SyntaxKind.EqualsToken) return mayBeEval(value.right);
+      if ([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken,
+           ts.SyntaxKind.QuestionQuestionToken].includes(value.operatorToken.kind)) {
+        return mayBeEval(value.left) || mayBeEval(value.right);
+      }
+    }
+    return false;
+  };
+  // Destructuring the intrinsic property is also a symbol-resolved alias.
+  const globalEvalBindings: ts.Symbol[] = [];
+  const collectGlobalEvalBindings = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer) {
+      // A property named eval on an unknown object can also be intrinsic.
+      for (const element of node.name.elements) {
+        const property = element.propertyName ?? element.name;
+        if ((ts.isIdentifier(property) || ts.isStringLiteral(property)) && property.text === "eval" &&
+            ts.isIdentifier(element.name)) {
+          const binding = bindingOf(element.name);
+          if (binding) globalEvalBindings.push(binding);
+        }
+      }
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isObjectLiteralExpression(node.left)) {
+      for (const property of node.left.properties) {
+        if (ts.isPropertyAssignment(property) &&
+            (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)) && property.name.text === "eval" &&
+            ts.isIdentifier(property.initializer)) {
+          const binding = bindingOf(property.initializer);
+          if (binding) globalEvalBindings.push(binding);
+        } else if (ts.isShorthandPropertyAssignment(property) && property.name.text === "eval") {
+          const binding = bindingOf(property.name);
+          if (binding) globalEvalBindings.push(binding);
+        }
+      }
+    }
+    ts.forEachChild(node, collectGlobalEvalBindings);
+  };
+  collectGlobalEvalBindings(sf);
+  globalEvalBindings.forEach((binding) => evalAliases.add(binding));
+  // A symbol remains a possible alias if any static write can assign eval,
+  // including a conditional write or a later reassignment of unknown identity.
+  let aliasesChanged = true;
+  while (aliasesChanged) {
+    aliasesChanged = false;
+    for (const write of sqlWrites) {
+      if (write.value && !evalAliases.has(write.binding) && mayBeEval(write.value)) {
+        evalAliases.add(write.binding);
+        aliasesChanged = true;
+      }
+    }
+  }
+  // A bound callable with an unresolved value may be an eval alias. Do not
+  // conflate a declared local function with intrinsic eval by its name.
+  const definitelyNotEval = (expression: ts.Expression | undefined): boolean => {
+    if (!expression) return false;
+    const initial = unwrapEvalExpr(expression);
+    if (ts.isIdentifier(initial)) {
+      const referenced = bindingOf(initial);
+      if (referenced?.declarations?.length === 1 && ts.isFunctionDeclaration(referenced.declarations[0]) &&
+          !sqlWrites.some((write) => write.binding === referenced && !write.declaration)) return true;
+    }
+    return ts.isArrowFunction(initial) || ts.isFunctionExpression(initial) ||
+      ts.isStringLiteral(initial) || ts.isNumericLiteral(initial) ||
+      ts.isObjectLiteralExpression(initial) || ts.isArrayLiteralExpression(initial);
+  };
+  const isUnknownCallable = (value: ts.Expression): boolean => {
+    if (!ts.isIdentifier(value)) return false;
+    const symbol = bindingOf(value);
+    if (!symbol?.declarations?.length) return false;
+    if (symbol.declarations.some((declaration) => ts.isParameter(declaration) ||
+        (ts.isVariableDeclaration(declaration) && !definitelyNotEval(declaration.initializer)))) return true;
+    return sqlWrites.some((write) => write.binding === symbol && !write.declaration && !definitelyNotEval(write.value));
+  };
+  const evalCalls: { node: ts.Node; direct: boolean }[] = [];
+  for (const node of sqlCalls) {
+    const callee = unwrapEvalExpr(node.expression);
+    if (mayBeEval(callee) || isUnknownCallable(callee)) {
+      // Only a non-optional call whose reference name is eval can be direct.
+      evalCalls.push({ node, direct: ts.isIdentifier(callee) && callee.text === "eval" && !ts.isOptionalChain(node) });
+    } else if (ts.isPropertyAccessExpression(callee) &&
+               (callee.name.text === "call" || callee.name.text === "apply") &&
+               (mayBeEval(callee.expression) || isUnknownCallable(unwrapEvalExpr(callee.expression)))) {
+      evalCalls.push({ node, direct: false });
+    } else if (ts.isPropertyAccessExpression(callee) && callee.name.text === "apply" &&
+               ts.isIdentifier(callee.expression) && callee.expression.text === "Reflect" &&
+               isUnbound(callee.expression) && node.arguments[0] &&
+               (mayBeEval(node.arguments[0]) || isUnknownCallable(unwrapEvalExpr(node.arguments[0])))) {
+      evalCalls.push({ node, direct: false });
+    }
+  }
+  // Passing or storing the intrinsic can hand it to code we cannot analyze.
+  // Treat the escape itself as a possible indirect eval, at that exact site;
+  // do not assume anything about how the recipient uses it later.
+  const containsEvalValue = (expression: ts.Expression): boolean => {
+    const value = unwrapEvalExpr(expression);
+    if (mayBeEval(value) || isUnknownCallable(value)) return true;
+    if (ts.isObjectLiteralExpression(value)) return value.properties.some((property) => {
+      if (ts.isPropertyAssignment(property)) return containsEvalValue(property.initializer);
+      if (ts.isShorthandPropertyAssignment(property)) return containsEvalValue(property.name);
+      if (ts.isSpreadAssignment(property)) return containsEvalValue(property.expression);
+      return false;
+    });
+    if (ts.isArrayLiteralExpression(value)) return value.elements.some((element) =>
+      !ts.isOmittedExpression(element) && containsEvalValue(ts.isSpreadElement(element) ? element.expression : element));
+    return false;
+  };
+  const evalEscapes: ts.Node[] = [];
+  const collectEvalEscapes = (node: ts.Node): void => {
+    let escape = false;
+    if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      escape = (node.arguments ?? []).some((argument) =>
+        containsEvalValue(ts.isSpreadElement(argument) ? argument.expression : argument));
+      if (ts.isPropertyAccessExpression(node.expression) && mayBeEval(node.expression.expression)) {
+        // E.g. eval.bind(...) can return or hand out a callable eval value.
+        escape = true;
+      }
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+               (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))) {
+      escape = containsEvalValue(node.right);
+    } else if (ts.isPropertyAssignment(node)) {
+      escape = containsEvalValue(node.initializer);
+    } else if (ts.isShorthandPropertyAssignment(node)) {
+      escape = containsEvalValue(node.name);
+    } else if (ts.isArrayLiteralExpression(node)) {
+      escape = containsEvalValue(node);
+    } else if (ts.isReturnStatement(node) && node.expression) {
+      escape = containsEvalValue(node.expression);
+    }
+    if (escape) {
+      evalEscapes.push(node);
+      evalCalls.push({ node, direct: false });
+    }
+    ts.forEachChild(node, collectEvalEscapes);
+  };
+  collectEvalEscapes(sf);
+  const isMutableScriptGlobal = (binding: ts.Symbol): boolean => {
+    if (ts.isExternalModule(sf)) return false;
+    return Boolean(binding.declarations?.some((declaration) => {
+      let owner: ts.Node = declaration;
+      while (ts.isBindingElement(owner) || ts.isObjectBindingPattern(owner) ||
+             ts.isArrayBindingPattern(owner)) owner = owner.parent;
+      if (!ts.isVariableDeclaration(owner) || !ts.isVariableDeclarationList(owner.parent)) return false;
+      const list = owner.parent;
+      if (list.flags & ts.NodeFlags.Const) return false;
+      if (!(list.flags & ts.NodeFlags.BlockScoped)) return varScope(owner) === sf;
+      return ts.isVariableStatement(list.parent) && list.parent.parent === sf;
+    }));
+  };
+
+  /** Return exact text only if every modeled path agrees at this use. */
+  const resolveSqlText = (expr: ts.Expression, seen = new Set<ts.Symbol>()): string | undefined => {
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
+    if (ts.isIdentifier(expr)) {
+      const binding = bindingOf(expr);
+      if (!binding || seen.has(binding)) return undefined;
+      const next = new Set(seen);
+      next.add(binding);
+      // Direct eval sees the call's lexical environment. Indirect eval sees
+      // script globals instead, irrespective of shadowing at the call site.
+      const evalWrites: SqlWrite[] = evalCalls.filter(({ node, direct }) => direct
+        ? checker.resolveName(expr.text, node, ts.SymbolFlags.Value, false) === binding
+        : isMutableScriptGlobal(binding),
+      ).map(({ node }) => ({ binding, node }));
+      const events = [...sqlWrites.filter((event) => event.binding === binding), ...evalWrites];
+      const useScope = executionScope(expr);
+      // Escaped eval may be retained and invoked after any intervening write.
+      if (isMutableScriptGlobal(binding) && evalEscapes.some((escape) =>
+        executionScope(escape) !== useScope || escape.getEnd() <= expr.getStart(sf) ||
+        (escape.getStart(sf) > expr.getStart(sf) && sharesSqlRepeatedLoop(escape, expr)))) return undefined;
+      // Captured writes or mutable outer variables can execute in an unknown
+      // order. Do not assume an unused closure or escaped callback is inert.
+      const foreignWrite = events.some((event) => !event.declaration && executionScope(event.node) !== useScope);
+      if (foreignWrite) return undefined;
+      const relevant = events.filter((event) => event.node.getEnd() <= expr.getStart(sf) &&
+        (executionScope(event.node) === useScope || (event.declaration && within(expr, executionScope(event.node)))))
+        .sort((a, b) => a.node.getEnd() - b.node.getEnd());
+      let result: string | undefined;
+      for (const event of relevant) {
+        const value = event.value ? resolveSqlText(event.value, next) : undefined;
+        if (executionScope(event.node) !== useScope && !event.declaration) return undefined;
+        if (sqlWriteMayBeSkipped(event.node) || (conditionalEvent(event.node) && !eventDominates(event.node, expr))) {
+          if (value !== result) result = undefined;
+        } else result = value;
+      }
+      // A later write in this loop may already have executed in a previous iteration.
+      if (events.some((event) => executionScope(event.node) === useScope &&
+          event.node.getStart(sf) > expr.getStart(sf) && sharesSqlRepeatedLoop(event.node, expr))) return undefined;
+      return result;
+    }
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = resolveSqlText(expr.left, seen);
+      const right = resolveSqlText(expr.right, seen);
+      return left !== undefined && right !== undefined ? left + right : undefined;
+    }
+    if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
+      return resolveSqlText(expr.expression, seen);
     }
     return undefined;
   };
@@ -539,82 +1112,70 @@ export function scanBootstrapCoverage(
     }
   };
 
-  /**
-   * Heads that establish a KNOWN-SAFE statement (DML/utility only).
-   * Round-12: nothing outside this list is ever assumed safe — `DO`
-   * blocks and `CALL` statements can execute privileged code, and an
-   * unrecognised statement is unknown, not benign.
-   */
-  const KNOWN_SAFE_HEAD =
-    /^(SELECT|INSERT|UPDATE|DELETE|WITH|VALUES|EXPLAIN|SHOW|SET|RESET|DISCARD|LISTEN|UNLISTEN|NOTIFY|BEGIN|START\s+TRANSACTION|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|CHECKPOINT|LOCK|PREPARE|EXECUTE|DEALLOCATE|FETCH|MOVE|COPY|TRUNCATE|ANALYZE|VACUUM|REINDEX|CLUSTER|COMMENT|REFRESH|CLOSE|DECLARE)\b/i;
-
-  /** `DO` blocks and `CALL` may run privileged code — never known-safe. */
+  /** `DO` blocks and `CALL` may run privileged code. */
   const POTENTIALLY_PRIVILEGED_HEAD = /^(DO|CALL)\b/i;
 
   /**
-   * Classify resolved SQL fail-closed (Round-12, Issue 3): `true` when
-   * the EFFECTIVE statement (leading comments stripped) is privileged or
-   * potentially privileged (`DO`/`CALL`), `false` ONLY when it starts
-   * with an explicitly known-safe head, `null` when the statement cannot
-   * be established — unknown is never silently accepted as safe.
+   * True means a known privileged operation requiring identity evidence;
+   * false is reserved for complete, narrowly supported statements. Unknown
+   * SQL is null. Semicolon splitting is conservative: it can reject quoted
+   * semicolons, but cannot make an unknown component safe.
    */
   const classifySql = (text: string): boolean | null => {
     const classifyOne = (segment: string): boolean | null => {
       const effective = stripLeadingSqlComments(segment)
         .replace(/\s+/g, " ")
         .trim();
-      if (!effective) return null; // comment-only / empty — statement unknown
-      if (PRIVILEGED.test(effective)) return true;
-      if (POTENTIALLY_PRIVILEGED_HEAD.test(effective)) return true;
-      if (KNOWN_SAFE_HEAD.test(effective)) return false;
-      return null; // unrecognised statement — fail closed
+      if (!effective) return null;
+      if (PRIVILEGED.test(effective) || POTENTIALLY_PRIVILEGED_HEAD.test(effective)) return true;
+      // These complete forms do not invoke arbitrary functions, change
+      // authority, or depend on the contents of another SQL statement.
+      if (/^SELECT\s+(?:[0-9]+|NULL|TRUE|FALSE)$/i.test(effective) ||
+          /^SET\s+TRANSACTION\s+READ\s+ONLY$/i.test(effective) ||
+          /^(?:BEGIN|ROLLBACK)$/i.test(effective)) return false;
+      // All other statements, including DML, COMMIT, role/session changes,
+      // prepared execution, wrappers, and utility commands, lack enough
+      // information to classify their effect safely from a head alone.
+      return null;
     };
     if (!text.includes(";")) return classifyOne(text);
-    // Multiple statements: EVERY segment must classify, and any
-    // privileged/potentially-privileged segment makes the whole text so.
     let sawUnknown = false;
+    let sawPrivileged = false;
     for (const segment of text.split(";")) {
       const cls = classifyOne(segment);
-      if (cls === true) return true;
+      if (cls === true) sawPrivileged = true;
       if (cls === null) sawUnknown = true;
     }
-    return sawUnknown ? null : false;
+    return sawUnknown ? null : sawPrivileged;
   };
 
-  /**
-   * Classify the static head of a template literal WITH interpolation
-   * (Round-12, Issue 3): a privileged/`DO`/`CALL` head still requires
-   * verification, but a safe-looking head can be extended or terminated
-   * by the interpolated fragment, so the effective statement cannot be
-   * established → unknown (`null`), never known-safe.
-   */
+  /** Interpolation can alter any otherwise recognized statement. */
   const classifyTemplateHead = (head: string): boolean | null => {
     const effective = stripLeadingSqlComments(head)
       .replace(/\s+/g, " ")
       .trim();
-    if (!effective) return null; // dynamic or comment-only head
-    if (PRIVILEGED.test(effective)) return true;
-    if (POTENTIALLY_PRIVILEGED_HEAD.test(effective)) return true;
-    // The static head establishes a known-safe statement CLASS and no
-    // statement is completed before the interpolation (a ';' would let
-    // the fragment open a new, unknown statement).
-    if (KNOWN_SAFE_HEAD.test(effective) && !effective.includes(";")) {
-      return false;
-    }
+    if (PRIVILEGED.test(effective) || POTENTIALLY_PRIVILEGED_HEAD.test(effective)) return true;
     return null;
   };
 
   const trackExpr = (
     expr: ts.Expression,
   ): Tracked | undefined => {
-    // A direct origin identifier.
-    if (ts.isIdentifier(expr) && ORIGIN_KINDS[expr.text]) {
-      return { kind: ORIGIN_KINDS[expr.text], derived: false };
-    }
-    // A previously tracked intermediate (keeps its derived flag).
-    if (ts.isIdentifier(expr) && tracked.has(expr.text)) {
-      const entry = tracked.get(expr.text)!;
-      return entry.scalar ? undefined : entry;
+    if (ts.isIdentifier(expr)) {
+      const symbol = ts.isShorthandPropertyAssignment(expr.parent) && expr.parent.name === expr
+        ? checker.getShorthandAssignmentValueSymbol(expr.parent)
+        : checker.getSymbolAtLocation(expr);
+      if (symbol) {
+        const binding = bindingOf(expr);
+        // A resolved but ambiguous symbol cannot inherit a same-named
+        // binding's origin classification.
+        if (!binding) return undefined;
+        const entry = originAt(binding, expr);
+        if (entry) return entry.scalar ? undefined : entry;
+        return undefined;
+      }
+      const entry = tracked.get(expr.text);
+      return entry?.scalar ? undefined : entry;
     }
     if (ts.isAwaitExpression(expr)) {
       return trackExpr(expr.expression);
@@ -625,10 +1186,36 @@ export function scanBootstrapCoverage(
     // A call to a function known to return origin-derived values.
     if (ts.isCallExpression(expr)) {
       const name = calleeName(expr.expression);
+      if (name === "deriveDisposableDatabaseUrl" && expr.arguments[0]) {
+        const origin = trackExpr(expr.arguments[0]);
+        if (origin) return { ...origin, derived: true };
+      }
+      const local = localFunction(expr.expression);
+      if (local) {
+        let summary = summarizeHelper(local);
+        // Arguments can flow through parameters that cannot be resolved by
+        // the one-file summary. Preserve their recognizable origins, but do
+        // not claim that an arbitrary helper leaves them unchanged.
+        for (const argument of expr.arguments) {
+          if (ts.isArrowFunction(argument) || ts.isFunctionExpression(argument)) continue;
+          const value = trackExpr(argument);
+          if (value) summary = summary ? mergeOrigins(summary, value) : mergeUnknownOrigin(value);
+        }
+        return summary && { ...summary, from: `helper@${local.getStart(sf)}` };
+      }
+      if (ts.isIdentifier(expr.expression) && checker.getSymbolAtLocation(expr.expression)) {
+        let summary: Tracked | undefined;
+        for (const argument of expr.arguments) {
+          if (ts.isArrowFunction(argument) || ts.isFunctionExpression(argument)) continue;
+          const value = trackExpr(argument);
+          if (value) summary = summary ? mergeOrigins(summary, value) : mergeUnknownOrigin(value);
+        }
+        return summary;
+      }
       if (originReturning.has(name)) {
         const base = originReturning.get(name)!;
         return {
-          kind: base.kind,
+          ...base,
           // A getter that returns the origin unchanged is not a derivation;
           // helpers that rewrite URLs or hand out pools are.
           derived:
@@ -640,12 +1227,7 @@ export function scanBootstrapCoverage(
       if (ts.isPropertyAccessExpression(expr.expression)) {
         const recv = trackExpr(expr.expression.expression as ts.Expression);
         if (recv) {
-          return {
-            kind: recv.kind,
-            derived: true,
-            roleExempt: recv.roleExempt,
-            from: recv.from,
-          };
+          return { ...recv, derived: true };
         }
       }
     }
@@ -653,17 +1235,25 @@ export function scanBootstrapCoverage(
     if (ts.isPropertyAccessExpression(expr)) {
       const recv = trackExpr(expr.expression as ts.Expression);
       if (recv) {
-        return {
-          kind: recv.kind,
-          derived: true,
-          roleExempt: recv.roleExempt,
-          from: recv.from,
-        };
+        return { ...recv, derived: true };
       }
     }
     // Anything else that embeds a tracked identifier: derived when it
     // rewrites the URL (replace / path template / concatenation).
-    if (referencesOriginish(expr, urlKeys())) {
+    let referenced: Tracked | undefined;
+    const findOrigin = (node: ts.Node): true | undefined => {
+      if (ts.isFunctionLike(node) || ts.isClassExpression(node)) return undefined;
+      if (ts.isIdentifier(node)) {
+        const origin = trackExpr(node);
+        if (origin) {
+          referenced = origin;
+          return true;
+        }
+      }
+      return ts.forEachChild(node, findOrigin);
+    };
+    findOrigin(expr);
+    if (referenced) {
       const text = expr.getText();
       const derived =
         /\.replace\s*\(/.test(text) ||
@@ -676,45 +1266,473 @@ export function scanBootstrapCoverage(
         ts.isCallExpression(expr) &&
         /parse/i.test(calleeName(expr.expression)) &&
         !derived;
-      const exprText = expr.getText();
-      const kindEntry = [...tracked.entries()].find(
-        ([name, v]) =>
-          !v.scalar && new RegExp(`\\b${name}\\b`).test(exprText),
-      );
-      const kind = kindEntry ? kindEntry[1].kind : "bootstrap";
       return {
-        kind,
-        derived: isParse ? false : derived,
-        roleExempt: kindEntry?.[1].roleExempt,
-        from: kindEntry?.[1].from,
+        ...referenced,
+        derived: referenced.derived || (!isParse && derived),
       };
     }
     return undefined;
   };
 
+  // Summaries aggregate all syntactically possible returns while excluding
+  // nested function bodies, whose returns belong to a different call.
+  const activeHelperSummaries = new Set<ts.FunctionLikeDeclaration>();
+  function summarizeHelper(fn: ts.FunctionLikeDeclaration): Tracked | undefined {
+    if (!fn.body || activeHelperSummaries.has(fn)) return undefined;
+    activeHelperSummaries.add(fn);
+    let origin: Tracked | undefined;
+    let unknown = false;
+    let hasReturn = false;
+    const consume = (expr: ts.Expression): void => {
+      while (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) expr = expr.expression;
+      if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr) || ts.isClassExpression(expr)) {
+        unknown = true;
+      } else if (ts.isConditionalExpression(expr)) {
+        consume(expr.whenTrue);
+        consume(expr.whenFalse);
+      } else if (ts.isBinaryExpression(expr) && [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken,
+                 ts.SyntaxKind.QuestionQuestionToken].includes(expr.operatorToken.kind)) {
+        consume(expr.left);
+        consume(expr.right);
+      } else {
+        const found = trackExpr(expr);
+        if (found) origin = origin ? mergeOrigins(origin, found) : found;
+        else unknown = true;
+      }
+    };
+    const walk = (node: ts.Node): void => {
+      if (node !== fn.body && ts.isFunctionLike(node)) return;
+      if (ts.isReturnStatement(node)) {
+        hasReturn = true;
+        if (node.expression) consume(node.expression);
+        else unknown = true;
+        return;
+      }
+      ts.forEachChild(node, walk);
+    };
+    if (ts.isBlock(fn.body)) walk(fn.body);
+    else { hasReturn = true; consume(fn.body); }
+    const terminates = (statement: ts.Statement): boolean => {
+      if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return true;
+      if (ts.isBlock(statement)) return statement.statements.some(terminates);
+      if (ts.isIfStatement(statement)) return Boolean(statement.elseStatement) &&
+        terminates(statement.thenStatement) && terminates(statement.elseStatement!);
+      return false;
+    };
+    if (ts.isBlock(fn.body) && !terminates(fn.body)) unknown = true;
+    activeHelperSummaries.delete(fn);
+    return origin && (unknown || !hasReturn) ? mergeUnknownOrigin(origin) : origin;
+  }
+
+  type IterableOrigins = { origin?: Tracked; unknown: boolean };
+  const mergeIterableOrigins = (a: IterableOrigins, b: IterableOrigins): IterableOrigins => ({
+    origin: a.origin && b.origin ? mergeOrigins(a.origin, b.origin) : a.origin ?? b.origin,
+    unknown: a.unknown || b.unknown,
+  });
+
+  // An alias may be read or copied to another const alias, but a mutation or
+  // escape means its literal initializer no longer describes every element.
+  const iterableAliasStable = (symbol: ts.Symbol, visited = new Set<ts.Symbol>()): boolean => {
+    if (visited.has(symbol)) return false;
+    visited.add(symbol);
+    let stable = true;
+    const scan = (node: ts.Node): void => {
+      if (!stable) return;
+      if (ts.isIdentifier(node) && bindingOf(node) === symbol) {
+        const parent = node.parent;
+        if (ts.isVariableDeclaration(parent) && parent.name === node) return;
+        if (ts.isVariableDeclaration(parent) && parent.initializer === node &&
+            ts.isIdentifier(parent.name) && ts.isVariableDeclarationList(parent.parent) &&
+            (parent.parent.flags & ts.NodeFlags.Const)) {
+          const alias = bindingOf(parent.name);
+          if (!alias || !iterableAliasStable(alias, new Set(visited))) stable = false;
+          return;
+        }
+        if ((ts.isForOfStatement(parent) && parent.expression === node) ||
+            (ts.isSpreadElement(parent) && parent.expression === node)) return;
+        stable = false;
+        return;
+      }
+      ts.forEachChild(node, scan);
+    };
+    scan(sf);
+    return stable;
+  };
+
+  type Projection = readonly (string | number | null)[];
+  /** Conservative alternatives from array literals and stable local aliases. */
+  const iterableOrigin = (
+    expr: ts.Expression,
+    projection: Projection = [],
+    elementOnly = false,
+  ): IterableOrigins => {
+    const unknown = (): IterableOrigins => ({ unknown: true });
+    const combine = (items: IterableOrigins[]): IterableOrigins =>
+      items.reduce(mergeIterableOrigins, { unknown: false });
+    const unwrap = (value: ts.Expression): ts.Expression => {
+      let current = value;
+      while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) ||
+             ts.isNonNullExpression(current) || ts.isTypeAssertionExpression(current) ||
+             ts.isSatisfiesExpression(current)) current = current.expression;
+      return current;
+    };
+    const isLogicalAlternative = (node: ts.Node): node is ts.BinaryExpression =>
+      ts.isBinaryExpression(node) &&
+      [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken,
+       ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind);
+    const values = (value: ts.Expression, seen: Set<ts.Symbol>): IterableOrigins => {
+      const node = unwrap(value);
+      if (ts.isFunctionLike(node) || ts.isClassExpression(node)) return unknown();
+      if (ts.isConditionalExpression(node)) {
+        return combine([values(node.whenTrue, seen), values(node.whenFalse, seen)]);
+      }
+      if (isLogicalAlternative(node)) {
+        return combine([values(node.left, seen), values(node.right, seen)]);
+      }
+      if (ts.isArrayLiteralExpression(node)) {
+        return combine(node.elements.map((element) =>
+          ts.isOmittedExpression(element) ? unknown() :
+          ts.isSpreadElement(element) ? iterable(element.expression, seen) : values(element, seen),
+        ));
+      }
+      if (ts.isObjectLiteralExpression(node)) {
+        return combine(node.properties.map((prop) => {
+          if (ts.isPropertyAssignment(prop)) return values(prop.initializer, seen);
+          if (ts.isShorthandPropertyAssignment(prop)) return values(prop.name, seen);
+          if (ts.isGetAccessorDeclaration(prop)) return getterOrigins(prop, [], seen);
+          if (ts.isSpreadAssignment(prop)) return values(prop.expression, seen);
+          return unknown();
+        }));
+      }
+      if (ts.isPropertyAccessExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.getText() === "process.env" && ENV_ORIGIN_ALIASES[node.name.text]) {
+        return { origin: { kind: ENV_ORIGIN_ALIASES[node.name.text], derived: false }, unknown: false };
+      }
+      let containsNestedFunction = false;
+      const findNestedFunction = (part: ts.Node): void => {
+        if (part !== node && (ts.isFunctionLike(part) || ts.isClassExpression(part))) {
+          containsNestedFunction = true;
+          return;
+        }
+        ts.forEachChild(part, findNestedFunction);
+      };
+      findNestedFunction(node);
+      let origin = containsNestedFunction ? undefined : trackExpr(node);
+      let unknownAlternative = false;
+      // Compound element expressions can mention more than one tracked
+      // origin; trackExpr's first match alone is not an exhaustive union.
+      const collect = (part: ts.Node): void => {
+        if (ts.isFunctionLike(part) || ts.isClassExpression(part)) return;
+        if (isLogicalAlternative(part) || ts.isConditionalExpression(part)) {
+          const alternatives = isLogicalAlternative(part)
+            ? [part.left, part.right] : [part.whenTrue, part.whenFalse];
+          const summary = combine(alternatives.map((alternative) => values(alternative, seen)));
+          if (summary.origin) origin = origin ? mergeOrigins(origin, summary.origin) : summary.origin;
+          unknownAlternative ||= summary.unknown;
+          return;
+        }
+        if (ts.isIdentifier(part)) {
+          if (ts.isPropertyAccessExpression(part.parent) && part.parent.name === part) return;
+          const found = trackExpr(part);
+          if (found) origin = origin ? mergeOrigins(origin, found) : found;
+          return;
+        }
+        ts.forEachChild(part, collect);
+      };
+      if (!ts.isIdentifier(node)) collect(node);
+      const opaqueCall = ts.isCallExpression(node) &&
+        !(ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "replace") &&
+        calleeName(node.expression) !== "deriveDisposableDatabaseUrl";
+      return origin ? { origin, unknown: opaqueCall || unknownAlternative } : unknown();
+    };
+    // Only getter returns are values of accessor properties. Nested
+    // functions have their own return statements and are not executed here.
+    const activeGetters = new Set<ts.GetAccessorDeclaration>();
+    function getterOrigins(getter: ts.GetAccessorDeclaration, path: Projection, seen: Set<ts.Symbol>): IterableOrigins {
+      if (!getter.body || activeGetters.has(getter)) return unknown();
+      activeGetters.add(getter);
+      const returns: IterableOrigins[] = [];
+      const scan = (part: ts.Node): void => {
+        if (part !== getter.body && (ts.isFunctionLike(part) || ts.isClassExpression(part))) return;
+        if (ts.isReturnStatement(part)) {
+          let result: IterableOrigins = unknown();
+          if (part.expression) {
+            let expr: ts.Expression = unwrap(part.expression);
+            const keys: (string | number | null)[] = [];
+            while (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
+              if (ts.isPropertyAccessExpression(expr)) keys.unshift(expr.name.text);
+              else if (ts.isStringLiteral(expr.argumentExpression) || ts.isNumericLiteral(expr.argumentExpression)) {
+                keys.unshift(expr.argumentExpression.text);
+              } else keys.unshift(null);
+              expr = unwrap(expr.expression);
+            }
+            if (expr.kind === ts.SyntaxKind.ThisKeyword && keys.length && ts.isObjectLiteralExpression(getter.parent)) {
+              result = projectValue(getter.parent, [...keys, ...path], seen);
+            } else {
+              result = projectValue(part.expression, path, seen);
+            }
+          }
+          returns.push(result);
+          return;
+        }
+        ts.forEachChild(part, scan);
+      };
+      scan(getter.body);
+      const terminates = (statement: ts.Statement): boolean => {
+        if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return true;
+        if (ts.isBlock(statement)) return statement.statements.some(terminates);
+        if (ts.isIfStatement(statement)) {
+          return Boolean(statement.elseStatement) && terminates(statement.thenStatement) &&
+            terminates(statement.elseStatement!);
+        }
+        return false;
+      };
+      const result = combine(returns);
+      activeGetters.delete(getter);
+      return { ...result, unknown: result.unknown || !terminates(getter.body) };
+    }
+
+    // Select a destructured field before merging alternatives, so unrelated
+    // fields do not donate their origins to this binding.
+    const projectValue = (value: ts.Expression, path: Projection, seen: Set<ts.Symbol>): IterableOrigins => {
+      const node = unwrap(value);
+      if (!path.length) return values(node, seen);
+      if (ts.isConditionalExpression(node)) {
+        return combine([projectValue(node.whenTrue, path, seen), projectValue(node.whenFalse, path, seen)]);
+      }
+      if (isLogicalAlternative(node)) {
+        return combine([projectValue(node.left, path, seen), projectValue(node.right, path, seen)]);
+      }
+      const [key, ...rest] = path;
+      if (key === null && ts.isObjectLiteralExpression(node)) {
+        // A dynamic key can select any property (or none). Keep every
+        // possible origin while retaining uncertainty about the selection.
+        const candidates = node.properties.map((prop): IterableOrigins => {
+          if (ts.isPropertyAssignment(prop)) return projectValue(prop.initializer, rest, seen);
+          if (ts.isShorthandPropertyAssignment(prop)) return projectValue(prop.name, rest, seen);
+          if (ts.isGetAccessorDeclaration(prop)) return getterOrigins(prop, rest, seen);
+          if (ts.isSpreadAssignment(prop)) return projectValue(prop.expression, path, seen);
+          return unknown();
+        });
+        return { ...combine(candidates), unknown: true };
+      }
+      if (key === null && ts.isArrayLiteralExpression(node)) {
+        const candidates = node.elements.map((element): IterableOrigins =>
+          ts.isOmittedExpression(element) ? unknown() :
+          ts.isSpreadElement(element) ? projectValue(element.expression, path, seen) :
+          projectValue(element, rest, seen),
+        );
+        return { ...combine(candidates), unknown: true };
+      }
+      if (key !== null && ts.isObjectLiteralExpression(node) && typeof key === "string") {
+        const matches: IterableOrigins[] = [];
+        for (const prop of node.properties) {
+          if (ts.isSpreadAssignment(prop)) {
+            const spread = projectValue(prop.expression, path, seen);
+            matches.push({ ...spread, unknown: true });
+          } else {
+            const name = prop.name;
+            const staticName = name && ts.isComputedPropertyName(name)
+              ? (ts.isStringLiteral(name.expression) || ts.isNumericLiteral(name.expression) ? name.expression.text : undefined)
+              : name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : undefined);
+            if (staticName !== undefined && staticName !== key) continue;
+            let candidate: IterableOrigins;
+            if (ts.isPropertyAssignment(prop)) candidate = projectValue(prop.initializer, rest, seen);
+            else if (ts.isShorthandPropertyAssignment(prop)) candidate = projectValue(prop.name, rest, seen);
+            else if (ts.isGetAccessorDeclaration(prop)) candidate = getterOrigins(prop, rest, seen);
+            else candidate = unknown(); // Methods and setters are not getter values.
+            matches.push(staticName === undefined ? { ...candidate, unknown: true } : candidate);
+          }
+        }
+        return matches.length ? combine(matches) : unknown();
+      }
+      if (key !== null && ts.isArrayLiteralExpression(node) && typeof key === "number") {
+        if (node.elements.some(ts.isSpreadElement)) return { ...values(node, seen), unknown: true };
+        const element = node.elements[key];
+        return element && !ts.isOmittedExpression(element) ? projectValue(element, rest, seen) : unknown();
+      }
+      if (ts.isIdentifier(node)) {
+        const binding = bindingOf(node);
+        const declaration = binding?.declarations?.length === 1 ? binding.declarations[0] : undefined;
+        if (binding && !seen.has(binding) && declaration && ts.isVariableDeclaration(declaration) && declaration.initializer) {
+          const next = new Set(seen);
+          next.add(binding);
+          const result = projectValue(declaration.initializer, path, next);
+          const stable = ts.isVariableDeclarationList(declaration.parent) &&
+            Boolean(declaration.parent.flags & ts.NodeFlags.Const) && iterableAliasStable(binding);
+          return { ...result, unknown: result.unknown || !stable };
+        }
+      }
+      if (key === null) return { ...values(node, seen), unknown: true };
+      const possibleOrigin = trackExpr(node);
+      return possibleOrigin ? { origin: possibleOrigin, unknown: true } : unknown();
+    };
+    const iterable = (value: ts.Expression, seen: Set<ts.Symbol>): IterableOrigins => {
+      const node = unwrap(value);
+      if (ts.isArrayLiteralExpression(node)) {
+        return combine(node.elements.map((element) =>
+          ts.isOmittedExpression(element) ? unknown() :
+          ts.isSpreadElement(element) ? iterable(element.expression, seen) :
+          projectValue(element, projection, seen),
+        ));
+      }
+      if (ts.isConditionalExpression(node)) {
+        return combine([iterable(node.whenTrue, seen), iterable(node.whenFalse, seen)]);
+      }
+      if (isLogicalAlternative(node)) {
+        return combine([iterable(node.left, seen), iterable(node.right, seen)]);
+      }
+      if (ts.isIdentifier(node)) {
+        const binding = bindingOf(node);
+        if (!binding || seen.has(binding) || binding.declarations?.length !== 1) return unknown();
+        const declaration = binding.declarations[0];
+        const next = new Set(seen);
+        next.add(binding);
+        const isConst = ts.isVariableDeclaration(declaration) &&
+          ts.isVariableDeclarationList(declaration.parent) &&
+          Boolean(declaration.parent.flags & ts.NodeFlags.Const);
+        let result = ts.isVariableDeclaration(declaration) && declaration.initializer
+          ? iterable(declaration.initializer, next)
+          : unknown();
+        const stable = isConst && iterableAliasStable(binding);
+        if (!stable) {
+          // Mutable or escaped collections are uncertain, but known values
+          // written into them still contribute possible origin classifications.
+          const scannedAliases = new Set<ts.Symbol>();
+          const scanAliasWrites = (current: ts.Symbol): void => {
+            if (scannedAliases.has(current)) return;
+            scannedAliases.add(current);
+            const matches = (candidate: ts.Node): boolean =>
+              ts.isIdentifier(candidate) && bindingOf(candidate) === current;
+            const scanWrites = (part: ts.Node): void => {
+              if (ts.isVariableDeclaration(part) && part.initializer &&
+                  matches(part.initializer) && ts.isIdentifier(part.name)) {
+                const alias = bindingOf(part.name);
+                if (alias) scanAliasWrites(alias);
+              } else if (ts.isBinaryExpression(part) &&
+                         part.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+                if (matches(part.left)) {
+                  result = mergeIterableOrigins(result, iterable(part.right, next));
+                } else if ((ts.isElementAccessExpression(part.left) || ts.isPropertyAccessExpression(part.left)) &&
+                           matches(part.left.expression)) {
+                  result = mergeIterableOrigins(result, projectValue(part.right, projection, next));
+                }
+              } else if (ts.isCallExpression(part)) {
+                const mutator = ts.isPropertyAccessExpression(part.expression) &&
+                  matches(part.expression.expression) &&
+                  ["push", "unshift", "splice", "fill"].includes(part.expression.name.text);
+                // When a collection escapes, other arguments might be inserted
+                // into it by the callee. The actual effect remains unknown.
+                const passedToCall = part.arguments.some(matches);
+                if (mutator || passedToCall) {
+                  for (const argument of part.arguments) {
+                    if (matches(argument)) continue;
+                    result = mergeIterableOrigins(result, ts.isSpreadElement(argument)
+                      ? iterable(argument.expression, next) : projectValue(argument, projection, next));
+                  }
+                }
+              }
+              ts.forEachChild(part, scanWrites);
+            };
+            scanWrites(sf);
+          };
+          scanAliasWrites(binding);
+        }
+        return { ...result, unknown: result.unknown || !stable };
+      }
+      const possibleOrigin = trackExpr(node);
+      return possibleOrigin ? { origin: possibleOrigin, unknown: true } : unknown();
+    };
+    return elementOnly ? projectValue(expr, projection, new Set()) : iterable(expr, new Set());
+  };
+
   // Two sweeps so later declarations see earlier functions.
   for (let sweep = 0; sweep < 2; sweep += 1) {
     const visit = (node: ts.Node): void => {
-      // Round-12: a parameter shadows any same-named binding for the
-      // whole function body — it invalidates derive provenance there.
-      if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
-        const span = scopeSpan(node);
-        deriveBindings.push({
-          name: node.name.text,
-          pos: node.getStart(sf),
-          scopeStart: span.start,
-          scopeEnd: span.end,
-        });
+      if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+        // Each iteration writes its target before entering the body. The
+        // loop may execute zero times, so this is a conditional unknown
+        // write rather than a source of proven derive provenance.
+        // For-in yields property keys, never the object's property values.
+        type Source = { expr: ts.Expression; path: Projection; elementOnly: boolean };
+        const initialSources: Source[] = ts.isForOfStatement(node)
+          ? [{ expr: node.expression, path: [], elementOnly: false }]
+          : [];
+        const project = (sources: Source[], key: string | number | null): Source[] =>
+          sources.map((source) => ({ ...source, path: [...source.path, key] }));
+        const withDefault = (sources: Source[], expr: ts.Expression | undefined): Source[] =>
+          expr ? [...sources, { expr, path: [], elementOnly: true }] : sources;
+        const propertyKey = (name: ts.PropertyName | undefined): string | null => {
+          if (name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name))) return name.text;
+          if (name && ts.isComputedPropertyName(name) && ts.isStringLiteral(name.expression)) return name.expression.text;
+          return null;
+        };
+        const recordIterationTarget = (target: ts.Node, sources: Source[]): void => {
+          if (ts.isIdentifier(target)) {
+            const binding = bindingOf(target);
+            if (binding) {
+              let summary: IterableOrigins = { unknown: !ts.isForOfStatement(node) };
+              for (const source of sources) {
+                summary = mergeIterableOrigins(summary, iterableOrigin(source.expr, source.path, source.elementOnly));
+              }
+              const origin = summary.origin && summary.unknown
+                ? mergeUnknownOrigin(summary.origin) : summary.origin;
+              if (origin) recordOrigin(binding, origin, target);
+              else clearOrigin(binding, target);
+              deriveBindings.set(target, { binding, node: target });
+            }
+          } else if (ts.isVariableDeclarationList(target)) {
+            target.declarations.forEach((decl) => recordIterationTarget(decl.name, sources));
+          } else if (ts.isObjectBindingPattern(target)) {
+            target.elements.forEach((element) => {
+              const key = element.dotDotDotToken ? null : propertyKey(element.propertyName ??
+                (ts.isIdentifier(element.name) ? element.name : undefined));
+              recordIterationTarget(element.name, withDefault(project(sources, key), element.initializer));
+            });
+          } else if (ts.isArrayBindingPattern(target)) {
+            target.elements.forEach((element, index) => {
+              if (ts.isBindingElement(element)) {
+                const key = element.dotDotDotToken ? null : index;
+                recordIterationTarget(element.name, withDefault(project(sources, key), element.initializer));
+              }
+            });
+          } else if (ts.isObjectLiteralExpression(target)) {
+            target.properties.forEach((prop) => {
+              if (ts.isShorthandPropertyAssignment(prop)) {
+                recordIterationTarget(prop.name, withDefault(project(sources, prop.name.text), prop.objectAssignmentInitializer));
+              } else if (ts.isPropertyAssignment(prop)) {
+                recordIterationTarget(prop.initializer, project(sources, propertyKey(prop.name)));
+              } else if (ts.isSpreadAssignment(prop)) {
+                recordIterationTarget(prop.expression, project(sources, null));
+              }
+            });
+          } else if (ts.isArrayLiteralExpression(target)) {
+            target.elements.forEach((element, index) => {
+              if (!ts.isOmittedExpression(element)) {
+                recordIterationTarget(element, project(sources, ts.isSpreadElement(element) ? null : index));
+              }
+            });
+          } else if (ts.isSpreadElement(target) || ts.isParenthesizedExpression(target)) {
+            recordIterationTarget(target.expression, sources);
+          } else if (ts.isBinaryExpression(target) &&
+                     target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+            recordIterationTarget(target.left, withDefault(sources, target.right));
+          }
+        };
+        recordIterationTarget(node.initializer, initialSources);
       }
       if (ts.isVariableDeclaration(node) && node.initializer) {
         const init = node.initializer;
         const initText = init.getText();
+        let envOrigin: Tracked | undefined;
         // Environment-variable aliases (Issue 4D): any name bound from a
         // known bootstrap/test-admin env var becomes an origin.
         if (ts.isIdentifier(node.name)) {
           for (const [envName, kind] of Object.entries(ENV_ORIGIN_ALIASES)) {
             if (initText.includes(`process.env.${envName}`)) {
-              tracked.set(node.name.text, { kind, derived: false });
+              envOrigin = { kind, derived: false };
+              tracked.set(node.name.text, envOrigin);
               break;
             }
           }
@@ -728,27 +1746,6 @@ export function scanBootstrapCoverage(
               : undefined);
           if (lit !== undefined) constLiterals.set(node.name.text, lit);
         }
-        // Statically resolvable SQL variables (Issue 4C).
-        if (ts.isIdentifier(node.name)) {
-          const resolved = resolveSqlText(init);
-          if (resolved !== undefined) {
-            sqlVars.set(node.name.text, {
-              text: resolved,
-              privileged: classifySql(resolved),
-            });
-          } else if (ts.isTemplateExpression(init)) {
-            const head = init.head.text;
-            const effective = stripLeadingSqlComments(head)
-              .replace(/\s+/g, " ")
-              .trim();
-            if (effective.length > 0) {
-              sqlVars.set(node.name.text, {
-                text: effective,
-                privileged: classifyTemplateHead(head),
-              });
-            }
-          }
-        }
         // Intermediate configuration objects (Issue 4A).
         if (ts.isIdentifier(node.name) && ts.isObjectLiteralExpression(init)) {
           configLiterals.set(node.name.text, init);
@@ -757,8 +1754,6 @@ export function scanBootstrapCoverage(
         // binds the name to the derive result (directly, through await,
         // or through an alias) — or INVALIDATES any earlier provenance.
         if (ts.isIdentifier(node.name)) {
-          const declPos = node.getStart(sf);
-          const span = scopeSpan(node);
           const deriveInit = ts.isAwaitExpression(init)
             ? init.expression
             : init;
@@ -769,49 +1764,44 @@ export function scanBootstrapCoverage(
           ) {
             call = deriveInit;
           } else if (ts.isIdentifier(init)) {
-            call = deriveResultAt(init.text, declPos);
+            call = deriveResultAt(init, node);
           }
-          deriveBindings.push({
-            name: node.name.text,
-            pos: declPos,
-            call,
-            scopeStart: span.start,
-            scopeEnd: span.end,
-          });
+          const binding = bindingOf(node.name);
+          if (binding) deriveBindings.set(node, { binding, node, call });
         } else if (ts.isObjectBindingPattern(node.name)) {
           // A destructured declaration is a fresh binding, never a proven
           // derive result — it invalidates same-named provenance.
-          const declPos = node.getStart(sf);
-          const span = scopeSpan(node);
           for (const element of node.name.elements) {
             if (element.name && ts.isIdentifier(element.name)) {
-              deriveBindings.push({
-                name: element.name.text,
-                pos: declPos,
-                scopeStart: span.start,
-                scopeEnd: span.end,
-              });
+              const binding = bindingOf(element.name);
+              if (binding) deriveBindings.set(element, { binding, node: element });
             }
           }
         }
-        const value = trackExpr(init);
+        const value = trackExpr(init) ?? envOrigin;
         if (value && ts.isIdentifier(node.name)) {
           tracked.set(node.name.text, value);
+          const binding = bindingOf(node.name);
+          if (binding) recordOrigin(binding, value, node);
         } else if (value && ts.isObjectBindingPattern(node.name)) {
           // const { name, pool, url } = await freshDatabase(…) — every
           // bound identifier carries the helper's origin-derived values.
           for (const element of node.name.elements) {
             if (element.name && ts.isIdentifier(element.name)) {
               const elName = element.name.text;
-              tracked.set(elName, {
-                kind: value.kind,
+              const elementValue: Tracked = {
+                ...value,
                 derived: true,
-                roleExempt: value.roleExempt,
-                from: value.from,
                 scalar: /^(name|db|dbname|database|report)$/i.test(elName),
-              });
+              };
+              tracked.set(elName, elementValue);
+              const binding = bindingOf(element.name);
+              if (binding) recordOrigin(binding, elementValue, element);
             }
           }
+        } else if (ts.isIdentifier(node.name)) {
+          const binding = bindingOf(node.name);
+          if (binding) clearOrigin(binding, node);
         }
       } else if (
         ts.isBinaryExpression(node) &&
@@ -819,11 +1809,15 @@ export function scanBootstrapCoverage(
         ts.isIdentifier(node.left)
       ) {
         const value = trackExpr(node.right);
-        if (value) tracked.set(node.left.text, value);
+        const binding = bindingOf(node.left);
+        if (value) {
+          tracked.set(node.left.text, value);
+          if (binding) recordOrigin(binding, value, node);
+        } else if (binding) {
+          clearOrigin(binding, node);
+        }
         // Round-12: a reassignment to anything not proven to originate
         // from the same derived-policy call INVALIDATES the name.
-        const assignPos = node.getStart(sf);
-        const span = scopeSpan(node);
         const deriveRight = ts.isAwaitExpression(node.right)
           ? node.right.expression
           : node.right;
@@ -834,17 +1828,63 @@ export function scanBootstrapCoverage(
         ) {
           assignCall = deriveRight;
         } else if (ts.isIdentifier(node.right)) {
-          assignCall = deriveResultAt(node.right.text, assignPos);
+          assignCall = deriveResultAt(node.right, node);
         }
-        deriveBindings.push({
-          name: node.left.text,
-          pos: assignPos,
-          call: assignCall,
-          scopeStart: span.start,
-          scopeEnd: span.end,
-        });
+        if (binding) deriveBindings.set(node, { binding, node, call: assignCall });
         const lit = literalValue(node.right);
         if (lit !== undefined) constLiterals.set(node.left.text, lit);
+      } else if (ts.isBinaryExpression(node) &&
+                 node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                 (ts.isObjectLiteralExpression(node.left) || ts.isArrayLiteralExpression(node.left))) {
+        // Assignment patterns are writes to their existing bindings, not
+        // ordinary object/array expressions or derived-policy proofs.
+        const writeTarget = (target: ts.Node, path: Projection): void => {
+          if (ts.isIdentifier(target)) {
+            const binding = bindingOf(target);
+            if (!binding) return;
+            const summary = iterableOrigin(node.right, path, true);
+            if (summary.origin) recordOrigin(binding,
+              summary.unknown ? mergeUnknownOrigin(summary.origin) : summary.origin, target);
+            else clearOrigin(binding, target);
+            deriveBindings.set(target, { binding, node: target });
+          } else if (ts.isObjectLiteralExpression(target)) {
+            for (const prop of target.properties) {
+              if (ts.isShorthandPropertyAssignment(prop)) writeTarget(prop.name, [...path, prop.name.text]);
+              else if (ts.isPropertyAssignment(prop)) {
+                const key = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) || ts.isNumericLiteral(prop.name)
+                  ? prop.name.text : null;
+                writeTarget(prop.initializer, [...path, key]);
+              } else if (ts.isSpreadAssignment(prop)) writeTarget(prop.expression, [...path, null]);
+            }
+          } else if (ts.isArrayLiteralExpression(target)) {
+            target.elements.forEach((element, index) => {
+              if (!ts.isOmittedExpression(element)) writeTarget(element, [...path, index]);
+            });
+          } else if (ts.isSpreadElement(target) || ts.isParenthesizedExpression(target)) {
+            writeTarget(target.expression, path);
+          } else if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+            writeTarget(target.left, path);
+          }
+        };
+        writeTarget(node.left, []);
+      } else if (
+        (ts.isBinaryExpression(node) && ts.isIdentifier(node.left) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstCompoundAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastCompoundAssignment) ||
+        ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+          (node.operator === ts.SyntaxKind.PlusPlusToken ||
+           node.operator === ts.SyntaxKind.MinusMinusToken) && ts.isIdentifier(node.operand))
+      ) {
+        // Compound writes and increments also replace the value, but their
+        // result is not a proven, unmodified derive result.
+        const target = ts.isBinaryExpression(node) ? node.left as ts.Identifier : node.operand as ts.Identifier;
+        const binding = bindingOf(target);
+        if (binding) {
+          const previous = originAt(binding, target);
+          if (previous) recordOrigin(binding, { ...previous, derived: true }, node);
+          else clearOrigin(binding, node);
+          deriveBindings.set(node, { binding, node });
+        }
       } else if (
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -889,10 +1929,7 @@ export function scanBootstrapCoverage(
               ) {
                 const t = trackExpr(expr);
                 if (t) {
-                  originReturning.set(fnName, {
-                    kind: t.kind,
-                    derived: t.derived,
-                  });
+                  originReturning.set(fnName, { ...t });
                   return true;
                 }
                 // return { url: <origin expr> } style object literals.
@@ -1167,11 +2204,6 @@ export function scanBootstrapCoverage(
   const classifyQueryArg = (
     arg: ts.Expression,
   ): { privileged: boolean | null; head: string } => {
-    if (ts.isIdentifier(arg)) {
-      const sv = sqlVars.get(arg.text);
-      if (sv) return { privileged: sv.privileged, head: sv.text ?? "" };
-      return { privileged: null, head: "" };
-    }
     const resolved = resolveSqlText(arg);
     if (resolved !== undefined) {
       return { privileged: classifySql(resolved), head: resolved };
@@ -1322,7 +2354,7 @@ export function scanBootstrapCoverage(
               ? trackExpr(hostProp)
               : undefined;
           if (base) {
-            origin = { kind: base.kind, derived: base.derived };
+            origin = { ...base };
             if (csProp) {
               const text = csProp.getText();
               if (
@@ -1370,6 +2402,7 @@ export function scanBootstrapCoverage(
         if (origin) {
           constructions.push({
             pos: callLike.getStart(sf),
+            node: callLike,
             line: sf.getLineAndCharacterOfPosition(callLike.getStart(sf)).line + 1,
             snippet: normalize(callLike.getText()),
             tracked: origin,
@@ -1665,12 +2698,12 @@ export function scanBootstrapCoverage(
    * property (Round-12). A derived URL that is modified, substituted,
    * consumed opaquely, or placed elsewhere is NOT a clean flow.
    */
-  const cleanDeriveUse = (root: ts.Node, name: string): boolean => {
+  const cleanDeriveUse = (root: ts.Node, id: ts.Identifier): boolean => {
     let found = false;
     let clean = true;
     const visit = (n: ts.Node): void => {
       if (!clean) return;
-      if (ts.isIdentifier(n) && n.text === name) {
+      if (n === id) {
         found = true;
         let p = n.parent;
         while (
@@ -1752,18 +2785,21 @@ export function scanBootstrapCoverage(
           return true;
         }
       }
-      const names = new Set(deriveBindings.map((b) => b.name));
-      for (const name of names) {
-        if (deriveResultAt(name, c.pos) === undefined) continue;
-        if (cleanDeriveUse(c.configNode, name)) return true;
-      }
+      let covered = false;
+      const visit = (node: ts.Node): void => {
+        if (ts.isIdentifier(node) && deriveResultAt(node, c.node) &&
+            cleanDeriveUse(c.configNode!, node)) covered = true;
+        ts.forEachChild(node, visit);
+      };
+      visit(c.configNode);
+      if (covered) return true;
     }
     return false;
   };
 
   for (const c of constructions) {
     const exc = exceptionMatched(c.snippet);
-    if (c.roleExempt) {
+    if (c.roleExempt && !c.tracked.mixedOrigin) {
       // Issue 4B: a connection outside the bootstrap role must be listed
       // in the exception table (independent evidence: exact connection,
       // proven non-ponte role) — a bootstrap gate never substitutes for
@@ -1787,14 +2823,26 @@ export function scanBootstrapCoverage(
     // merely precedes it never counts.
     const hasGate = c.derived
       ? derivedGateCovers(c)
-      : gatesInScope.some((g) => GATE_CALLS.has(g.name));
-    if (hasGate || exc) continue;
+      : gatesInScope.some((g) =>
+          c.tracked.kind === "test-admin"
+            ? g.name === "assertDisposableTestAdminTarget" || g.name === "guardedTestAdminClient"
+            : GATE_CALLS.has(g.name) && g.name !== "assertDisposableTestAdminTarget" &&
+              g.name !== "guardedTestAdminClient",
+        );
+    // An exception or a gate for just one branch cannot classify a value
+    // whose possible origins or role exemptions differ.
+    if (!c.tracked.mixedOrigin && (hasGate || exc)) continue;
     findings.push({
       kind: c.derived
         ? "derived-construction-without-derived-policy"
         : "construction-without-target-gate",
       line: c.line,
-      detail: c.derived
+      detail: c.tracked.mixedOrigin
+        ? "connection has mixed origin classifications that cannot be safely gated" +
+          (c.tracked.possibleKinds?.length
+            ? ` (recognized origins: ${[...c.tracked.possibleKinds].sort().join(", ")})`
+            : "")
+        : c.derived
         ? "derived connection does not consume a derived-database result " +
           "(discarded, different database/URL, or unrelated derive)"
         : "no target-gate call precedes this construction in the same function",
