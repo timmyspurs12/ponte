@@ -235,7 +235,7 @@ describe("bootstrap guard coverage inventory", () => {
     (f) => !SCANNER_UNIVERSE_EXCLUSIONS.has(f),
   );
 
-  test("the inventory discovers every live bootstrap suite (13 target suites + 4 already-covered suites)", () => {
+  test("the inventory discovers every live bootstrap suite", () => {
     const expected = [
       "aiven-phase1-provisioning.test.ts",
       "aiven-provisioning-mode.test.ts",
@@ -249,6 +249,7 @@ describe("bootstrap guard coverage inventory", () => {
       "evidence-outbox-audit-guard.test.ts",
       "evidence-outbox-audit-privileges.test.ts",
       "evidence-outbox-value-guards.test.ts",
+      "idempotency-upgrade-integration.test.ts",
       "migration-identity-preflight.test.ts",
       "phase2-owner-contexts.test.ts",
       "production-parity-inventory.test.ts",
