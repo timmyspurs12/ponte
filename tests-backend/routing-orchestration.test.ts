@@ -169,8 +169,8 @@ async function seedIdempotency(
   response: unknown = { replay: true, status: "Routing" },
 ) {
   await pool.query(
-    "INSERT INTO idempotency(business_id,key,fingerprint,response) VALUES($1,$2,$3,$4)",
-    [context.businessId, key, requestFingerprint, JSON.stringify(response)],
+    "INSERT INTO idempotency(business_id,key,fingerprint,response,actor_user_id) VALUES($1,$2,$3,$4,$5)",
+    [context.businessId, key, requestFingerprint, JSON.stringify(response), context.actorUserId],
   );
 }
 
@@ -211,8 +211,8 @@ async function commitSyntheticNormalRouting(
       ],
     );
     await db.query(
-      "INSERT INTO idempotency(business_id,key,fingerprint,response) VALUES($1,$2,$3,$4)",
-      [context.businessId, key, requestFingerprint, JSON.stringify(response)],
+      "INSERT INTO idempotency(business_id,key,fingerprint,response,actor_user_id) VALUES($1,$2,$3,$4,$5)",
+      [context.businessId, key, requestFingerprint, JSON.stringify(response), context.actorUserId],
     );
   });
 }

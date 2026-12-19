@@ -258,7 +258,15 @@ export const appendEvent = (
 ) =>
   db.query(
     "INSERT INTO payment_events(id,business_id,invoice_id,actor_id,actor_kind,actor_ref,correlation_id,kind,data,previous_state,new_state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-    [values[0], values[1], values[2], values[3], actor.kind, actor.ref, ...values.slice(4)],
+    [
+      values[0],
+      values[1],
+      values[2],
+      values[3],
+      actor.kind,
+      actor.ref,
+      ...values.slice(4),
+    ],
   );
 export const listInvoices = (db: PoolClient, values: unknown[]) =>
   db.query(
@@ -444,9 +452,12 @@ export const lockPaymentIntent = (db: PoolClient, values: unknown[]) =>
  * retry of the same logical charge sends IDENTICAL creation parameters
  * (same intent UUID idempotency key, same expiresAt) to the provider.
  */
-export const insertCreatingPaymentIntent = (db: PoolClient, values: unknown[]) =>
+export const insertCreatingPaymentIntent = (
+  db: PoolClient,
+  values: unknown[],
+) =>
   db.query(
-    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key,planned_expires_at) VALUES($1,$2,$3,$4,$5,$6,'creating',$7,clock_timestamp() + interval '30 minutes') RETURNING created_at, planned_expires_at",
+    "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key,planned_expires_at,creation_actor_user_id,creation_request_fingerprint) VALUES($1,$2,$3,$4,$5,$6,'creating',$7,clock_timestamp() + interval '30 minutes',$8,$9) RETURNING created_at, planned_expires_at",
     values,
   );
 
@@ -455,10 +466,7 @@ export const insertCreatingPaymentIntent = (db: PoolClient, values: unknown[]) =
  * any status. A duplicate request finds its own logical charge here and
  * recovers it instead of minting a second one.
  */
-export const findIntentByIdempotencyKey = (
-  db: PoolClient,
-  values: unknown[],
-) =>
+export const findIntentByIdempotencyKey = (db: PoolClient, values: unknown[]) =>
   db.query(
     "SELECT * FROM payment_intents WHERE business_id=$1 AND idempotency_key=$2",
     values,
@@ -869,7 +877,7 @@ export const updateDraft = (db: PoolClient, values: unknown[]) =>
   );
 export const saveIdempotency = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO idempotency(business_id,key,fingerprint,response) VALUES($1,$2,$3,$4)",
+    "INSERT INTO idempotency(business_id,key,fingerprint,response,actor_user_id) VALUES($1,$2,$3,$4,$5)",
     values,
   );
 
@@ -881,7 +889,7 @@ export const saveIdempotency = (db: PoolClient, values: unknown[]) =>
  */
 export const saveIdempotencyOnce = (db: PoolClient, values: unknown[]) =>
   db.query(
-    "INSERT INTO idempotency(business_id,key,fingerprint,response) VALUES($1,$2,$3,$4) ON CONFLICT (business_id,key) DO NOTHING",
+    "INSERT INTO idempotency(business_id,key,fingerprint,response,actor_user_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT (business_id,key) DO NOTHING",
     values,
   );
 

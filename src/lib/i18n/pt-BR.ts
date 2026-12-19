@@ -131,7 +131,8 @@ export const ptBR: Record<string, string> = {
   "In plain sight.": "Tudo às claras.",
   "Payments shouldn’t disappear into a black box. PONTE makes the journey visible—from the first real to the final digital dollar.":
     "Pagamentos não deveriam desaparecer em uma caixa-preta. A PONTE torna a jornada visível: do primeiro real ao último dólar digital.",
-  "Compare illustrative routes before you commit": "Compare rotas ilustrativas antes de decidir",
+  "Compare illustrative routes before you commit":
+    "Compare rotas ilustrativas antes de decidir",
   "See fees and minimum output upfront":
     "Veja as taxas e o valor mínimo antes de continuar",
   "Track every step in one workspace": "Acompanhe cada etapa em um só lugar",
@@ -192,7 +193,8 @@ export const ptBR: Record<string, string> = {
     "Criada para o Arbitrum Open House São Paulo.",
   "Frontend concept · All payments are simulated.":
     "Conceito de frontend · Todos os pagamentos são simulados.",
-  "Developer overview · current prototype": "Visão para desenvolvedores · protótipo atual",
+  "Developer overview · current prototype":
+    "Visão para desenvolvedores · protótipo atual",
   "One bridge.": "Uma ponte.",
   "Separate integration layers.": "Camadas de integração separadas.",
   "Invoices and simulated settlement are persisted through an authenticated PostgreSQL API. No contract, wallet or payment provider is connected.":
@@ -336,6 +338,12 @@ export const ptBR: Record<string, string> = {
   "Enter a 0x address with 40 hexadecimal characters.":
     "Informe um endereço 0x com 40 caracteres hexadecimais.",
   "Enter an invoice reference.": "Informe uma referência para a fatura.",
+  "The pending invoice was rejected because its reference is already in use. Try again and use a different reference.":
+    "A fatura pendente foi rejeitada porque a referência já está em uso. Tente novamente com outra referência.",
+  "The pending route was rejected because its quote expired or is unavailable. Try again, then select a route to get a fresh quote.":
+    "A rota pendente foi rejeitada porque a cotação expirou ou está indisponível. Tente novamente e selecione uma rota para obter uma nova cotação.",
+  "The quote expired or is unavailable. Select a route again to get a fresh quote.":
+    "A cotação expirou ou está indisponível. Selecione uma rota novamente para obter uma nova cotação.",
   "This reference is already in use.": "Esta referência já está em uso.",
   "Enter an amount between R$1 and R$10,000,000.":
     "Informe um valor entre R$ 1,00 e R$ 10.000.000,00.",

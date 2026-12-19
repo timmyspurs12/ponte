@@ -119,6 +119,14 @@ export function InvoiceDetail({
             ? "Routing is unavailable in this environment. The evidence provider is not available, so this invoice remains funded."
             : "The Routing attempt failed because the evidence could not be persisted, so this invoice remains funded.",
         );
+      } else if (
+        status === "Routing" &&
+        e instanceof ApiRequestError &&
+        e.code === "QUOTE_EXPIRED_OR_MISSING"
+      ) {
+        setError(
+          "The quote expired or is unavailable. Select a route again to get a fresh quote.",
+        );
       } else {
         setError(
           e instanceof Error && isMessageKey(e.message)

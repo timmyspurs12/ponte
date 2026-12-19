@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { NextRequest } from "next/server";
 import {
@@ -19,6 +19,17 @@ export type Context = {
   authMode: "development" | "github";
   isPublicDemo: boolean;
 };
+
+/** Opaque, non-authoritative browser journal namespace. Never exposes IDs. */
+export function paymentOperationScope(business: string, user: string): string {
+  const secret = isProductionRuntime()
+    ? readProductionAuthConfig()?.secret
+    : process.env.PONTE_DEV_TOKEN;
+  if (!secret) return fail(503, "AUTH_NOT_CONFIGURED");
+  return createHmac("sha256", secret)
+    .update(`ponte-payment-journal-v1:${business}:${user}`)
+    .digest("hex");
+}
 
 type GithubSession = { subject: string; login: string };
 type Membership = {
@@ -204,6 +215,7 @@ export type PublicAuthContext = {
     role: "admin" | "operator" | "viewer";
     readOnly: boolean;
     publicDemo: boolean;
+    paymentOperationScope: string;
   } | null;
 };
 
@@ -228,6 +240,7 @@ export async function publicAuthenticationContext(
         role: ctx.role,
         readOnly: ctx.role === "viewer",
         publicDemo: false,
+        paymentOperationScope: paymentOperationScope(ctx.business, ctx.user),
       },
     };
   }
@@ -263,6 +276,10 @@ export async function publicAuthenticationContext(
       role: membership.role,
       readOnly: membership.role === "viewer",
       publicDemo: membership.isPublicDemo,
+      paymentOperationScope: paymentOperationScope(
+        membership.business,
+        identity.userId,
+      ),
     },
   };
 }

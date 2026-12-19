@@ -174,6 +174,7 @@ export interface WorkspaceAuthentication {
     role: "admin" | "operator" | "viewer";
     readOnly: boolean;
     publicDemo: boolean;
+    paymentOperationScope: string;
   } | null;
 }
 

@@ -359,3 +359,6 @@ tautology such as `… OR true` that still contains every expected fragment
       `LEDGER-02`/`ABS-*`/`VAL-*` row resolved before sign-off.
 - [ ] Gaps in `UNVERIFIED_ASSUMPTIONS.md` reviewed and closed (or waived in
       writing) before final sign-off.
+
+
+**Current stage (001–021):** select `current` explicitly. The ledger must contain the exact 21-migration sequence; unknown later entries block. The 019/020 checks remain strict. This report does not validate migration 021 ownership constraints or triggers; run their dedicated behavioural and catalogue checks separately.

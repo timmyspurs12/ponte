@@ -9,6 +9,7 @@ import {
   CommitOutcomeUnknownError,
   findBlockingAdjustment,
   findIdempotency,
+  findIntentByIdempotencyKey,
   findInvoice,
   insertPendingEvidenceOutbox,
   insertRouteDecisionEvidence,
@@ -656,6 +657,7 @@ async function persistNewCandidate(
     context.idempotencyKey,
     context.requestFingerprint,
     JSON.stringify(response),
+    context.actorUserId,
   ]);
   await afterWrite(hooks, "idempotency");
   return { kind: "persisted", response };
@@ -700,12 +702,20 @@ export async function persistPreparedEvidenceCandidate(
         // when the fingerprint matches, and before a mismatch can be
         // reported as a conflict.
         await assertActiveMutationMembership(db, context);
-        if (existing.rows[0].fingerprint !== context.requestFingerprint)
+        if (
+          existing.rows[0].actor_user_id !== context.actorUserId ||
+          existing.rows[0].fingerprint !== context.requestFingerprint
+        )
           fail("IDEMPOTENCY_CONFLICT");
         return { kind: "replay", response: existing.rows[0].response };
       }
 
       await assertActiveMutationMembership(db, context);
+      const reserved = await findIntentByIdempotencyKey(db, [
+        context.businessId,
+        context.idempotencyKey,
+      ]);
+      if (reserved.rowCount) fail("IDEMPOTENCY_CONFLICT");
       if (!input.candidate) fail("CANDIDATE_REQUIRED");
       const candidate = copyCandidate(input.candidate);
       if (!verifyPreparedEvidenceCandidateIntegrity(candidate))

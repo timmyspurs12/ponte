@@ -20,6 +20,7 @@ import {
 } from "@/lib/models";
 import {
   ApiRequestError,
+  RejectedPaymentOperationError,
   invoiceService as service,
   workspaceAuthentication,
 } from "@/lib/services";
@@ -39,7 +40,7 @@ export default function Ponte() {
   const [authentication, setAuthentication] =
     useState<WorkspaceAuthentication | null>(null);
   const [loadError, setLoadError] = useState<
-    "unavailable" | "unauthenticated" | "error" | null
+    "unavailable" | "unauthenticated" | "error" | "duplicate" | "expired" | null
   >(null);
   const [toast, setToast] = useState("");
   async function refresh() {
@@ -62,11 +63,17 @@ export default function Ponte() {
     } catch (error) {
       setAuthentication(null);
       setLoadError(
-        error instanceof ApiRequestError && error.status === 401
-          ? "unauthenticated"
-          : error instanceof ApiRequestError && error.status === 503
-            ? "unavailable"
-            : "error",
+        error instanceof RejectedPaymentOperationError &&
+          error.code === "DUPLICATE_REFERENCE"
+          ? "duplicate"
+          : error instanceof RejectedPaymentOperationError &&
+              error.code === "QUOTE_EXPIRED_OR_MISSING"
+            ? "expired"
+            : error instanceof ApiRequestError && error.status === 401
+              ? "unauthenticated"
+              : error instanceof ApiRequestError && error.status === 503
+                ? "unavailable"
+                : "error",
       );
     }
   }
@@ -249,6 +256,17 @@ export default function Ponte() {
                 <button onClick={() => void signOut({ callbackUrl: "/" })}>
                   {t("Sign out")}
                 </button>
+              </section>
+            ) : loadError === "duplicate" || loadError === "expired" ? (
+              <section className="empty" role="alert">
+                <p>
+                  {t(
+                    loadError === "duplicate"
+                      ? "The pending invoice was rejected because its reference is already in use. Try again and use a different reference."
+                      : "The pending route was rejected because its quote expired or is unavailable. Try again, then select a route to get a fresh quote.",
+                  )}
+                </p>
+                <button onClick={() => void refresh()}>{t("Try again")}</button>
               </section>
             ) : loadError === "error" ? (
               <section className="empty" role="alert">

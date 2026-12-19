@@ -2106,10 +2106,11 @@ await pool.query(stmt);
   });
 
   test("70. indirect eval and aliases invalidate only script-global SQL", () => {
-    const script = (body: string, prefix = "") => `${prefix}let sql = "SELECT 1";
+    const script = (body: string, prefix = "") => `${prefix}function assertDisposableBootstrapTarget(x) {} function safePool(x) {}
+      const code = "dynamic source"; let sql = "SELECT 1";
       async function run() {
-        await assertDisposableBootstrapTarget(bootstrapUrl);
-        const pool = safePool({ connectionString: bootstrapUrl }); ${body}
+        await assertDisposableBootstrapTarget("bootstrap");
+        const pool = safePool({ connectionString: \`\${bootstrapUrl}\` }); ${body}
       }`;
     const unknown = ["unclassified-query-on-derived-connection"];
     for (const body of [
@@ -2160,10 +2161,11 @@ await pool.query(stmt);
 
   test("71. intrinsic eval destructuring, escapes and callee assignments", () => {
     const script = (body: string, module = false) => `${module ? "export {};" : ""}
-      let sql = "SELECT 1";
+      function assertDisposableBootstrapTarget(x) {} function safePool(x) {}
+      const code = "dynamic source"; let sql = "SELECT 1";
       async function run() {
-        await assertDisposableBootstrapTarget(bootstrapUrl);
-        const pool = safePool({ connectionString: bootstrapUrl }); ${body}
+        await assertDisposableBootstrapTarget("bootstrap");
+        const pool = safePool({ connectionString: \`\${bootstrapUrl}\` }); ${body}
       }`;
     const unknown = ["unclassified-query-on-derived-connection"];
     const calls = [
@@ -2188,7 +2190,7 @@ await pool.query(stmt);
       assert.deepEqual(kinds(script(`${call} await pool.query(sql);`, true)), [], call);
     }
     assert.deepEqual(kinds(script(`helper(eval); sql = "SELECT 1"; await pool.query(sql);`)), unknown);
-    assert.deepEqual(kinds(script(`function eval(x) {} helper(eval); await pool.query(sql);`)), []);
+    assert.deepEqual(kinds(script(`function helper(x) {} function eval(x) {} helper(eval); await pool.query(sql);`)), []);
     assert.deepEqual(kinds(script(`const globalThis = other; const {eval: fn} = globalThis; fn(code); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(`async function run() {
       await assertDisposableBootstrapTarget(bootstrapUrl);
@@ -2198,10 +2200,11 @@ await pool.query(stmt);
   });
 
   test("72. global object aliases and uncertain eval property lookups", () => {
-    const script = (body: string, prefix = "") => `${prefix}let sql = "SELECT 1";
+    const script = (body: string, prefix = "") => `${prefix}function assertDisposableBootstrapTarget(x) {} function safePool(x) {}
+      const code = "dynamic source"; let sql = "SELECT 1";
       async function run() {
-        await assertDisposableBootstrapTarget(bootstrapUrl);
-        const pool = safePool({ connectionString: bootstrapUrl }); ${body}
+        await assertDisposableBootstrapTarget("bootstrap");
+        const pool = safePool({ connectionString: \`\${bootstrapUrl}\` }); ${body}
       }`;
     const unknown = ["unclassified-query-on-derived-connection"];
     for (const code of [
@@ -2233,6 +2236,87 @@ await pool.query(stmt);
       const pool = safePool({connectionString: bootstrapUrl});
       let sql = "SELECT 1"; const root = globalThis; root.eval(code); await pool.query(sql);
     }`), []);
+  });
+
+  test("73. unresolved external callables may be indirect eval", () => {
+    // These locally resolved stubs ensure earlier calls cannot themselves be
+    // the unknown external callable under test. The fixtures are never run.
+    const script = (body: string, module = false) => `${module ? "export {};" : ""}
+      function assertDisposableBootstrapTarget(x) {}
+      function safePool(x) {}
+      let sql = "SELECT 1";
+      async function run() {
+        await assertDisposableBootstrapTarget("bootstrap");
+        const pool = safePool({ connectionString: \`\${bootstrapUrl}\` }); ${body}
+      }`;
+    const unknown = ["unclassified-query-on-derived-connection"];
+    for (const invocation of [
+      `externalEval('sql = "RESET ROLE"');`,
+      `(0, externalEval)('sql = "RESET ROLE"');`,
+      `externalEval.call(null, 'sql = "RESET ROLE"');`,
+      `externalEval.apply(null, ['sql = "RESET ROLE"']);`,
+      `Reflect.apply(externalEval, null, ['sql = "RESET ROLE"']);`,
+      `unknownHelper(externalEval);`,
+      `function localHelper(x) {} localHelper(externalEval);`,
+      `target.fn = externalEval;`,
+      `const box = { fn: externalEval };`,
+    ]) {
+      assert.deepEqual(kinds(script(`${invocation} await pool.query(sql);`)), unknown, invocation);
+      assert.deepEqual(kinds(script(`await pool.query(sql); ${invocation}`)), [], invocation);
+      assert.deepEqual(kinds(script(`${invocation} await pool.query(sql);`, true)), [], invocation);
+    }
+    // Merely reading or assigning an unresolved value is not an eval escape.
+    assert.deepEqual(kinds(script(`const data = unrelatedValue; await pool.query(sql);`)), []);
+    // A trusted-looking spelling does not authorize a shadowed unknown binding.
+    assert.deepEqual(kinds(script(`{ const assertDisposableBootstrapTarget = externalEval;
+      assertDisposableBootstrapTarget("code"); } await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(`function externalEval(x) {} externalEval("code"); await pool.query(sql);`)), []);
+    assert.deepEqual(kinds(script(`function externalEval(x) {} externalEval.call(null, "code"); await pool.query(sql);`)), []);
+    assert.deepEqual(kinds(script(`function externalEval(x) {} externalEval.apply(null, ["code"]); await pool.query(sql);`)), []);
+    assert.deepEqual(kinds(script(`function externalEval(x) {} Reflect.apply(externalEval, null, ["code"]); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(`const Reflect = { apply() {} }; function externalEval(x) {} Reflect.apply(externalEval, null, ["code"]); await pool.query(sql);`)), []);
+    assert.deepEqual(kinds(script(`await pool.query(sql); externalEval("code"); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(`unknownHelper(externalEval); sql = "SELECT 1"; await pool.query(sql);`)), unknown);
+    // Unresolved setup calls are not silently trusted by spelling. They may
+    // have invalidated SQL even before the later external call.
+    assert.deepEqual(kinds(`let sql = "SELECT 1"; async function run() {
+      await assertDisposableBootstrapTarget(bootstrapUrl);
+      const pool = safePool({ connectionString: bootstrapUrl });
+      await pool.query(sql); externalEval("code"); await pool.query(sql);
+    }`), ["unclassified-query-on-derived-connection", "unclassified-query-on-derived-connection"]);
+    assert.deepEqual(kinds(`async function run() {
+      await assertDisposableBootstrapTarget(bootstrapUrl);
+      const pool = safePool({ connectionString: bootstrapUrl });
+      let sql = "SELECT 1"; externalEval("code"); await pool.query(sql);
+    }`), []);
+  });
+
+  test("74. SQL invalidation follows potential local function execution", () => {
+    const script = (declarations: string, body: string) => `
+      function assertDisposableBootstrapTarget(x) {} function safePool(x) {}
+      let sql = "SELECT 1"; ${declarations}
+      async function run() {
+        await assertDisposableBootstrapTarget("bootstrap");
+        const pool = safePool({ connectionString: \`\${bootstrapUrl}\` }); ${body}
+      }`;
+    const mutate = `function mutate(){ externalEval('sql = "RESET ROLE"'); }`;
+    const unknown = ["unclassified-query-on-derived-connection"];
+    for (const declarations of [
+      mutate,
+      `const mutate = () => { externalEval('sql = "RESET ROLE"'); };`,
+      `function outer(){ function unused(){ externalEval("code"); } }`,
+    ]) assert.deepEqual(kinds(script(declarations, `await pool.query(sql);`)), [], declarations);
+    assert.deepEqual(kinds(script(mutate, `mutate(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `await pool.query(sql); mutate(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script('', `await pool.query(sql); function mutate(){ externalEval("code"); }`)), []);
+    assert.deepEqual(kinds(script(mutate, `if (condition) mutate(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `const first = mutate; const second = first; second(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `let first = mutate; first(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `function outer(){ mutate(); } outer(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `unknownHelper(mutate); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `target.fn = mutate; await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `while (condition) { await pool.query(sql); mutate(); }`)), unknown);
+    assert.deepEqual(kinds(script(`function mutate(){}`, `mutate(); await pool.query(sql);`)), []);
   });
 
   test("the scanner never reports anything for an origin-free source", () => {

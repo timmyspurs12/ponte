@@ -8,7 +8,7 @@ import { quote } from "../lib/quotes";
 import type { Invoice, PaymentQuote, Status } from "../lib/models";
 export { ApiError } from "./errors";
 import { fail } from "./errors";
-import { authenticate, type Context } from "./auth";
+import { authenticate, paymentOperationScope, type Context } from "./auth";
 import {
   createRoutingRequestFingerprint,
   idempotencyKeySchema,
@@ -152,8 +152,7 @@ async function readBoundedJsonBody(
   const declared = request.headers.get("content-length");
   if (declared !== null) {
     const bytes = Number(declared);
-    if (Number.isFinite(bytes) && bytes > maxBytes)
-      fail(413, "BODY_TOO_LARGE");
+    if (Number.isFinite(bytes) && bytes > maxBytes) fail(413, "BODY_TOO_LARGE");
   }
   const reader = request.body?.getReader();
   if (!reader) return fail(400, "INVALID_JSON");
@@ -208,6 +207,14 @@ async function executeWithDependencies(
       authenticate(request)),
     url = new URL(request.url),
     method = request.method;
+  // A journalled browser operation must still belong to the identity that
+  // created it, even if the session changes between the context read and POST.
+  const operationScope = request.headers.get("x-ponte-operation-scope");
+  if (
+    operationScope !== null &&
+    operationScope !== paymentOperationScope(ctx.business, ctx.user)
+  )
+    fail(403, "OPERATION_SCOPE_MISMATCH");
   if (parts.length === 1 && parts[0] === "activity" && method === "GET") {
     const limit = z.coerce
       .number()
@@ -256,8 +263,9 @@ async function executeWithDependencies(
     parts.length === 3
   ) {
     if (method === "GET")
-      return transaction(async (db) =>
-        (await repository.listDeferredWebhookEvents(db, [ctx.business])).rows,
+      return transaction(
+        async (db) =>
+          (await repository.listDeferredWebhookEvents(db, [ctx.business])).rows,
       );
     if (method !== "POST") fail(405, "METHOD_NOT_ALLOWED");
     if (ctx.role === "viewer") fail(403, "FORBIDDEN");
@@ -271,7 +279,10 @@ async function executeWithDependencies(
       fail(415, "UNSUPPORTED_MEDIA_TYPE");
     const recoverBody = await readBoundedJsonBody(request);
     const recoverInput = z
-      .object({ provider: z.string().min(1).max(64), eventId: z.string().min(1).max(200) })
+      .object({
+        provider: z.string().min(1).max(64),
+        eventId: z.string().min(1).max(200),
+      })
       .strict()
       .parse(recoverBody);
     // No API idempotency key: the inbox claim IS the idempotency (atomic
@@ -438,10 +449,20 @@ async function executeWithDependencies(
     await repository.lockIdempotencyKey(db, [`${ctx.business}:${key}`]);
     const old = await repository.findIdempotency(db, [ctx.business, key]);
     if (old.rowCount) {
-      if (old.rows[0].fingerprint !== fingerprint)
+      if (
+        old.rows[0].actor_user_id !== ctx.user.toLowerCase() ||
+        old.rows[0].fingerprint !== fingerprint
+      )
         fail(409, "IDEMPOTENCY_CONFLICT");
       return old.rows[0].response;
     }
+    // A charge reserves this same business/key in Phase A, before its replay
+    // row exists. No other operation may take it while the provider is in flight.
+    const reserved = await repository.findIntentByIdempotencyKey(db, [
+      ctx.business,
+      key,
+    ]);
+    if (reserved.rowCount) fail(409, "IDEMPOTENCY_CONFLICT");
     let result: unknown;
     if (!id && method === "POST") {
       const parsed = input.parse(body);
@@ -467,8 +488,8 @@ async function executeWithDependencies(
         i.status,
         JSON.stringify(i),
       ]);
-        await event(db, ctx, i, randomUUID(), "invoice.created", null);
-        result = await get(db, ctx, i.id);
+      await event(db, ctx, i, randomUUID(), "invoice.created", null);
+      result = await get(db, ctx, i.id);
     } else if (id) {
       const i = await get(db, ctx, id, true);
       if (resource === "quotes" && method === "POST") {
@@ -501,7 +522,10 @@ async function executeWithDependencies(
         // writes entirely. The configured mode is read server-side so an
         // invalid PONTE_PAYMENTS_MODE fails closed as 503 before any write.
         if (command.status === "Funded" && paymentsMode() !== "simulation")
-          fail(409, paymentsMode() === "off" ? "PAYMENTS_OFF" : "SIMULATION_DISABLED");
+          fail(
+            409,
+            paymentsMode() === "off" ? "PAYMENTS_OFF" : "SIMULATION_DISABLED",
+          );
         const allowed: Record<Status, Status[]> = {
           Draft: ["Pending payment", "Failed"],
           "Pending payment": ["Funded", "Failed"],
@@ -613,6 +637,7 @@ async function executeWithDependencies(
       key,
       fingerprint,
       JSON.stringify(result),
+      ctx.user,
     ]);
     return result;
   });
@@ -669,7 +694,10 @@ async function createChargeIntent(
     await repository.lockIdempotencyKey(db, [`${ctx.business}:${key}`]);
     const old = await repository.findIdempotency(db, [ctx.business, key]);
     if (old.rowCount) {
-      if (old.rows[0].fingerprint !== fingerprint)
+      if (
+        old.rows[0].actor_user_id !== ctx.user.toLowerCase() ||
+        old.rows[0].fingerprint !== fingerprint
+      )
         fail(409, "IDEMPOTENCY_CONFLICT");
       return {
         kind: "replay" as const,
@@ -687,7 +715,11 @@ async function createChargeIntent(
     ]);
     if (sameKey.rowCount) {
       const intent = sameKey.rows[0];
-      if (intent.invoice_id !== invoiceId)
+      if (
+        intent.invoice_id !== invoiceId ||
+        intent.creation_actor_user_id !== ctx.user.toLowerCase() ||
+        intent.creation_request_fingerprint !== fingerprint
+      )
         fail(409, "IDEMPOTENCY_CONFLICT");
       return { kind: "recover" as const, intent, invoice };
     }
@@ -711,6 +743,8 @@ async function createChargeIntent(
         externalReference,
         invoice.fundingMinor,
         key,
+        ctx.user,
+        fingerprint,
       ]);
       plannedExpiresAt = inserted.rows[0].planned_expires_at as Date;
     } catch (error) {
@@ -732,6 +766,7 @@ async function createChargeIntent(
         key,
         fingerprint,
         JSON.stringify(response),
+        ctx.user,
       ]),
     );
     return response;
@@ -741,7 +776,8 @@ async function createChargeIntent(
     // fresh attempt requires a new idempotency key.
     fail(502, "PROVIDER_REJECTED");
 
-  const intentId = phaseA.kind === "recover" ? phaseA.intent.id : phaseA.intentId;
+  const intentId =
+    phaseA.kind === "recover" ? phaseA.intent.id : phaseA.intentId;
   const invoice = phaseA.invoice;
   // The intended expiry is the DURABLE planned value persisted by Phase A
   // (`planned_expires_at`, migration 014 — clock_timestamp() at the actual
@@ -916,6 +952,7 @@ async function createChargeIntent(
       key,
       fingerprint,
       JSON.stringify(response),
+      ctx.user,
     ]);
     return response;
   });

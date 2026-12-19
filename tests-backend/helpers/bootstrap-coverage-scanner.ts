@@ -944,8 +944,10 @@ export function scanBootstrapCoverage(
       }
     }
   }
-  // A bound callable with an unresolved value may be an eval alias. Do not
-  // conflate a declared local function with intrinsic eval by its name.
+  // At a call target or possible escape site, an unresolved identifier or a
+  // bound callable with an unresolved value may denote eval. Merely reading an
+  // unresolved identifier does not create an event. A resolved local function
+  // is not inferred to be intrinsic by its spelling.
   const definitelyNotEval = (expression: ts.Expression | undefined): boolean => {
     if (!expression) return false;
     const initial = unwrapEvalExpr(expression);
@@ -958,10 +960,22 @@ export function scanBootstrapCoverage(
       ts.isStringLiteral(initial) || ts.isNumericLiteral(initial) ||
       ts.isObjectLiteralExpression(initial) || ts.isArrayLiteralExpression(initial);
   };
-  const isUnknownCallable = (value: ts.Expression): boolean => {
+  const isUnknownCallable = (expression: ts.Expression): boolean => {
+    const value = unwrapEvalExpr(expression);
+    if (ts.isConditionalExpression(value)) {
+      return isUnknownCallable(value.whenTrue) || isUnknownCallable(value.whenFalse);
+    }
+    if (ts.isBinaryExpression(value)) {
+      if (value.operatorToken.kind === ts.SyntaxKind.CommaToken ||
+          value.operatorToken.kind === ts.SyntaxKind.EqualsToken) return isUnknownCallable(value.right);
+      if ([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken,
+           ts.SyntaxKind.QuestionQuestionToken].includes(value.operatorToken.kind)) {
+        return isUnknownCallable(value.left) || isUnknownCallable(value.right);
+      }
+    }
     if (!ts.isIdentifier(value)) return false;
     const symbol = bindingOf(value);
-    if (!symbol?.declarations?.length) return false;
+    if (!symbol?.declarations?.length) return true;
     if (symbol.declarations.some((declaration) => ts.isParameter(declaration) ||
         (ts.isVariableDeclaration(declaration) && !definitelyNotEval(declaration.initializer)))) return true;
     return sqlWrites.some((write) => write.binding === symbol && !write.declaration && !definitelyNotEval(write.value));
@@ -983,8 +997,9 @@ export function scanBootstrapCoverage(
       evalCalls.push({ node, direct: false });
     }
   }
-  // Passing or storing the intrinsic can hand it to code we cannot analyze.
-  // Treat the escape itself as a possible indirect eval, at that exact site;
+  // Passing or storing an intrinsic or possibly callable value can hand it to
+  // code we cannot analyze. Check only syntactic escape sites, not ordinary
+  // identifier reads. Treat an escape as a possible indirect eval at that site;
   // do not assume anything about how the recipient uses it later.
   const containsEvalValue = (expression: ts.Expression): boolean => {
     const value = unwrapEvalExpr(expression);

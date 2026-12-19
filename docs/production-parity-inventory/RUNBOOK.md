@@ -55,7 +55,7 @@ neither does `inventory.sql` (enforced by the validation test).
 refuses to run unless the session GUC `ponte.inventory_stage` is set to
 `pre` (target has migrations 001–018 applied, **not** 019), `post`
 (target has migration 019 applied, **not** 020), or `guarded` (target has
-migrations 001–020 applied):
+migrations 001–020 applied), or `current` (migrations 001–021 applied):
 
 - unset → the run aborts with
   `ERROR: unrecognized configuration parameter "ponte.inventory_stage"`;
@@ -81,7 +81,7 @@ PGOPTIONS="-c ponte.inventory_stage=post" \
 ```
 
 Interactively: `SET ponte.inventory_stage='post'; \i inventory.sql`
-(`'pre'` for a pre-019 target, `'guarded'` for a 001–020 target). `-X`
+(`'pre'` for a pre-019 target, `'guarded'` for a 001–020 target, `'current'` for a 001–021 target). `-X`
 disables `.psqlrc`.
 
 Equivalent with any driver: set the GUC on the session, then send the file's
@@ -276,7 +276,7 @@ migration is absent, strict otherwise)** — 26 checks: the 23 over objects
 created by migration 019 (`AUD-01`–`AUD-10`, `IDX-01`, `PK-01`, `SEQ-01`,
 `SEQ-02`, `SEQ-03`, `TRG-01`, `TRG-02`, `FN-01`, `FN-02`, `FN-04`–`FN-07`,
 `N/A` in `pre`) plus `VAL-01`–`VAL-03` over objects created by migration
-020 (`N/A` in `pre` and `post`, strict in `guarded`). Their rows below
+020 (`N/A` in `pre` and `post`, strict in `guarded` and `current`). Their rows below
 describe the expectation in the stage where they are strict; in an exempt
 stage they print `blocking = -` and their computed `actual` (e.g.
 `<audit table missing>` on a genuine pre-019 target) without ever blocking.
@@ -284,8 +284,8 @@ Everything else is strict in every stage.
 
 | # | ID | Expected value | Query (essence) | A mismatch means | Blocks PR #61? |
 | --- | --- | --- | --- | --- | --- |
-| 0 | `LEDGER-01` | *(INFO)* explicit `stage=pre|post|guarded` plus `schema_migrations` facts: `applied` count, `latest` name, `019=`/`020=applied|absent`; an invalid stage value raises here with the allowed values | `current_setting('ponte.inventory_stage')` + ledger read (dynamic, so a missing ledger degrades to a row instead of a query error) | n/a — the stage/ledger *disagreement* blocks via `MIG-01`/`MIG-02`, ledger completeness via `LEDGER-02` | No |
-| 0b | `LEDGER-02` | `schema_migrations` contains **exactly** the expected migration sequence for the stage: `pre` = `001_foundation … 018_anchor_confirmation_boundary` (019 absent), `post` = `…019_evidence_outbox_audit` (020 absent), `guarded` = `…020_evidence_outbox_value_guards` — no missing, duplicate, unexpected or later entries; `<ledger missing>` when the table does not exist | ledger name set compared against the sequence pinned from `migrations/*.sql` (dynamic read) | The ledger cannot establish the selected stage: missing ledger (`<ledger missing>`), missing row (`missing: …`), sequence gap (same), duplicate (`duplicate: …`), or an unfamiliar/later migration (`unexpected: …`) — any of these **blocks**; an unknown future migration keeps blocking until this script's expected list is updated alongside the new file | **Yes** |
+| 0 | `LEDGER-01` | *(INFO)* explicit `stage=pre|post|guarded|current` plus `schema_migrations` facts: `applied` count, `latest` name, `019=`/`020=applied|absent`; an invalid stage value raises here with the allowed values | `current_setting('ponte.inventory_stage')` + ledger read (dynamic, so a missing ledger degrades to a row instead of a query error) | n/a — the stage/ledger *disagreement* blocks via `MIG-01`/`MIG-02`, ledger completeness via `LEDGER-02` | No |
+| 0b | `LEDGER-02` | `schema_migrations` contains **exactly** the expected migration sequence for the stage: `pre` = `001_foundation … 018_anchor_confirmation_boundary` (019 absent), `post` = `…019_evidence_outbox_audit` (020 absent), `guarded` = `…020_evidence_outbox_value_guards`, `current` = `…021_idempotency_actor_ownership` — no missing, duplicate, unexpected or later entries; `<ledger missing>` when the table does not exist | ledger name set compared against the sequence pinned from `migrations/*.sql` (dynamic read) | The ledger cannot establish the selected stage: missing ledger (`<ledger missing>`), missing row (`missing: …`), sequence gap (same), duplicate (`duplicate: …`), or an unfamiliar/later migration (`unexpected: …`) — any of these **blocks**; an unknown future migration keeps blocking until this script's expected list is updated alongside the new file | **Yes** |
 | 1 | `PG-01` | `server_version_num >= 160000` | `current_setting('server_version_num')` | Target runs PostgreSQL < 16, which Phase 1 refuses outright (`PostgreSQL 16+ required`) and CI does not test | **Yes** |
 | 2 | `MIG-01` | stage-aware: `pre` → `schema_migrations` must **not** contain `019_evidence_outbox_audit` (`absent`); `post`/`guarded` → exactly one such row (`present`) | row lookup in `schema_migrations` vs the selected stage | Stage selected wrong, or 019 applied partially — the stage/ledger disagree | **Yes** |
 | 3 | `MIG-02` | stage-aware: `pre` → relation `evidence_outbox_audit` must **not** exist; `post`/`guarded` → exists (owner shown) | `to_regclass('evidence_outbox_audit')` vs the selected stage | Audit surface present before its stage, or missing after it (dropped/recreated elsewhere) | **Yes** |
@@ -446,11 +446,11 @@ Everything else is strict in every stage.
   014_planned_intent_expiry, 015_webhook_provider_payment_id,
   016_adjustment_observation_ordering, 017_anchor_submission_recovery,
   018_anchor_confirmation_boundary, 019_evidence_outbox_audit,
-  020_evidence_outbox_value_guards` — exactly
+  020_evidence_outbox_value_guards, 021_idempotency_actor_ownership` — exactly
   `migrations/*.sql` sorted by filename, as `scripts/migrate.ts` applies them
   (`name` = filename minus `.sql`, `name` is `PRIMARY KEY`, so duplicates are
   a defence-in-depth condition). **An unfamiliar future migration**: a target
-  whose ledger contains an entry this list does not know (e.g. `021_…` after
+  whose ledger contains an entry this list does not know (e.g. `022_…` after
   a newer checkout ran there) is reported as `unexpected: …` and **blocks** —
   the inventory refuses to establish parity beyond the version its own
   repository checkout knows; the remedy is to update this list in the same
@@ -468,3 +468,6 @@ Everything else is strict in every stage.
   database (019 is purely additive, so reverting exactly its objects from a
   `TEMPLATE` copy yields the true pre-019 state) — see
   `UNVERIFIED_ASSUMPTIONS.md` for what still cannot be exercised locally.
+
+
+The `current` stage expects exactly migrations 001–021 and applies the same 019/020 object checks as `guarded`. Migration 021 ownership constraints and trigger require separate catalogue and behavioral validation; a clean inventory ledger alone does not prove them. Unexpected later migrations remain blocking.
