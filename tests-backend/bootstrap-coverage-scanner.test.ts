@@ -47,7 +47,7 @@ await pool.query("DROP TABLE fixture_rows");
 `;
 
 const SCANNER_FIXTURE_IMPORTS = `
-import { verifyDisposableBootstrapServer, verifyDerivedDisposableDatabase } from "./helpers/bootstrap-target";
+import { assertDisposableApplicationTarget, verifyDisposableBootstrapServer, verifyDerivedDisposableDatabase } from "./helpers/bootstrap-target";
 `;
 
 function wrapperFindings(
@@ -2461,6 +2461,68 @@ await pool.query(stmt);
       `function first(){ second(); } function second(){ first(); externalEval("code"); }
        await pool.query(sql);`)), []);
     assert.deepEqual(kinds(script(`function mutate(){}`, `mutate(); await pool.query(sql);`)), []);
+  });
+
+  test("application-login lock proof requires awaited same-client verification before effectful SELECT", () => {
+    const setup = `
+      const appUrl = process.env.DATABASE_URL;
+      await assertDisposableApplicationTarget(appUrl);
+      const db = safePool({ connectionString: appUrl });
+      const client = await db.connect();
+    `;
+    const lock = 'await client.query("SELECT public.ponte_lock_routing_membership($1,$2)", [businessId, userId]);';
+    const verified = setup + `
+      await verifyDisposableBootstrapServer(
+        appUrl,
+        (sql) => client.query(sql),
+        { expectedRole: "ponte_app_login" },
+      );
+      ${lock}
+    `;
+    const scan = (source: string) => scanBootstrapCoverage(
+      SCANNER_FIXTURE_IMPORTS + `import { safePool } from "./helpers/safe-pool";\n` + source,
+      {
+        file: "application-login-proof.test.ts",
+        moduleSources: POOL_WRAPPER_MODULES,
+        roleConstants: { APP_LOGIN_ROLE: "ponte_app_login" },
+      },
+    ).map((finding) => finding.kind);
+    assert.deepEqual(scan(verified), []);
+
+    const differentClient = setup + `
+      const verifierClient = await db.connect();
+      await verifyDisposableBootstrapServer(
+        appUrl,
+        (sql) => verifierClient.query(sql),
+        { expectedRole: "ponte_app_login" },
+      );
+      ${lock}
+    `;
+    assert.deepEqual(scan(differentClient), ["mutation-before-identity-verification"]);
+
+    const missing = setup + lock;
+    assert.deepEqual(scan(missing), ["mutation-before-identity-verification"]);
+
+    const unawaited = setup + `
+      const identityCheck = verifyDisposableBootstrapServer(
+        appUrl,
+        (sql) => client.query(sql),
+        { expectedRole: "ponte_app_login" },
+      );
+      ${lock}
+      await identityCheck;
+    `;
+    assert.deepEqual(scan(unawaited), ["mutation-before-identity-verification"]);
+
+    const tooLate = setup + `
+      ${lock}
+      await verifyDisposableBootstrapServer(
+        appUrl,
+        (sql) => client.query(sql),
+        { expectedRole: "ponte_app_login" },
+      );
+    `;
+    assert.deepEqual(scan(tooLate), ["mutation-before-identity-verification"]);
   });
 
   test("operation resolution accepts only statically proven read-only SQL", () => {

@@ -1,7 +1,11 @@
-import { after, beforeEach, test } from "node:test";
+import { after, before, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { pool } from "../src/server/repository";
+import {
+  assertDisposableApplicationTarget,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
 
 /**
  * The operator CLIs run administrative provisioning: they elevate with
@@ -30,6 +34,10 @@ import {
 } from "../scripts/production-demo-bootstrap";
 import { fixtures } from "./helpers/fixtures";
 import { operatorPool } from "./helpers/operator-pool";
+
+before(() => {
+  assertDisposableApplicationTarget(process.env.DATABASE_URL);
+});
 
 after(async () => {
   await pool.end();
@@ -392,7 +400,17 @@ test("verification is read-only and reports the exact expected counts", async ()
   const client = await pool.connect();
   try {
     await client.query("BEGIN READ ONLY");
+    await verifyDisposableBootstrapServer(
+      process.env.DATABASE_URL,
+      (sql) => client.query(sql),
+      { expectedRole: "ponte_app_login" },
+    );
     const result = await verifyPublicDemoContent(client, business);
+    await verifyDisposableBootstrapServer(
+      process.env.DATABASE_URL,
+      (sql) => client.query(sql),
+      { expectedRole: "ponte_app_login" },
+    );
     await client.query("COMMIT");
     assert.equal(result.verified, true);
     assert.deepEqual(

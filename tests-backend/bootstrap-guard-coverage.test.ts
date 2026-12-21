@@ -276,6 +276,8 @@ describe("bootstrap guard coverage inventory", () => {
       "idempotency-upgrade-integration.test.ts",
       "phase2-owner-contexts.test.ts",
       "production-parity-inventory.test.ts",
+      "public-demo-bootstrap.test.ts",
+      "routing-lock-provisioning.test.ts",
       "rewrap-worker-auth.test.ts",
     ]);
     const privilegeBoundaryFindings = unmatched.filter(
@@ -290,6 +292,15 @@ describe("bootstrap guard coverage inventory", () => {
       ],
       "only the explicitly deferred M32-M33 scanner-proof limitations remain in privilege-boundary.test.ts",
     );
+    for (const file of ["public-demo-bootstrap.test.ts", "routing-lock-provisioning.test.ts"]) {
+      assert.deepEqual(
+        unmatched.filter((finding) =>
+          finding.file === file && finding.kind === "mutation-before-identity-verification",
+        ),
+        [],
+        `${file} must have no outstanding mutation finding`,
+      );
+    }
     const unclassified = unmatched.filter(
       (finding) => finding.kind === "unclassified-query-on-derived-connection",
     );
@@ -329,9 +340,10 @@ describe("bootstrap guard coverage inventory", () => {
     // Broader operation recognition surfaced mutations outside the original
     // Round 3A inventory. Round 3C1 removed M01, M03–M06 and M10–M12;
     // Round 3C2 removed M13–M16; Round 3C3 removed ten payments findings;
-    // Round 3C4 removes ten privilege-boundary identity gaps while M32-M33
-    // remain explicitly inventoried as scanner-proof limitations. Keep every
-    // remaining finding count-pinned; recognition alone never makes SQL safe.
+    // Round 3C4 removed ten privilege-boundary gaps while M32-M33 remain
+    // explicit scanner-proof limitations; Round 3C5 removes one public-demo
+    // and eleven routing-lock identity gaps. Keep every remaining finding
+    // count-pinned; recognition alone never makes SQL safe.
     const broaderMutations = unmatched.filter(
       (finding) => finding.kind === "mutation-before-identity-verification",
     );
@@ -341,14 +353,12 @@ describe("bootstrap guard coverage inventory", () => {
         broaderMutations.filter((finding) => finding.file === file).length,
       ]),
     );
-    assert.equal(broaderMutations.length, 18, "retain the remaining broader unverified mutation findings");
-    assert.equal(unmatched.length, 20, "retain the full scoped plus broader operation inventory");
+    assert.equal(broaderMutations.length, 6, "retain the six scanner-proof mutation findings");
+    assert.equal(unmatched.length, 8, "retain six mutations plus two deferred dynamic-SQL findings");
     assert.deepEqual(mutationBreakdown, {
       "anchor-confirmation-boundary.test.ts": 4,
       "privilege-boundary.test.ts": 2,
-      "public-demo-bootstrap.test.ts": 1,
-      "routing-lock-provisioning.test.ts": 11,
-    }, "retain the broader mutation-finding inventory by suite");
+    }, "retain the six scanner-proof mutation findings by suite");
   });
 
   test("every scanner exception is narrow, justified, and still matches a live finding", () => {

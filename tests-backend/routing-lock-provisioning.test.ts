@@ -60,6 +60,7 @@ import {
   fixtures,
 } from "./helpers/fixtures";
 import {
+  assertDisposableApplicationTarget,
   assertDisposableBootstrapTarget,
   guardedBootstrapClient,
   guardedBootstrapPool,
@@ -86,7 +87,10 @@ before(() => {
   // reached — never merely skipped.
   assertDisposableBootstrapTarget(bootstrapUrl);
   bootstrap = guardedBootstrapPool(bootstrapUrl);
-  if (appUrl) app = safePool({ connectionString: appUrl, max: 2 });
+  if (appUrl) {
+    assertDisposableApplicationTarget(appUrl);
+    app = safePool({ connectionString: appUrl, max: 2 });
+  }
 });
 
 after(async () => {
@@ -758,12 +762,18 @@ describe("routing lock function contracts", {
     const client = await app!.connect();
     try {
         // EXECUTE works end-to-end for both functions (inherited from ponte_app).
+        await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+          expectedRole: "ponte_app_login",
+        });
         const membership = await client.query<{ role: string | null }>(
           `SELECT ${PONTE_SCHEMA}.ponte_lock_routing_membership($1,$2) AS role`,
           [businessId, userId],
         );
         assert.equal(membership.rows[0].role, "admin");
 
+        await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+          expectedRole: "ponte_app_login",
+        });
         const quote = await client.query(
           `SELECT * FROM ${PONTE_SCHEMA}.ponte_lock_routing_quote($1,$2,$3)`,
           [businessId, invoiceId, quoteId],
@@ -771,30 +781,54 @@ describe("routing lock function contracts", {
         assert.equal(quote.rowCount, 1);
 
         // Denial of direct table privileges: no raw row lock, no UPDATE.
-        const directLock = await sqlstateOf(() =>
-          client.query(
+        await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+          expectedRole: "ponte_app_login",
+        });
+        let directLock: string | undefined;
+        try {
+          await client.query(
             "SELECT role FROM memberships WHERE business_id=$1 AND user_id=$2 FOR UPDATE",
             [businessId, userId],
-          ),
-        );
+          );
+        } catch (error) {
+          directLock = (error as { code?: string }).code;
+        }
         assert.equal(directLock, "42501");
 
-        const directUpdate = await sqlstateOf(() =>
-          client.query("UPDATE memberships SET status='disabled' WHERE business_id=$1", [businessId]),
-        );
+        await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+          expectedRole: "ponte_app_login",
+        });
+        let directUpdate: string | undefined;
+        try {
+          await client.query("UPDATE memberships SET status='disabled' WHERE business_id=$1", [businessId]);
+        } catch (error) {
+          directUpdate = (error as { code?: string }).code;
+        }
         assert.equal(directUpdate, "42501");
 
-        const quoteLock = await sqlstateOf(() =>
-          client.query(
+        await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+          expectedRole: "ponte_app_login",
+        });
+        let quoteLock: string | undefined;
+        try {
+          await client.query(
             "SELECT id FROM quotes WHERE business_id=$1 AND id=$2 FOR UPDATE",
             [businessId, quoteId],
-          ),
-        );
+          );
+        } catch (error) {
+          quoteLock = (error as { code?: string }).code;
+        }
         assert.equal(quoteLock, "42501");
 
-        const quoteUpdate = await sqlstateOf(() =>
-          client.query("UPDATE quotes SET expires_at = now() WHERE id=$1", [quoteId]),
-        );
+        await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+          expectedRole: "ponte_app_login",
+        });
+        let quoteUpdate: string | undefined;
+        try {
+          await client.query("UPDATE quotes SET expires_at = now() WHERE id=$1", [quoteId]);
+        } catch (error) {
+          quoteUpdate = (error as { code?: string }).code;
+        }
         assert.equal(quoteUpdate, "42501");
     } finally {
       client.release();
@@ -825,6 +859,9 @@ describe("routing lock function contracts", {
 
       const client = await app!.connect();
       try {
+          await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+            expectedRole: "ponte_app_login",
+          });
           const result = await client.query<{ role: string | null }>(
             `SELECT ${PONTE_SCHEMA}.ponte_lock_routing_membership($1,$2) AS role`,
             [businessId, userId],
@@ -848,6 +885,9 @@ describe("routing lock function contracts", {
     const userId = randomUUID();
     const client = await app!.connect();
     try {
+        await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+          expectedRole: "ponte_app_login",
+        });
         const result = await client.query<{ role: string | null }>(
           `SELECT ${PONTE_SCHEMA}.ponte_lock_routing_membership($1,$2) AS role`,
           [businessId, userId],
@@ -898,6 +938,9 @@ describe("routing lock function contracts", {
     let lockB: Promise<unknown> | undefined;
     try {
       sessionA = await app!.connect();
+      await verifyDisposableBootstrapServer(appUrl, (sql) => sessionA!.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       // A's backend PID is tracked as soon as the connection is
       // established, so the cleanup path can terminate A itself if the
       // rollback fails — terminating A releases the row lock at the
@@ -918,8 +961,14 @@ describe("routing lock function contracts", {
       assert.ok(backendBId, "session B backend PID must be tracked");
 
       // (1) Transaction A acquires the row lock on a valid quote and holds it.
+      await verifyDisposableBootstrapServer(appUrl, (sql) => sessionA!.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       await sessionA.query("BEGIN");
       txnOpen = true;
+      await verifyDisposableBootstrapServer(appUrl, (sql) => sessionA!.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       const lockedA = await sessionA.query(
         `SELECT * FROM ${PONTE_SCHEMA}.ponte_lock_routing_quote($1,$2,$3)`,
         [businessId, invoiceId, quoteId],
@@ -934,6 +983,9 @@ describe("routing lock function contracts", {
       // "Lock" — the server itself is reporting B is waiting on a lock.
       // (Both backend PIDs were tracked when the connections were
       // established above.)
+      await verifyDisposableBootstrapServer(appUrl, (sql) => sessionB!.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       lockB = sessionB
         .query(
           `SELECT * FROM ${PONTE_SCHEMA}.ponte_lock_routing_quote($1,$2,$3)`,
@@ -1056,6 +1108,9 @@ describe("routing lock function contracts", {
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       assert.ok(expired, "the quote must expire naturally while session B waits");
+      await verifyDisposableBootstrapServer(appUrl, (sql) => sessionA!.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       await sessionA.query("COMMIT");
       committedA = true;
 
@@ -1116,16 +1171,6 @@ describe("routing lock function contracts", {
     }
   });
 });
-
-/** Runs one statement and returns its SQLSTATE, or undefined on success. */
-async function sqlstateOf(run: () => Promise<unknown>): Promise<string | undefined> {
-  try {
-    await run();
-    return undefined;
-  } catch (error) {
-    return (error as { code?: string }).code;
-  }
-}
 
 /**
  * Races a promise against a timeout, resolving with `"settled"` when the
