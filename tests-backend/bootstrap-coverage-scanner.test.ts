@@ -22,11 +22,53 @@
 
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { scanBootstrapCoverage } from "./helpers/bootstrap-coverage-scanner";
+
+const POOL_WRAPPER_MODULES = {
+  "./helpers/bootstrap-target": readFileSync(new URL("./helpers/bootstrap-target.ts", import.meta.url), "utf8"),
+  "./helpers/safe-pool": readFileSync(new URL("./helpers/safe-pool.ts", import.meta.url), "utf8"),
+  "./helpers/database-identities": readFileSync(new URL("./helpers/database-identities.ts", import.meta.url), "utf8"),
+  "../src/server/rewrap/worker": readFileSync(new URL("../src/server/rewrap/worker.ts", import.meta.url), "utf8"),
+  "../src/server/database-provisioning": readFileSync(new URL("../src/server/database-provisioning.ts", import.meta.url), "utf8"),
+};
+
+const verifiedPoolWrapperFixture = `
+import { assertDisposableBootstrapTarget,
+  verifyDisposableBootstrapServer, withPoolIdentityVerification } from "./helpers/bootstrap-target";
+import { safePool } from "./helpers/safe-pool";
+const ADMIN_ROLE = "avnadmin_test";
+const bootstrapUrl = process.env.${"PONTE_BOOTSTRAP_" + "DATABASE_URL"};
+await assertDisposableBootstrapTarget(bootstrapUrl);
+const pool = safePool(withPoolIdentityVerification({
+  connectionString: bootstrapUrl, user: ADMIN_ROLE,
+}, (query) => verifyDisposableBootstrapServer(bootstrapUrl, query, { expectedRole: ADMIN_ROLE })));
+await pool.query("DROP TABLE fixture_rows");
+`;
+
+const SCANNER_FIXTURE_IMPORTS = `
+import { verifyDisposableBootstrapServer, verifyDerivedDisposableDatabase } from "./helpers/bootstrap-target";
+`;
+
+function wrapperFindings(
+  source: string,
+  moduleSources: Record<string, string> = POOL_WRAPPER_MODULES,
+) {
+  return scanBootstrapCoverage(source, {
+    file: "verified-pool-wrapper.test.ts",
+    moduleSources,
+  });
+}
 
 /** Scan a fixture and return the finding kinds, in source order. */
 function kinds(source: string): string[] {
-  return scanBootstrapCoverage(source, { file: "fixture.test.ts" }).map(
+  const fixtureSource = /\bverify(?:DerivedDisposableDatabase|DisposableBootstrapServer)\b/.test(source)
+    ? SCANNER_FIXTURE_IMPORTS + source
+    : source;
+  return scanBootstrapCoverage(fixtureSource, {
+    file: "fixture.test.ts",
+    moduleSources: POOL_WRAPPER_MODULES,
+  }).map(
     (f) => f.kind,
   );
 }
@@ -438,7 +480,7 @@ const pool = safePool({ connectionString: bootstrapUrl });
 const stmt = "INSERT INTO audit_log VALUES (1)";
 await pool.query(stmt);
 `;
-    assert.deepEqual(kinds(insertWithPotentialTriggers), ["unclassified-query-on-derived-connection"]);
+    assert.deepEqual(kinds(insertWithPotentialTriggers), ["mutation-before-identity-verification"]);
   });
 
   test("13. derived provenance: reassignment, shadowing, and unrelated properties invalidate (Round-12)", () => {
@@ -621,8 +663,8 @@ await pool.query(stmt);
         "",
       ].join("\n");
     assert.deepEqual(kinds(mixedStatements), [
-      "unclassified-query-on-derived-connection",
-      "unclassified-query-on-derived-connection",
+      "mutation-before-identity-verification",
+      "mutation-before-identity-verification",
     ]);
   });
 
@@ -1944,7 +1986,10 @@ await pool.query(stmt);
         const db = safePool({ connectionString: bootstrapUrl });
         await db.query(${JSON.stringify(query)});
       }`;
-      assert.deepEqual(kinds(source), ["unclassified-query-on-derived-connection"], query);
+      const expected = query === "SET session_replication_role = replica"
+        ? "unclassified-query-on-derived-connection"
+        : "mutation-before-identity-verification";
+      assert.deepEqual(kinds(source), [expected], query);
     }
     const simple = `async function run() {
       await assertDisposableBootstrapTarget(bootstrapUrl);
@@ -1976,7 +2021,15 @@ await pool.query(stmt);
         const db = safePool({ connectionString: bootstrapUrl });
         await db.query(${JSON.stringify(query)});
       }`;
-      assert.deepEqual(kinds(source), ["unclassified-query-on-derived-connection"], query);
+      const requiresIdentity = new Set([
+        "RESET ROLE", "  /* audit */ rEsEt  ROLE", "COMMIT", "INSERT INTO items VALUES (1)",
+        "UPDATE items SET x = 1", "DELETE FROM items", "SELECT 1; RESET ROLE",
+      ]).has(query);
+      assert.deepEqual(kinds(source), [
+        requiresIdentity
+          ? "mutation-before-identity-verification"
+          : "unclassified-query-on-derived-connection",
+      ], query);
     }
     const dynamic = `async function run() {
       await assertDisposableBootstrapTarget(bootstrapUrl);
@@ -2301,22 +2354,379 @@ await pool.query(stmt);
       }`;
     const mutate = `function mutate(){ externalEval('sql = "RESET ROLE"'); }`;
     const unknown = ["unclassified-query-on-derived-connection"];
+    const exported = (declarations: string) => `
+      function assertDisposableBootstrapTarget(x) {} function safePool(x) {}
+      let sql = "SELECT 1"; ${declarations}
+      async function run() {
+        await assertDisposableBootstrapTarget("bootstrap");
+        const pool = safePool({ connectionString: bootstrapUrl });
+        await pool.query(sql);
+      }`;
+    for (const declarations of [
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       export function trigger(){ mutate(); }`,
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       export const trigger = () => mutate();`,
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       export const trigger = function(){ mutate(); };`,
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       export default function trigger(){ mutate(); }`,
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       export { mutate as default };`,
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       export let trigger; trigger = () => mutate();`,
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       export let trigger; trigger = function(){ mutate(); };`,
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       export let trigger; trigger = () => mutate(); const alias = trigger; alias();`,
+      `export class PublicApi {
+         mutate(){ eval('sql = "RESET ROLE"'); }
+       }`,
+      `export class PublicApi {
+         get value(){ eval('sql = "RESET ROLE"'); return 1; }
+         set value(next){ eval('sql = "RESET ROLE"'); }
+       }`,
+      `export const PublicApi = {
+         mutate(){ eval('sql = "RESET ROLE"'); },
+       };`,
+      `export const PublicApi = {
+         mutate: function(){ eval('sql = "RESET ROLE"'); },
+         reset: () => eval('sql = "RESET ROLE"'),
+       };`,
+      `export default {
+         mutate(){ eval('sql = "RESET ROLE"'); },
+         get value(){ eval('sql = "RESET ROLE"'); return 1; },
+         set value(next){ eval('sql = "RESET ROLE"'); },
+       };`,
+      `export default class PublicApi {
+         mutate(){ eval('sql = "RESET ROLE"'); }
+       }`,
+      `export default class {
+         mutate(){ eval('sql = "RESET ROLE"'); }
+       }`,
+    ]) assert.deepEqual(kinds(exported(declarations)), unknown, declarations);
+    assert.deepEqual(kinds(script(
+      `function mutate(){ eval('sql = "RESET ROLE"'); }
+       let trigger; trigger = () => mutate();`,
+      `await pool.query(sql);`)), []);
+    assert.deepEqual(kinds(script(`
+      class PrivateClass {
+        mutate(){ eval('sql = "RESET ROLE"'); }
+        get value(){ eval('sql = "RESET ROLE"'); return 1; }
+        set value(next){ eval('sql = "RESET ROLE"'); }
+      }
+      const PrivateObject = {
+        mutate(){ eval('sql = "RESET ROLE"'); },
+        get value(){ eval('sql = "RESET ROLE"'); return 1; },
+        set value(next){ eval('sql = "RESET ROLE"'); },
+        reset: function(){ eval('sql = "RESET ROLE"'); },
+        clear: () => eval('sql = "RESET ROLE"'),
+      };`, `await pool.query(sql);`)), []);
     for (const declarations of [
       mutate,
       `const mutate = () => { externalEval('sql = "RESET ROLE"'); };`,
       `function outer(){ function unused(){ externalEval("code"); } }`,
+      `function unused(){ helper(eval); }`,
     ]) assert.deepEqual(kinds(script(declarations, `await pool.query(sql);`)), [], declarations);
+    // A same-spelled binding in another lexical scope is not a call or
+    // escape of the outer function declaration.
+    assert.deepEqual(kinds(script(mutate,
+      `function wrapper(){ function mutate(){} mutate(); } await pool.query(sql);`)), []);
+    assert.deepEqual(kinds(script(mutate,
+      `function wrapper(){ mutate(); } await pool.query(sql);`)), []);
+    assert.deepEqual(kinds(script(mutate,
+      `const neverCalled = mutate; await pool.query(sql);`)), []);
     assert.deepEqual(kinds(script(mutate, `mutate(); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(script(mutate, `await pool.query(sql); mutate(); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(script('', `await pool.query(sql); function mutate(){ externalEval("code"); }`)), []);
     assert.deepEqual(kinds(script(mutate, `if (condition) mutate(); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(script(mutate, `const first = mutate; const second = first; second(); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(script(mutate, `let first = mutate; first(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate,
+      `function outer(){ const first = mutate; function inner(){ const second = first; second(); } inner(); }
+       outer(); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(script(mutate, `function outer(){ mutate(); } outer(); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(script(mutate, `unknownHelper(mutate); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `registerCallback(() => mutate()); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(script(mutate, `target.fn = mutate; await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate, `condition && mutate(); await pool.query(sql);`)), unknown);
     assert.deepEqual(kinds(script(mutate, `while (condition) { await pool.query(sql); mutate(); }`)), unknown);
+    assert.deepEqual(kinds(script(
+      `function mutate(){ mutate(); externalEval("code"); }`,
+      `mutate(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script(mutate,
+      `function first(){ second(); } function second(){ first(); externalEval("code"); }
+       first(); await pool.query(sql);`)), unknown);
+    assert.deepEqual(kinds(script('',
+      `function first(){ second(); } function second(){ first(); externalEval("code"); }
+       await pool.query(sql);`)), []);
     assert.deepEqual(kinds(script(`function mutate(){}`, `mutate(); await pool.query(sql);`)), []);
+  });
+
+  test("operation resolution accepts only statically proven read-only SQL", () => {
+    const setup = `
+      await assertDisposableBootstrapTarget(bootstrapUrl);
+      const db = safePool({ connectionString: bootstrapUrl });
+    `;
+    const catalogRead = setup + `
+      const sql = "SELECT roleid, member FROM pg_auth_members WHERE roleid = $1";
+      await db.query(sql, [roleId]);
+      await db.query("SELECT current_database()");
+    `;
+    assert.deepEqual(kinds(catalogRead), []);
+
+    const verifiedEffectfulCall = setup + `
+      const client = await db.connect();
+      await verifyDisposableBootstrapServer(
+        bootstrapUrl,
+        (identitySql) => client.query(identitySql),
+        { expectedRole: "ponte" },
+      );
+      await client.query("SELECT public.test_effectful_operation($1)", [1]);
+    `;
+    assert.deepEqual(kinds(verifiedEffectfulCall), []);
+
+    // The production lock function is an effectful SELECT, not a harmless
+    // read just because its SQL begins with SELECT.
+    const verifiedRoutingLock = setup + `
+      const client = await db.connect();
+      await verifyDisposableBootstrapServer(
+        bootstrapUrl,
+        (identitySql) => client.query(identitySql),
+        { expectedRole: "ponte" },
+      );
+      await client.query("SELECT public.ponte_lock_routing_membership($1,$2)", [businessId, userId]);
+    `;
+    assert.deepEqual(kinds(verifiedRoutingLock), []);
+
+    const otherClientProof = setup + `
+      const verified = await db.connect();
+      const mutating = await db.connect();
+      await verifyDisposableBootstrapServer(
+        bootstrapUrl,
+        (identitySql) => verified.query(identitySql),
+        { expectedRole: "ponte" },
+      );
+      await mutating.query("INSERT INTO scratch_rows(id) VALUES ($1)", [1]);
+    `;
+    assert.deepEqual(kinds(otherClientProof), ["mutation-before-identity-verification"]);
+
+    const beforeVerificationCompletes = setup + `
+      const client = await db.connect();
+      const identityCheck = verifyDisposableBootstrapServer(
+        bootstrapUrl,
+        (identitySql) => client.query(identitySql),
+        { expectedRole: "ponte" },
+      );
+      await client.query("SELECT public.ponte_lock_routing_membership($1,$2)", [businessId, userId]);
+      await identityCheck;
+    `;
+    assert.deepEqual(kinds(beforeVerificationCompletes), ["mutation-before-identity-verification"]);
+
+    const shadowedVerifier = setup + `
+      function verifyDisposableBootstrapServer(_url: string, _query: unknown) {
+        return Promise.resolve();
+      }
+      const client = await db.connect();
+      await verifyDisposableBootstrapServer(bootstrapUrl, (identitySql) => client.query(identitySql));
+      await client.query("INSERT INTO scratch_rows(id) VALUES ($1)", [1]);
+    `;
+    assert.deepEqual(kinds(shadowedVerifier), [
+      "unclassified-query-on-derived-connection",
+      "mutation-before-identity-verification",
+    ]);
+
+    for (const sql of [
+      "SELECT pg_read_file('/etc/passwd')",
+      "SELECT dangerous_function()",
+      "INSERT INTO scratch_rows(id) VALUES ($1)",
+      "UPDATE scratch_rows SET id = $1",
+      "DELETE FROM scratch_rows WHERE id = $1",
+      "SET session_replication_role = replica",
+      "SET ROLE ponte_owner",
+      "COMMIT",
+      "RESET ROLE",
+    ]) {
+      const expected = sql.startsWith("SET session_replication_role")
+        ? "unclassified-query-on-derived-connection"
+        : "mutation-before-identity-verification";
+      assert.deepEqual(kinds(setup + `await db.query(${JSON.stringify(sql)});`), [
+        expected,
+      ], `operation recognition must still require proof: ${sql}`);
+    }
+
+    const dynamic = setup + `
+      const sql = ` + "`SELECT ${process.env.PONTE_SQL}`" + `;
+      await db.query(sql);
+    `;
+    assert.deepEqual(kinds(dynamic), ["unclassified-query-on-derived-connection"]);
+
+    const changedValue = setup + `
+      let sql = "SELECT 1";
+      sql = process.env.PONTE_SQL!;
+      await db.query(sql);
+    `;
+    assert.deepEqual(kinds(changedValue), ["unclassified-query-on-derived-connection"]);
+  });
+
+  test("role and transaction controls require a verified same-client flow", () => {
+    const prefix = `
+      await assertDisposableBootstrapTarget(bootstrapUrl);
+      const pool = safePool({ connectionString: bootstrapUrl });
+      const client = await pool.connect();
+    `;
+    const verify = `await verifyDisposableBootstrapServer(
+      bootstrapUrl,
+      (sql) => client.query(sql),
+      { expectedRole: "ponte" },
+    );`;
+    const verifyOwner = `await verifyDisposableBootstrapServer(
+      bootstrapUrl,
+      (sql) => client.query(sql),
+      { expectedRole: "ponte_owner" },
+    );`;
+    const verifyBaseRole = verify;
+    const valid = prefix + `
+      ${verify}
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE ponte_owner");
+      ${verifyOwner}
+      await client.query("COMMIT");
+      ${verifyBaseRole}
+      await client.query("RESET ROLE");
+    `;
+    assert.deepEqual(kinds(valid), []);
+
+    const mismatchedRole = valid.replace('{ expectedRole: "ponte" }', '{ expectedRole: "ponte_admin_test" }');
+    assert.ok(kinds(mismatchedRole).some((kind) => kind === "mutation-before-identity-verification"));
+
+    const changedRoleWithoutVerification = prefix + `
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE ponte_owner");
+    `;
+    assert.ok(kinds(changedRoleWithoutVerification).includes("mutation-before-identity-verification"));
+
+    const changedRoleVerifiedAsBase = prefix + `
+      ${verifyOwner}
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE ponte_owner");
+    `;
+    assert.ok(kinds(changedRoleVerifiedAsBase).includes("mutation-before-identity-verification"));
+
+    const differentClient = prefix + `
+      const other = await pool.connect();
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) => other.query(sql), { expectedRole: "ponte" });
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE ponte_owner");
+    `;
+    assert.ok(kinds(differentClient).includes("mutation-before-identity-verification"));
+
+    const missingBegin = prefix + `
+      ${verify}
+      await client.query("COMMIT");
+    `;
+    assert.ok(kinds(missingBegin).includes("mutation-before-identity-verification"));
+
+    const aliasVerification = prefix + `
+      const alias = client;
+      await verifyDisposableBootstrapServer(bootstrapUrl, (sql) => alias.query(sql), { expectedRole: "ponte" });
+      await client.query("BEGIN");
+      await client.query("SET LOCAL ROLE ponte_owner");
+    `;
+    assert.ok(kinds(aliasVerification).includes("mutation-before-identity-verification"));
+
+    const unknownRole = prefix + `
+      ${verify}
+      await client.query("BEGIN");
+      const role: string = process.env.PONTE_ROLE!;
+      await client.query(` + "`SET LOCAL ROLE ${role}`" + `);
+    `;
+    assert.ok(kinds(unknownRole).includes("unclassified-query-on-derived-connection"));
+  });
+
+  test("verified pool wrapper is recognized only through imported bindings and its implementation", () => {
+    assert.deepEqual(wrapperFindings(verifiedPoolWrapperFixture), []);
+
+    // A same-spelled local function is not the imported implementation.
+    const shadowed = verifiedPoolWrapperFixture.replace(
+      'import { assertDisposableBootstrapTarget,\n  verifyDisposableBootstrapServer, withPoolIdentityVerification } from "./helpers/bootstrap-target";',
+      'import { assertDisposableBootstrapTarget, verifyDisposableBootstrapServer } from "./helpers/bootstrap-target";\nfunction withPoolIdentityVerification(config, verify) { return config; }',
+    );
+    assert.ok(wrapperFindings(shadowed).some((f) => f.kind === "construction-without-target-gate"));
+
+    // The actual helper binding is insufficient if its callback is no longer
+    // awaited through the physical client's query method.
+    const changedImplementation = POOL_WRAPPER_MODULES["./helpers/bootstrap-target"].replace(
+      "await verify((sql) => client.query(sql));",
+      "void verify((sql) => client.query(sql));",
+    );
+    assert.notEqual(changedImplementation, POOL_WRAPPER_MODULES["./helpers/bootstrap-target"]);
+    assert.ok(wrapperFindings(verifiedPoolWrapperFixture, {
+      ...POOL_WRAPPER_MODULES,
+      "./helpers/bootstrap-target": changedImplementation,
+    }).some((f) => f.kind === "construction-without-target-gate"));
+
+    // A later onConnect override invalidates the provenance proof.
+    const overridden = verifiedPoolWrapperFixture.replace(
+      'await pool.query("DROP TABLE fixture_rows");',
+      'pool.options.onConnect = async () => {};\nawait pool.query("DROP TABLE fixture_rows");',
+    );
+    assert.ok(wrapperFindings(overridden).some((f) => f.kind === "construction-without-target-gate"));
+
+    // Aliasing the pool/options or passing the pool to unknown code could
+    // mutate or bypass the installed hook, so those flows fail closed too.
+    const aliasedOverride = verifiedPoolWrapperFixture.replace(
+      'await pool.query("DROP TABLE fixture_rows");',
+      'const poolAlias = pool;\nconst optionsAlias = poolAlias.options;\noptionsAlias.onConnect = async () => {};\nawait pool.query("DROP TABLE fixture_rows");',
+    );
+    assert.ok(wrapperFindings(aliasedOverride).some((f) => f.kind === "construction-without-target-gate"));
+    const escapedPool = verifiedPoolWrapperFixture.replace(
+      'await pool.query("DROP TABLE fixture_rows");',
+      'unknownConsumer(pool);\nawait pool.query("DROP TABLE fixture_rows");',
+    );
+    assert.ok(wrapperFindings(escapedPool).some((f) => f.kind === "construction-without-target-gate"));
+
+    // The credential URL is not role proof: a missing expectedRole fails closed.
+    const unpinnedRole = verifiedPoolWrapperFixture.replace(
+      "{ expectedRole: ADMIN_ROLE }",
+      "{}",
+    );
+    assert.ok(wrapperFindings(unpinnedRole).some((f) => f.kind === "construction-without-target-gate"));
+
+    // Keep the proof explicitly tied to the checked-out physical connection.
+    const differentClient = verifiedPoolWrapperFixture.replace(
+      "(query) => verifyDisposableBootstrapServer(bootstrapUrl, query, { expectedRole: ADMIN_ROLE })",
+      "(query) => verifyDisposableBootstrapServer(bootstrapUrl, (sql) => otherClient.query(sql), { expectedRole: ADMIN_ROLE })",
+    );
+    assert.ok(wrapperFindings(differentClient).some((f) => f.kind === "construction-without-target-gate"));
+
+    // A role that differs from the configured pool identity is not proof.
+    const wrongRole = verifiedPoolWrapperFixture.replace(
+      "{ expectedRole: ADMIN_ROLE }",
+      '{ expectedRole: "ponte_wrong_role" }',
+    );
+    assert.ok(wrapperFindings(wrongRole).some((f) => f.kind === "construction-without-target-gate"));
+
+    // URL/database verification must name the same endpoint as the pool.
+    const wrongDatabase = verifiedPoolWrapperFixture.replace(
+      "verifyDisposableBootstrapServer(bootstrapUrl, query, { expectedRole: ADMIN_ROLE })",
+      'verifyDisposableBootstrapServer("postgres://localhost/ponte_wrong_database", query, { expectedRole: ADMIN_ROLE })',
+    );
+    assert.ok(wrapperFindings(wrongDatabase).some((f) => f.kind === "construction-without-target-gate"));
+
+    // A different discovered-address variable does not prove the approved
+    // server endpoint, even though the verifier is still awaited on-client.
+    const wrongServerAddress = verifiedPoolWrapperFixture.replace(
+      "{ expectedRole: ADMIN_ROLE }",
+      '{ expectedRole: ADMIN_ROLE, addressVariable: "PONTE_CI_WRONG_SERVER_ADDR" }',
+    );
+    assert.ok(wrapperFindings(wrongServerAddress).some((f) => f.kind === "construction-without-target-gate"));
+
+    // Constructing a safe pool without installing the hook is not identity proof.
+    const missingHook = verifiedPoolWrapperFixture
+      .replace("safePool(withPoolIdentityVerification({", "safePool({")
+      .replace("verifyDisposableBootstrapServer(bootstrapUrl, query, { expectedRole: ADMIN_ROLE })));", "verifyDisposableBootstrapServer(bootstrapUrl, query, { expectedRole: ADMIN_ROLE }));");
+    assert.ok(wrapperFindings(missingHook).some((f) => f.kind === "construction-without-target-gate"));
   });
 
   test("the scanner never reports anything for an origin-free source", () => {

@@ -337,6 +337,24 @@ export function assertDisposableBootstrapTarget(
   );
 }
 
+/**
+ * Test-only application-login counterpart to the bootstrap profile gate.
+ * It applies the same CI/local disposable-endpoint and effective-URL policy,
+ * but pins the application login rather than the bootstrap role. This is
+ * used before opening a real `DATABASE_URL` application pool in boundary
+ * tests; connected-server identity is still verified independently on each
+ * physical client.
+ */
+export function assertDisposableApplicationTarget(
+  connectionString: string | undefined,
+): void {
+  assertDisposableTargetForRole(
+    connectionString,
+    "ponte_app_login",
+    "DATABASE_URL",
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Independent test-admin target policy (PONTE_TEST_ADMIN_DATABASE_URL).
 // ---------------------------------------------------------------------------

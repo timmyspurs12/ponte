@@ -39,6 +39,14 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { Client, Pool } from "pg";
+import {
+  assertDisposableApplicationTarget,
+  assertDisposableTestAdminTarget,
+  TEST_ADMIN_ROLE,
+  verifyDisposableBootstrapServer,
+  withPoolIdentityVerification,
+} from "./helpers/bootstrap-target";
+import { testDatabaseIdentities } from "./helpers/database-identities";
 import { safePool } from "./helpers/safe-pool";
 import { lockValidQuoteForEvidence } from "../src/server/repository";
 import { fixtureScopeAvailable, fixtures, fixturesRead } from "./helpers/fixtures";
@@ -53,10 +61,20 @@ const provisioned =
 
 /** Application-identity pool. `DATABASE_URL` points at `ponte_app_login`. */
 let app: Pool;
+const { appUrl } = testDatabaseIdentities();
 
 before(() => {
   if (!provisioned) return;
-  app = safePool({ connectionString: process.env.DATABASE_URL, max: 2 });
+  assertDisposableApplicationTarget(appUrl);
+  app = safePool(
+    withPoolIdentityVerification(
+      { connectionString: appUrl, max: 2 },
+      (query) =>
+        verifyDisposableBootstrapServer(appUrl, query, {
+          expectedRole: "ponte_app_login",
+        }),
+    ),
+  );
 });
 
 after(async () => {
@@ -203,6 +221,9 @@ describe("application privilege boundary", { skip: !provisioned }, () => {
 
     const client = await app.connect();
     try {
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       // Phase 2C.3: the quote row lock is carried by the SECURITY DEFINER
       // function `ponte_lock_routing_quote`. The application identity holds
       // EXECUTE on it, so the real lock helper succeeds and returns the row.
@@ -218,12 +239,18 @@ describe("application privilege boundary", { skip: !provisioned }, () => {
       // Control: the raw lock is still denied. The row-lock privilege lives
       // inside the function (column-level grants to `ponte_routing_lock`),
       // never on the application role.
-      const directLock = await sqlstateOf(() =>
-        client.query(
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
+      let directLock: string | undefined;
+      try {
+        await client.query(
           "SELECT id FROM quotes WHERE business_id=$1 AND invoice_id=$2 AND id=$3 FOR UPDATE",
           [businessId, invoiceId, quoteId],
-        ),
-      );
+        );
+      } catch (error) {
+        directLock = (error as { code?: string }).code;
+      }
       assert.equal(directLock, "42501");
 
       // Control: the same row is readable without a lock, so the denial is the
@@ -259,6 +286,9 @@ describe("application privilege boundary", { skip: !provisioned }, () => {
 
     const client = await app.connect();
     try {
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       /**
        * Phase 2C.3: the membership row lock is carried by the SECURITY DEFINER
        * function `ponte_lock_routing_membership`. This is the exact statement
@@ -275,12 +305,18 @@ describe("application privilege boundary", { skip: !provisioned }, () => {
 
       // Control: the raw lock is still denied. The row-lock privilege lives
       // inside the function, never on the application role.
-      const directLock = await sqlstateOf(() =>
-        client.query(
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
+      let directLock: string | undefined;
+      try {
+        await client.query(
           "SELECT role FROM memberships WHERE business_id=$1 AND user_id=$2 AND status='active' FOR UPDATE",
           [businessId, userId],
-        ),
-      );
+        );
+      } catch (error) {
+        directLock = (error as { code?: string }).code;
+      }
       assert.equal(directLock, "42501");
 
       // Control: identical predicate, no lock clause.
@@ -439,6 +475,9 @@ describe("application privilege boundary", { skip: !provisioned }, () => {
 
     const client = await app.connect();
     try {
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       // Approved three columns, in one statement, succeeds.
       const ok = await client.query(
         "UPDATE settlements SET status='Settled',actual_minor=100,settled_at=now() WHERE id=$1",
@@ -474,6 +513,9 @@ describe("application privilege boundary", { skip: !provisioned }, () => {
         "SELECT data, status FROM invoices WHERE id=$1",
         [invoiceId],
       );
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       const invoiceOk = await client.query(
         "UPDATE invoices SET status=$2, data=$3 WHERE id=$1",
         [invoiceId, current.rows[0].status, current.rows[0].data],
@@ -556,22 +598,42 @@ describe("administrative identity", { skip: !provisioned }, () => {
   });
 
   test("a read-only administrative transaction refuses writes", async () => {
-    const pool = safePool({
-      connectionString: process.env.PONTE_TEST_ADMIN_DATABASE_URL,
-      max: 1,
-    });
+    const { adminUrl } = testDatabaseIdentities();
+    assertDisposableTestAdminTarget(adminUrl);
+    const pool = safePool(
+      withPoolIdentityVerification(
+        { connectionString: adminUrl, max: 1 },
+        (query) =>
+          verifyDisposableBootstrapServer(adminUrl, query, {
+            expectedRole: TEST_ADMIN_ROLE,
+          }),
+      ),
+    );
     const client = await pool.connect();
     try {
+      await verifyDisposableBootstrapServer(adminUrl, (sql) => client.query(sql), {
+        expectedRole: TEST_ADMIN_ROLE,
+      });
       await client.query("BEGIN");
       await client.query("SET TRANSACTION READ ONLY");
+      await verifyDisposableBootstrapServer(adminUrl, (sql) => client.query(sql), {
+        expectedRole: TEST_ADMIN_ROLE,
+      });
       await client.query("SET LOCAL ROLE ponte_owner");
-      assert.equal(
-        await sqlstateOf(() =>
-          client.query("INSERT INTO rate_limits VALUES('probe',now(),1)"),
-        ),
-        "25006",
-      );
+      await verifyDisposableBootstrapServer(adminUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_owner",
+      });
+      let readOnlyState: string | undefined;
+      try {
+        await client.query("INSERT INTO rate_limits VALUES('probe',now(),1)");
+      } catch (error) {
+        readOnlyState = (error as { code?: string }).code;
+      }
+      assert.equal(readOnlyState, "25006");
       await client.query("ROLLBACK");
+      await verifyDisposableBootstrapServer(adminUrl, (sql) => client.query(sql), {
+        expectedRole: TEST_ADMIN_ROLE,
+      });
     } finally {
       client.release();
       await pool.end();
@@ -579,19 +641,35 @@ describe("administrative identity", { skip: !provisioned }, () => {
   });
 
   test("cannot SET ROLE to the application group", async () => {
-    const pool = safePool({
-      connectionString: process.env.PONTE_TEST_ADMIN_DATABASE_URL,
-      max: 1,
-    });
+    const { adminUrl } = testDatabaseIdentities();
+    assertDisposableTestAdminTarget(adminUrl);
+    const pool = safePool(
+      withPoolIdentityVerification(
+        { connectionString: adminUrl, max: 1 },
+        (query) =>
+          verifyDisposableBootstrapServer(adminUrl, query, {
+            expectedRole: TEST_ADMIN_ROLE,
+          }),
+      ),
+    );
     const client = await pool.connect();
     try {
       // `ponte_migrator` was granted `ponte_owner` only; `ponte_app` is not
       // reachable from it, so the administrative identity cannot borrow the
       // application's group membership either.
-      assert.equal(
-        await sqlstateOf(() => client.query("SET LOCAL ROLE ponte_app")),
-        "42501",
-      );
+      await verifyDisposableBootstrapServer(adminUrl, (sql) => client.query(sql), {
+        expectedRole: TEST_ADMIN_ROLE,
+      });
+      let roleState: string | undefined;
+      try {
+        await client.query("SET LOCAL ROLE ponte_app");
+      } catch (error) {
+        roleState = (error as { code?: string }).code;
+      }
+      assert.equal(roleState, "42501");
+      await verifyDisposableBootstrapServer(adminUrl, (sql) => client.query(sql), {
+        expectedRole: TEST_ADMIN_ROLE,
+      });
     } finally {
       client.release();
       await pool.end();
@@ -603,10 +681,19 @@ describe("application cannot escalate", { skip: !provisioned }, () => {
   test("SET ROLE is denied (membership SET FALSE)", async () => {
     const client = await app.connect();
     try {
-      assert.equal(
-        await sqlstateOf(() => client.query("SET ROLE ponte_app")),
-        "42501",
-      );
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
+      let roleState: string | undefined;
+      try {
+        await client.query("SET ROLE ponte_app");
+      } catch (error) {
+        roleState = (error as { code?: string }).code;
+      }
+      assert.equal(roleState, "42501");
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       const who = await client.query("SELECT current_user");
       assert.equal(who.rows[0].current_user, "ponte_app_login");
     } finally {
@@ -617,10 +704,19 @@ describe("application cannot escalate", { skip: !provisioned }, () => {
   test("a bare SET ROLE to the owner is equally denied", async () => {
     const client = await app.connect();
     try {
-      assert.equal(
-        await sqlstateOf(() => client.query("SET ROLE ponte_owner")),
-        "42501",
-      );
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
+      let roleState: string | undefined;
+      try {
+        await client.query("SET ROLE ponte_owner");
+      } catch (error) {
+        roleState = (error as { code?: string }).code;
+      }
+      assert.equal(roleState, "42501");
+      await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
     } finally {
       client.release();
     }

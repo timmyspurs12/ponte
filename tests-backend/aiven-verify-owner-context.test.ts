@@ -44,10 +44,12 @@ import { Pool } from "pg";
 import { safePool } from "./helpers/safe-pool";
 import {
   assertDisposableBootstrapTarget,
+  deriveDisposableDatabaseUrl,
   guardedBootstrapPool,
   guardedDerivedBootstrapPool,
   verifyDerivedDisposableDatabase,
   verifyDisposableBootstrapServer,
+  withPoolIdentityVerification,
 } from "./helpers/bootstrap-target";
 import {
   applyMigrations,
@@ -363,18 +365,27 @@ async function setupDatabase(prefix: string): Promise<{
     .query(`GRANT CONNECT ON DATABASE ${name} TO ${ADMIN_ROLE}`)
     .catch(() => {});
 
-  // Narrow exception (non-bootstrap role): this pool authenticates as the
-  // suite's ADMIN_ROLE — never the bootstrap role — so the derived
-  // bootstrap-role policy does not apply; the fresh database and its role
-  // grants were created over the verified derived bootstrap pool above.
-  const pool = safePool({
+  // The derived URL supplies the expected database/address; each physical
+  // admin connection is independently checked for the non-bootstrap role
+  // before it can serve a query. The bootstrap credentials in this verifier
+  // URL are not used to authenticate the admin pool.
+  const adminIdentityUrl = deriveDisposableDatabaseUrl(
+    bootstrapUrl,
+    name,
+    VERIFY_DERIVED_POLICY,
+  );
+  const pool = safePool(withPoolIdentityVerification({
     host: bootstrapParams!.host,
     port: bootstrapParams!.port,
     user: ADMIN_ROLE,
     database: name,
     password: bootstrapParams!.password,
     max: 2,
-  });
+  }, (query) => verifyDisposableBootstrapServer(
+    adminIdentityUrl,
+    query,
+    { expectedRole: ADMIN_ROLE },
+  )));
   return { name, adminPool, pool };
 }
 

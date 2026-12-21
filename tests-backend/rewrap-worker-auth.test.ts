@@ -37,6 +37,7 @@ import {
   assertDisposableBootstrapTarget,
   guardedBootstrapPool,
   verifyDisposableBootstrapServer,
+  withPoolIdentityVerification,
 } from "./helpers/bootstrap-target";
 import { applyMigrations } from "../scripts/migrate";
 import {
@@ -132,7 +133,7 @@ before(async () => {
   await verifyIsolatedServer(superuserPool);
   for (const [role, attrs] of fixtureSpecs) {
     const exists = await superuserPool
-      .query(`SELECT 1 FROM pg_roles WHERE rolname = '${role}'`)
+      .query("SELECT 1 FROM pg_roles WHERE rolname = $1", [role])
       .then((r) => (r.rowCount ?? 0) > 0)
       .catch(() => false);
     if (exists) {
@@ -197,12 +198,17 @@ describe("rewrap worker real password authentication", { skip: skipReason }, () 
       `postgres://${REWRAP_OPERATOR_ROLE}:${encodeURIComponent(ephemeralPassword)}@`,
     );
 
-    // Narrow exception (non-bootstrap role): `operatorUrl` rewrites ONLY
-    // the credential portion of the approved isolated URL to present
-    // `ponte_rewrap_operator` — never the bootstrap role — so the derived
-    // bootstrap-role policy does not apply; the database remains the
-    // approved isolated profile database verified in before().
-    operatorPool = safePool({ connectionString: operatorUrl, max: 2 });
+    // Verify every operator-pool physical connection against the isolated
+    // target before it can serve a query. The URL rewrite selects credentials;
+    // only this server-side hook establishes the actual role, database and
+    // isolated server address.
+    operatorPool = safePool(withPoolIdentityVerification(
+      { connectionString: operatorUrl, max: 2 },
+      (query) => verifyDisposableBootstrapServer(operatorUrl, query, {
+        expectedRole: REWRAP_WORKER_PRINCIPAL,
+        addressVariable: ISOLATED_CI_ADDRESS_VARIABLE,
+      }),
+    ));
 
     // (5) Verify the connection succeeds and reports the correct principal.
     const identityResult = await operatorPool.query(

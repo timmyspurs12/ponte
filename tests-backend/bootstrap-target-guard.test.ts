@@ -27,6 +27,7 @@ import assert from "node:assert/strict";
 import type { Pool, PoolConfig } from "pg";
 import { classifyAdminEndpoint } from "../scripts/admin-transport";
 import {
+  assertDisposableApplicationTarget,
   assertDisposableBootstrapTarget,
   assertDisposableServerIdentity,
   assertDisposableTestAdminTarget,
@@ -946,6 +947,30 @@ describe("disposable bootstrap target guard", () => {
   // (PONTE_TEST_ADMIN_DATABASE_URL) and the derived-disposable-database
   // policy for fresh databases created from the approved bootstrap URL.
   // -------------------------------------------------------------------------
+
+  test("application target: only the disposable app-login profiles are accepted", () => {
+    withProfileEnv(CI_ENV, () => {
+      assert.doesNotThrow(() =>
+        assertDisposableApplicationTarget(
+          "postgres://ponte_app_login@localhost:5432/ponte_test",
+        ),
+      );
+      assert.throws(
+        () =>
+          assertDisposableApplicationTarget(
+            "postgres://ponte@localhost:5432/ponte_test",
+          ),
+        UnapprovedBootstrapTargetError,
+      );
+    });
+    withProfileEnv(LOCAL_ENV, () => {
+      assert.doesNotThrow(() =>
+        assertDisposableApplicationTarget(
+          "postgres://ponte_app_login@localhost:54329/ponte",
+        ),
+      );
+    });
+  });
 
   test("test-admin target: the approved role is the explicit ponte_migrator literal", () => {
     assert.equal(TEST_ADMIN_ROLE, "ponte_migrator");

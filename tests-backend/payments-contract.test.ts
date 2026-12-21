@@ -11,9 +11,10 @@ import {
 } from "../src/server/repository";
 import { execute, ApiError, __testOnlyExecute } from "../src/server/service";
 import { fixtures } from "./helpers/fixtures";
-import { adminPool } from "./helpers/database-identities";
-import { testDatabaseIdentities } from "./helpers/database-identities";
+import { adminPool, testDatabaseIdentities } from "./helpers/database-identities";
 import {
+  assertDisposableApplicationTarget,
+  assertDisposableTestAdminTarget,
   verifyDisposableBootstrapServer,
   TEST_ADMIN_ROLE,
 } from "./helpers/bootstrap-target";
@@ -52,6 +53,7 @@ const business = process.env.PONTE_DEV_BUSINESS_ID!;
 const devUser = process.env.PONTE_DEV_USER_ID!;
 const FAKE_SECRET = "ponte-contract-webhook-secret-0123456789";
 const REGISTRY = "0x1111111111111111111111111111111111111111";
+const { appUrl, adminUrl } = testDatabaseIdentities();
 
 const originalEnv = {
   PONTE_PAYMENTS_MODE: process.env.PONTE_PAYMENTS_MODE,
@@ -2560,11 +2562,21 @@ test("an adjustment committed before route selection cannot be bypassed by concu
   useSandbox();
   const { invoice, charge } = await fundedCharge();
   const quote = await createQuote(invoice.id);
+  assertDisposableApplicationTarget(appUrl);
   const client = await pool.connect();
   try {
+    // Verify the checked-out physical connection before starting its
+    // transaction, then recheck that same client immediately before each
+    // lock, mutation, and commit below.
+    await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     // Mirror the webhook's own pattern: take the invoice lock, append the
     // adjustment, and only then let route selection proceed.
     await client.query("BEGIN");
+    await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     await client.query(
       "SELECT id FROM invoices WHERE business_id=$1 AND id=$2 FOR UPDATE",
       [business, invoice.id],
@@ -2572,10 +2584,16 @@ test("an adjustment committed before route selection cannot be bypassed by concu
     // The inbox claim must exist first: adjustments cite a real event of the
     // same provider (composite FK), exactly as the webhook flow does.
     const concurrencyEvent = `evt-${randomUUID()}`;
+    await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     await client.query(
       "INSERT INTO provider_webhook_events(provider,event_id,event_type,payload) VALUES('fake',$1,'charge.refunded',$2)",
       [concurrencyEvent, JSON.stringify({ eventId: concurrencyEvent })],
     );
+    await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     await client.query(
       "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','500',$5,$6)",
       [
@@ -2594,6 +2612,9 @@ test("an adjustment committed before route selection cannot be bypassed by concu
       routingBody(quote.id),
     );
     await new Promise((resolve) => setTimeout(resolve, 100));
+    await verifyDisposableBootstrapServer(appUrl, (sql) => client.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     await client.query("COMMIT");
     await assert.rejects(attempt, fails("FUNDS_UNAVAILABLE"));
   } finally {
@@ -3485,6 +3506,7 @@ test("provider payment id mismatch fails closed on webhook and Phase C paths (re
   const intentId = inFlight.rows[0].id as string;
   const providerId = `fake_${intentId}`;
   const winnerId = `fake_CONCURRENT_WINNER_${randomUUID()}`;
+  assertDisposableTestAdminTarget(adminUrl);
   const admin = adminPool();
   assert.ok(admin, "administrative identity required for the race simulation");
   const retried = (await __testOnlyExecute(
@@ -3507,14 +3529,39 @@ test("provider payment id mismatch fails closed on webhook and Phase C paths (re
           // duration of that transaction (same pattern as fixtures()).
           const winner = await admin.connect();
           try {
+            await verifyDisposableBootstrapServer(
+              adminUrl,
+              (sql) => winner.query(sql),
+              { expectedRole: TEST_ADMIN_ROLE },
+            );
             await winner.query("BEGIN");
+            await verifyDisposableBootstrapServer(
+              adminUrl,
+              (sql) => winner.query(sql),
+              { expectedRole: TEST_ADMIN_ROLE },
+            );
             await winner.query("SET LOCAL ROLE ponte_owner");
+            await verifyDisposableBootstrapServer(
+              adminUrl,
+              (sql) => winner.query(sql),
+              { expectedRole: "ponte_owner" },
+            );
             const updated = await winner.query(
               "UPDATE payment_intents SET provider_payment_id=$2 WHERE id=$1",
               [intentId, winnerId],
             );
             assert.equal(updated.rowCount, 1);
+            await verifyDisposableBootstrapServer(
+              adminUrl,
+              (sql) => winner.query(sql),
+              { expectedRole: "ponte_owner" },
+            );
             await winner.query("COMMIT");
+            await verifyDisposableBootstrapServer(
+              adminUrl,
+              (sql) => winner.query(sql),
+              { expectedRole: TEST_ADMIN_ROLE },
+            );
           } catch (error) {
             await winner.query("ROLLBACK").catch(() => {});
             throw error;
@@ -3554,24 +3601,44 @@ test("adjustment guard order follows the actual insert instant, not transaction 
   const ref = `ord_ref_${randomUUID()}`;
   const earlyObs = `recovery:${charge.id}:early`;
   const lateObs = `recovery:${charge.id}:late`;
-  const insertAdjustment = (client: PoolClient, observationId: string) =>
-    client.query(
-      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id,provider_observation_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','10',$5,NULL,$6)",
-      [randomUUID(), business, invoice.id, charge.id, ref, observationId],
-    );
 
+  assertDisposableApplicationTarget(appUrl);
   const first = await pool.connect();
   const second = await pool.connect();
   try {
+    await verifyDisposableBootstrapServer(appUrl, (sql) => first.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
+    await verifyDisposableBootstrapServer(appUrl, (sql) => second.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     // Transaction FIRST starts, sleeps, then inserts SECOND — with a
     // now() (transaction-start) default its created_at would predate the
     // later-started inserter and invert guard order.
     await first.query("BEGIN");
     await new Promise((resolve) => setTimeout(resolve, 60));
     await second.query("BEGIN");
-    await insertAdjustment(second, earlyObs);
+    await verifyDisposableBootstrapServer(appUrl, (sql) => second.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
+    await second.query(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id,provider_observation_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','10',$5,NULL,$6)",
+      [randomUUID(), business, invoice.id, charge.id, ref, earlyObs],
+    );
+    await verifyDisposableBootstrapServer(appUrl, (sql) => second.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     await second.query("COMMIT");
-    await insertAdjustment(first, lateObs);
+    await verifyDisposableBootstrapServer(appUrl, (sql) => first.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
+    await first.query(
+      "INSERT INTO payment_adjustments(id,business_id,invoice_id,intent_id,payment_id,provider,kind,status,amount_minor,provider_reference,provider_event_id,provider_observation_id) VALUES($1,$2,$3,$4,NULL,'fake','refund','completed','10',$5,NULL,$6)",
+      [randomUUID(), business, invoice.id, charge.id, ref, lateObs],
+    );
+    await verifyDisposableBootstrapServer(appUrl, (sql) => first.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     await first.query("COMMIT");
   } finally {
     first.release();

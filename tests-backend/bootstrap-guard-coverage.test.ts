@@ -76,6 +76,8 @@ const EXEMPT_POLICY_SUITE = "bootstrap-target-guard.test.ts";
  */
 const ROLE_CONSTANTS: Record<string, string> = {
   AIVEN_ADMIN_ROLE: "avnadmin",
+  APP_LOGIN_ROLE: "ponte_app_login",
+  TEST_ADMIN_ROLE: "ponte_migrator",
 };
 
 /**
@@ -134,17 +136,6 @@ const SCANNER_EXCEPTIONS: ExceptionEntry[] = [
       "from the gated bootstrap profile (exception comment at the site)",
   },
   {
-    file: "aiven-verify-owner-context.test.ts",
-    snippet:
-      "safePool({ host: bootstrapParams!.host, port: bootstrapParams!.port, " +
-      "user: ADMIN_ROLE, database: name, password: " +
-      "bootstrapParams!.password, max: 2, })",
-    reason:
-      "ADMIN_ROLE pool for owner-context fixtures — explicit non-bootstrap " +
-      "user; endpoint authority from the suite's gated bootstrap profile " +
-      "(exception comment at the site)",
-  },
-  {
     file: "migration-identity-preflight.test.ts",
     snippet:
       "safePool({ host: bootstrapParams!.host, port: bootstrapParams!.port, " +
@@ -154,24 +145,6 @@ const SCANNER_EXCEPTIONS: ExceptionEntry[] = [
       "roleName pool runs as the migration identity under test (explicit " +
       "`user`), never the bootstrap role; endpoint from the suite's gated " +
       "bootstrap profile (exception comment at the site)",
-  },
-  {
-    file: "phase2-owner-contexts.test.ts",
-    snippet:
-      "safePool({ host: bootstrapParams!.host, port: bootstrapParams!.port, " +
-      "user: ADMIN_ROLE, database: name, max: 2, })",
-    reason:
-      "ADMIN_POOL authenticates as the explicit ADMIN_ROLE for owner-" +
-      "context fixtures — never the bootstrap role; endpoint authority " +
-      "traced to the suite's bootstrap gate (exception comment at the site)",
-  },
-  {
-    file: "rewrap-worker-auth.test.ts",
-    snippet: "safePool({ connectionString: operatorUrl, max: 2 })",
-    reason:
-      "credential-only rewrite presenting ponte_rewrap_operator (explicit " +
-      "non-bootstrap role); the database remains the approved isolated " +
-      "profile database gated in before() (exception comment at the site)",
   },
   {
     file: "rewrap-worker-auth.test.ts",
@@ -204,6 +177,18 @@ function stripLineComments(src: string): string {
 function read(file: string): string {
   return readFileSync(join(TESTS_DIR, file), "utf8");
 }
+
+function readRepo(file: string): string {
+  return readFileSync(join(REPO_ROOT, file), "utf8");
+}
+
+const SCANNER_MODULE_SOURCES = {
+  "./helpers/bootstrap-target": read("helpers/bootstrap-target.ts"),
+  "./helpers/safe-pool": read("helpers/safe-pool.ts"),
+  "./helpers/database-identities": read("helpers/database-identities.ts"),
+  "../src/server/rewrap/worker": readRepo("src/server/rewrap/worker.ts"),
+  "../src/server/database-provisioning": readRepo("src/server/database-provisioning.ts"),
+};
 
 /**
  * Raw bootstrap constructions: `new Pool`/`new Client`/`safePool` wired
@@ -265,13 +250,14 @@ describe("bootstrap guard coverage inventory", () => {
     );
   });
 
-  test("the TypeScript compiler-API scanner reports no unexcepted findings in any live suite", () => {
-    const unmatched: string[] = [];
+  test("the TypeScript compiler-API scanner retains the unresolved SQL inventory", () => {
+    const unmatched: { file: string; line: number; kind: string; detail: string; snippet: string }[] = [];
     for (const file of scannerUniverse) {
       const findings = scanBootstrapCoverage(read(file), {
         file,
         exceptions: SCANNER_EXCEPTIONS,
         roleConstants: ROLE_CONSTANTS,
+        moduleSources: SCANNER_MODULE_SOURCES,
       });
       for (const finding of findings) {
         const excepted = SCANNER_EXCEPTIONS.some(
@@ -279,18 +265,90 @@ describe("bootstrap guard coverage inventory", () => {
             e.file === file && finding.snippet.includes(e.snippet),
         );
         if (!excepted) {
-          unmatched.push(
-            `${file}:${finding.line} [${finding.kind}] ${finding.detail}`,
-          );
+          unmatched.push({ file, line: finding.line, kind: finding.kind, detail: finding.detail, snippet: finding.snippet });
         }
       }
     }
-    assert.deepEqual(
-      unmatched,
-      [],
-      "the AST scanner found bootstrap-safety gaps outside the narrow " +
-        `exception table (${unmatched.join(" | ")})`,
+    const targetedFiles = new Set([
+      "aiven-phase1-provisioning.test.ts",
+      "dek-wrapping-revision.test.ts",
+      "evidence-outbox-audit-guard.test.ts",
+      "idempotency-upgrade-integration.test.ts",
+      "phase2-owner-contexts.test.ts",
+      "production-parity-inventory.test.ts",
+      "rewrap-worker-auth.test.ts",
+    ]);
+    const privilegeBoundaryFindings = unmatched.filter(
+      (finding) => finding.file === "privilege-boundary.test.ts" &&
+        finding.kind === "mutation-before-identity-verification",
     );
+    assert.deepEqual(
+      privilegeBoundaryFindings.map((finding) => finding.snippet).sort(),
+      [
+        'client.query("COMMIT")',
+        'client.query("SET LOCAL ROLE ponte_owner")',
+      ],
+      "only the explicitly deferred M32-M33 scanner-proof limitations remain in privilege-boundary.test.ts",
+    );
+    const unclassified = unmatched.filter(
+      (finding) => finding.kind === "unclassified-query-on-derived-connection",
+    );
+    const newTargetedSecurityFindings = unmatched.filter(
+      (finding) => targetedFiles.has(finding.file) &&
+        finding.kind !== "unclassified-query-on-derived-connection",
+    );
+    assert.deepEqual(
+      newTargetedSecurityFindings,
+      [],
+      "the 35 statically identified target sites must pass their operation-specific proof",
+    );
+    const deferred = unclassified.filter((finding) =>
+      (finding.file === "evidence-outbox-audit-guard.test.ts" &&
+        finding.snippet.includes("directInsertArgs()")) ||
+      (finding.file === "production-parity-inventory.test.ts" &&
+        finding.line === 383 && finding.snippet.includes("client.query(statement)")),
+    );
+    assert.deepEqual(
+      deferred.map(({ file, snippet }) => `${file}::${snippet.includes("directInsertArgs()") ? "generated-evidence-insert" : "file-fed-inventory"}`).sort(),
+      [
+        "evidence-outbox-audit-guard.test.ts::generated-evidence-insert",
+        "production-parity-inventory.test.ts::file-fed-inventory",
+      ],
+      "the generated evidence INSERT and file-fed inventory statement remain deferred",
+    );
+    assert.deepEqual(
+      unclassified.map(({ file, snippet }) =>
+        `${file}::${snippet.includes("directInsertArgs()") ? "generated-evidence-insert" : snippet.includes("client.query(statement)") ? "file-fed-inventory" : "unexpected"}`,
+      ).sort(),
+      [
+        "evidence-outbox-audit-guard.test.ts::generated-evidence-insert",
+        "production-parity-inventory.test.ts::file-fed-inventory",
+      ],
+      "only the two expressly deferred dynamic SQL sites remain unclassified",
+    );
+    // Broader operation recognition surfaced mutations outside the original
+    // Round 3A inventory. Round 3C1 removed M01, M03–M06 and M10–M12;
+    // Round 3C2 removed M13–M16; Round 3C3 removed ten payments findings;
+    // Round 3C4 removes ten privilege-boundary identity gaps while M32-M33
+    // remain explicitly inventoried as scanner-proof limitations. Keep every
+    // remaining finding count-pinned; recognition alone never makes SQL safe.
+    const broaderMutations = unmatched.filter(
+      (finding) => finding.kind === "mutation-before-identity-verification",
+    );
+    const mutationBreakdown = Object.fromEntries(
+      [...new Set(broaderMutations.map((finding) => finding.file))].sort().map((file) => [
+        file,
+        broaderMutations.filter((finding) => finding.file === file).length,
+      ]),
+    );
+    assert.equal(broaderMutations.length, 18, "retain the remaining broader unverified mutation findings");
+    assert.equal(unmatched.length, 20, "retain the full scoped plus broader operation inventory");
+    assert.deepEqual(mutationBreakdown, {
+      "anchor-confirmation-boundary.test.ts": 4,
+      "privilege-boundary.test.ts": 2,
+      "public-demo-bootstrap.test.ts": 1,
+      "routing-lock-provisioning.test.ts": 11,
+    }, "retain the broader mutation-finding inventory by suite");
   });
 
   test("every scanner exception is narrow, justified, and still matches a live finding", () => {
@@ -303,6 +361,7 @@ describe("bootstrap guard coverage inventory", () => {
       const all = scanBootstrapCoverage(read(file), {
         file,
         roleConstants: ROLE_CONSTANTS,
+        moduleSources: SCANNER_MODULE_SOURCES,
       });
       for (const finding of all) {
         for (const entry of SCANNER_EXCEPTIONS) {

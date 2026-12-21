@@ -52,15 +52,31 @@ import {
   type AnchorRow,
 } from "./helpers/anchor-fixtures";
 import { fixtureScopeAvailable, fixtures, fixturesRead } from "./helpers/fixtures";
+import {
+  assertDisposableApplicationTarget,
+  verifyDisposableBootstrapServer,
+  withPoolIdentityVerification,
+} from "./helpers/bootstrap-target";
 
 const provisioned =
   fixtureScopeAvailable() && process.env.PONTE_TEST_APP_IDENTITY === "1";
+const appUrl = process.env.DATABASE_URL;
 
 let app: Pool;
 
 before(() => {
   if (!provisioned) return;
-  app = safePool({ connectionString: process.env.DATABASE_URL, max: 2 });
+  assert.ok(appUrl, "DATABASE_URL is required for the application identity");
+  assertDisposableApplicationTarget(appUrl);
+  app = safePool(
+    withPoolIdentityVerification(
+      { connectionString: appUrl, user: "ponte_app_login", max: 2 },
+      (query) =>
+        verifyDisposableBootstrapServer(appUrl, query, {
+          expectedRole: "ponte_app_login",
+        }),
+    ),
+  );
 });
 
 after(async () => {
@@ -387,6 +403,10 @@ describe("anchor artifact clearance", { skip: !provisioned }, () => {
     // The application identity: same walls.
     const appClient = await app.connect();
     try {
+      assertDisposableApplicationTarget(appUrl);
+      await verifyDisposableBootstrapServer(appUrl, (sql) => appClient.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       await assert.rejects(
         () => appClient.query(`SELECT count(*) FROM anchor_artifact_clearance`),
         (error: unknown) => {
@@ -396,8 +416,13 @@ describe("anchor artifact clearance", { skip: !provisioned }, () => {
         "app approval-table SELECT must fail closed",
       );
       await assert.rejects(
-        () =>
-          appClient.query(
+        async () => {
+          await verifyDisposableBootstrapServer(
+            appUrl,
+            (sql) => appClient.query(sql),
+            { expectedRole: "ponte_app_login" },
+          );
+          return appClient.query(
             `SELECT ponte_clear_anchor_artifacts($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
             [
               row.outboxId,
@@ -411,7 +436,8 @@ describe("anchor artifact clearance", { skip: !provisioned }, () => {
               new Date(),
               "an application attempt to clear artifacts must be refused",
             ],
-          ),
+          );
+        },
         (error: unknown) => {
           assert.equal((error as { code?: string }).code, "42501");
           return true;

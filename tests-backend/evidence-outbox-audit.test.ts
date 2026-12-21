@@ -40,7 +40,12 @@ import {
   resetFixturesAdmin,
 } from "./helpers/admin-fixtures";
 import { adminPool, testDatabaseIdentities } from "./helpers/database-identities";
-import { assertDisposableTestAdminTarget } from "./helpers/bootstrap-target";
+import {
+  assertDisposableApplicationTarget,
+  assertDisposableTestAdminTarget,
+  verifyDisposableBootstrapServer,
+  withPoolIdentityVerification,
+} from "./helpers/bootstrap-target";
 import { safePool } from "./helpers/safe-pool";
 import { auditDigest } from "./helpers/audit-digest";
 
@@ -54,7 +59,16 @@ let app: Pool;
 before(() => {
   if (!provisioned) return;
   if (!appUrl) throw new Error("DATABASE_URL is required");
-  app = safePool({ connectionString: appUrl, max: 2 });
+  assertDisposableApplicationTarget(appUrl);
+  app = safePool(
+    withPoolIdentityVerification(
+      { connectionString: appUrl, user: "ponte_app_login", max: 2 },
+      (query) =>
+        verifyDisposableBootstrapServer(appUrl, query, {
+          expectedRole: "ponte_app_login",
+        }),
+    ),
+  );
 });
 
 after(async () => {
@@ -205,10 +219,20 @@ describe("evidence_outbox audit capture", { skip: !provisioned }, () => {
       // The scaffolding INSERT ran as the fixture owner; replace it with the
       // application's own two-column sealing INSERT.
       await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [row.outboxId]);
-      await app.query(
-        "INSERT INTO evidence_outbox(id, evidence_record_id) VALUES($1, $2)",
-        [row.outboxId, row.evidenceId],
-      );
+      const appInsertClient = await app.connect();
+      try {
+        await verifyDisposableBootstrapServer(
+          appUrl,
+          (sql) => appInsertClient.query(sql),
+          { expectedRole: "ponte_app_login" },
+        );
+        await appInsertClient.query(
+          "INSERT INTO evidence_outbox(id, evidence_record_id) VALUES($1, $2)",
+          [row.outboxId, row.evidenceId],
+        );
+      } finally {
+        appInsertClient.release();
+      }
       const rows = await auditRowsFor(row.outboxId);
       assertCaptured(rows, {
         operation: "INSERT",
@@ -445,14 +469,22 @@ describe("evidence_outbox audit capture", { skip: !provisioned }, () => {
     );
     assert.equal(
       await (async () => {
+        const appUpdateClient = await app.connect();
         try {
-          await app.query(
+          await verifyDisposableBootstrapServer(
+            appUrl,
+            (sql) => appUpdateClient.query(sql),
+            { expectedRole: "ponte_app_login" },
+          );
+          await appUpdateClient.query(
             "UPDATE evidence_outbox SET attempt_count = 99 WHERE id = $1",
             [row.outboxId],
           );
           return undefined;
         } catch (error) {
           return (error as { code?: string }).code;
+        } finally {
+          appUpdateClient.release();
         }
       })(),
       "42501",

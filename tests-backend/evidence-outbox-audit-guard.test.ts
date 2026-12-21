@@ -45,7 +45,7 @@ import {
 const provisioned =
   fixtureScopeAvailable() && process.env.PONTE_TEST_APP_IDENTITY === "1";
 
-const { appUrl, adminUrl } = testDatabaseIdentities();
+const { appUrl } = testDatabaseIdentities(), adminUrl = process.env.PONTE_TEST_ADMIN_DATABASE_URL;
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
 
 const AUDIT_COLS = `evidence_id, operation, session_user_name, current_user_name,
@@ -111,13 +111,20 @@ function requireAppUrl(): string {
 }
 
 async function withRole<T>(
-  role: string,
+  role: "ponte_owner" | "ponte_anchor_operator" | "ponte_anchor_transition" | "ponte_anchor_confirm" | "ponte_migrator",
   work: (db: Queryable) => Promise<T>,
 ): Promise<T> {
-  await assertDisposableTestAdminTarget(requireAdminUrl());
-  const client = new Client({ connectionString: requireAdminUrl() });
+  await assertDisposableTestAdminTarget(adminUrl!);
+  const client = new Client({ connectionString: adminUrl! });
   await client.connect();
   try {
+    // URL/profile approval is not server identity: verify role, database and
+    // server address on this exact client before beginning the role session.
+    await verifyDisposableBootstrapServer(
+      adminUrl!,
+      (sql) => client.query(sql),
+      { expectedRole: TEST_ADMIN_ROLE },
+    );
     await client.query("BEGIN");
     await client.query(`SET LOCAL ROLE ${role}`);
     const result = await work(client);
@@ -202,7 +209,7 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
         "ponte_owner",
         "ponte_anchor_transition",
         "ponte_anchor_confirm",
-      ]) {
+      ] as const) {
         await expectSqlState(
           () =>
             withRole(role, (db) =>
@@ -223,7 +230,7 @@ describe("evidence_outbox_audit depth-plus-identity guard", { skip: !provisioned
     await t.test(
       "untrusted identities are denied at the privilege layer",
       async () => {
-        for (const role of ["ponte_anchor_operator", "ponte_migrator"]) {
+        for (const role of ["ponte_anchor_operator", "ponte_migrator"] as const) {
           await expectSqlState(
             () =>
               withRole(role, (db) =>

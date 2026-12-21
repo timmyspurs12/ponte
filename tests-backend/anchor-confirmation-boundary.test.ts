@@ -41,10 +41,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import { safePool } from "./helpers/safe-pool";
 import {
+  assertDisposableApplicationTarget,
   assertDisposableBootstrapTarget,
   guardedBootstrapClient,
   guardedBootstrapPool,
   verifyDisposableBootstrapServer,
+  withPoolIdentityVerification,
 } from "./helpers/bootstrap-target";
 import { fixtures, fixturesRead, fixtureScopeAvailable } from "./helpers/fixtures";
 import { readRolePasswordVerifier } from "./helpers/principal-pool";
@@ -94,6 +96,7 @@ const CONFIRM_FN = `${PONTE_SCHEMA}.ponte_anchor_confirm(uuid, bytea, bytea, tim
 
 let bootstrap: Pool;
 let confirmer: Pool;
+let confirmerUrl: string;
 /** Verifies the bootstrap server's identity immediately before a mutation. */
 async function verifyBootstrap(): Promise<void> {
   await verifyDisposableBootstrapServer(bootstrapUrl, (sql) =>
@@ -421,14 +424,25 @@ before(async () => {
   await verifyBootstrap();
   await bootstrap.query(`ALTER ROLE ${ANCHOR_CONFIRMER_ROLE} PASSWORD '${password}'`);
   assert.ok(process.env.DATABASE_URL, "DATABASE_URL is required");
-  confirmer = safePool({
-    connectionString: connectionUrlAs(
-      process.env.DATABASE_URL,
-      ANCHOR_CONFIRMER_ROLE,
-      password,
+  assertDisposableApplicationTarget(process.env.DATABASE_URL);
+  confirmerUrl = connectionUrlAs(
+    process.env.DATABASE_URL,
+    ANCHOR_CONFIRMER_ROLE,
+    password,
+  );
+  confirmer = safePool(
+    withPoolIdentityVerification(
+      {
+        connectionString: confirmerUrl,
+        user: "ponte_anchor_confirmer",
+        max: 6,
+      },
+      (query) =>
+        verifyDisposableBootstrapServer(confirmerUrl, query, {
+          expectedRole: "ponte_anchor_confirmer",
+        }),
     ),
-    max: 6,
-  });
+  );
 });
 
 after(async () => {
@@ -669,35 +683,45 @@ describe(
     describe("confirmer table-access wall", () => {
       test("no direct UPDATE, INSERT, DELETE or TRUNCATE on lifecycle tables", async () => {
         const outboxId = randomUUID();
-        await assert.rejects(
-          confirmer.query(
-            "UPDATE evidence_outbox SET submission_state='confirmed' WHERE id=$1",
-            [outboxId],
-          ),
-          (error: { code?: string }) => error.code === "42501",
-        );
-        await assert.rejects(
-          confirmer.query(
-            "INSERT INTO evidence_outbox(id, evidence_record_id) VALUES($1, $2)",
-            [outboxId, randomUUID()],
-          ),
-          (error: { code?: string }) => error.code === "42501",
-        );
-        await assert.rejects(
-          confirmer.query("DELETE FROM evidence_outbox WHERE id=$1", [outboxId]),
-          (error: { code?: string }) => error.code === "42501",
-        );
-        await assert.rejects(
-          confirmer.query("TRUNCATE evidence_outbox"),
-          (error: { code?: string }) => error.code === "42501",
-        );
-        await assert.rejects(
-          confirmer.query(
-            "UPDATE route_decision_evidence SET sequence='2' WHERE id=$1",
-            [randomUUID()],
-          ),
-          (error: { code?: string }) => error.code === "42501",
-        );
+        const client = await confirmer.connect();
+        try {
+          await verifyDisposableBootstrapServer(
+            confirmerUrl,
+            (sql) => client.query(sql),
+            { expectedRole: "ponte_anchor_confirmer" },
+          );
+          await assert.rejects(
+            client.query(
+              "UPDATE evidence_outbox SET submission_state='confirmed' WHERE id=$1",
+              [outboxId],
+            ),
+            (error: { code?: string }) => error.code === "42501",
+          );
+          await assert.rejects(
+            client.query(
+              "INSERT INTO evidence_outbox(id, evidence_record_id) VALUES($1, $2)",
+              [outboxId, randomUUID()],
+            ),
+            (error: { code?: string }) => error.code === "42501",
+          );
+          await assert.rejects(
+            client.query("DELETE FROM evidence_outbox WHERE id=$1", [outboxId]),
+            (error: { code?: string }) => error.code === "42501",
+          );
+          await assert.rejects(
+            client.query("TRUNCATE evidence_outbox"),
+            (error: { code?: string }) => error.code === "42501",
+          );
+          await assert.rejects(
+            client.query(
+              "UPDATE route_decision_evidence SET sequence='2' WHERE id=$1",
+              [randomUUID()],
+            ),
+            (error: { code?: string }) => error.code === "42501",
+          );
+        } finally {
+          client.release();
+        }
       });
 
       test("no SELECT on any column — protected confirmation columns and plain columns alike", async () => {

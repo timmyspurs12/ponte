@@ -247,6 +247,23 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
   const originalUrl = process.env.DATABASE_URL;
   const runUpgrade = async () => {
     assert.ok(upgrade);
+    const queryUpgrade = async (sql: string, values: unknown[] = []) => {
+      const client = await upgrade!.connect();
+      try {
+        // Verify the disposable target on the exact client that executes
+        // each parameterized query; a pool-level probe cannot cover a later
+        // checkout or a different physical connection.
+        await verifyDerivedDisposableDatabase(
+          base,
+          name,
+          (identitySql) => client.query(identitySql),
+          policy,
+        );
+        return await client.query(sql, values as never[]);
+      } finally {
+        client.release();
+      }
+    };
     await provisionDatabasePhase1(upgrade, { allowScratchSchemaCreates: true });
     for (const file of await readdir("migrations"))
       if (/^0(?:0[1-9]|1[0-9]|20)_[a-z_]+\.sql$/.test(file))
@@ -257,15 +274,15 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
       user = process.env.PONTE_DEV_USER_ID!,
       invoice = randomUUID(),
       intent = randomUUID();
-    await upgrade.query(
+    await queryUpgrade(
       "INSERT INTO businesses(id,name) VALUES($1,'upgrade test')",
       [business],
     );
-    await upgrade.query("INSERT INTO users(id,email) VALUES($1,$2)", [
+    await queryUpgrade("INSERT INTO users(id,email) VALUES($1,$2)", [
       user,
       `${user}@example.invalid`,
     ]);
-    await upgrade.query(
+    await queryUpgrade(
       "INSERT INTO memberships(business_id,user_id,role,status) VALUES($1,$2,'admin','active')",
       [business, user],
     );
@@ -285,7 +302,7 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
       pathname: "/api/v1/invoices",
       text: JSON.stringify(legacyBody),
     });
-    await upgrade.query(
+    await queryUpgrade(
       "INSERT INTO idempotency(business_id,key,fingerprint,response) VALUES($1,$2,$3,$4)",
       [business, legacyKey, fp, JSON.stringify({ legacy: true })],
     );
@@ -302,12 +319,12 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
       description: "",
       status: "Pending payment",
     };
-    await upgrade.query(
+    await queryUpgrade(
       "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,100,'Pending payment',$4)",
       [invoice, business, invoiceData.reference, JSON.stringify(invoiceData)],
     );
     const intentKey = randomUUID();
-    await upgrade.query(
+    await queryUpgrade(
       "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key,planned_expires_at) VALUES($1,$2,$3,'fake',$4,100,'creating',$5,now())",
       [intent, business, invoice, `${business}:${invoice}`, intentKey],
     );
@@ -316,7 +333,7 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
     await provisionDatabasePhase2(upgrade, { allowScratchSchemaCreates: true });
     assert.deepEqual((await verifyMigrations(upgrade)).pending, []);
     assert.deepEqual((await applyMigrations(upgrade)).applied, []);
-    const old = await upgrade.query(
+    const old = await queryUpgrade(
       "SELECT actor_user_id,response FROM idempotency WHERE business_id=$1 AND key=$2",
       [business, legacyKey],
     );
@@ -324,7 +341,7 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
       actor_user_id: null,
       response: { legacy: true },
     });
-    const previous = await upgrade.query(
+    const previous = await queryUpgrade(
       "SELECT creation_actor_user_id,creation_request_fingerprint,status FROM payment_intents WHERE id=$1",
       [intent],
     );
@@ -335,14 +352,14 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
     });
     const check = (e: unknown) => (e as { code?: string }).code === "23514";
     await assert.rejects(
-      upgrade.query(
+      queryUpgrade(
         "INSERT INTO idempotency(business_id,key,fingerprint,response) VALUES($1,$2,$3,'{}')",
         [business, randomUUID(), "a".repeat(64)],
       ),
       check,
     );
     await assert.rejects(
-      upgrade.query(
+      queryUpgrade(
         "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status,idempotency_key) VALUES($1,$2,$3,'fake',$4,100,'creating',$5)",
         [
           randomUUID(),
@@ -354,12 +371,12 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
       ),
       check,
     );
-    await upgrade.query(
+    await queryUpgrade(
       "UPDATE payment_intents SET status='creation_unknown' WHERE id=$1",
       [intent],
     );
     await assert.rejects(
-      upgrade.query(
+      queryUpgrade(
         "UPDATE payment_intents SET creation_actor_user_id=$2 WHERE id=$1",
         [intent, user],
       ),
@@ -368,7 +385,7 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
     // Use a separate invoice for a system intent to respect the live-intent index.
     const systemInvoice = randomUUID();
     const systemReference = `SYS-${randomUUID()}`;
-    await upgrade.query(
+    await queryUpgrade(
       "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,100,'Pending payment',$4)",
       [
         systemInvoice,
@@ -381,7 +398,7 @@ test("021 upgrade preserves legacy rows and enforces new ownership", async (t) =
         }),
       ],
     );
-    await upgrade.query(
+    await queryUpgrade(
       "INSERT INTO payment_intents(id,business_id,invoice_id,provider,external_reference,amount_minor,status) VALUES($1,$2,$3,'fake',$4,100,'creating')",
       [randomUUID(), business, systemInvoice, `${business}:${systemInvoice}`],
     );

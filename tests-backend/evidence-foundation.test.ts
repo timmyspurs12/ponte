@@ -17,6 +17,12 @@ import {
   WRAPPED_DEK_FORMAT,
 } from "../src/server/evidence/kms";
 import { fixtures, fixturesRead } from "./helpers/fixtures";
+import {
+  assertDisposableApplicationTarget,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
+
+const appUrl = process.env.DATABASE_URL;
 
 function bytes(length: number, value: number) {
   return Buffer.alloc(length, value);
@@ -449,9 +455,13 @@ test(
   { timeout: 5000 },
   async () => {
     const context = await createContext();
+    assertDisposableApplicationTarget(appUrl);
     const locker = await pool.connect();
     let transactionOpen = false;
     try {
+      await verifyDisposableBootstrapServer(appUrl, (sql) => locker.query(sql), {
+        expectedRole: "ponte_app_login",
+      });
       await locker.query("BEGIN");
       transactionOpen = true;
       await locker.query(

@@ -50,10 +50,12 @@ import {
 } from "./helpers/anchor-fixtures";
 import { safePool } from "./helpers/safe-pool";
 import {
+  assertDisposableApplicationTarget,
   assertDisposableBootstrapTarget,
   guardedBootstrapClient,
   guardedBootstrapPool,
   verifyDisposableBootstrapServer,
+  withPoolIdentityVerification,
 } from "./helpers/bootstrap-target";
 
 const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
@@ -83,6 +85,18 @@ function operatorConnectionString(base: string, password: string): string {
   url.search = "";
   url.hash = "";
   return url.toString();
+}
+
+function verifiedOperatorPool(connectionString: string): ReturnType<typeof safePool> {
+  return safePool(
+    withPoolIdentityVerification(
+      { connectionString, user: "ponte_anchor_operator", max: 1 },
+      (query) =>
+        verifyDisposableBootstrapServer(connectionString, query, {
+          expectedRole: "ponte_anchor_operator",
+        }),
+    ),
+  );
 }
 
 /** An ephemeral wallet signer: no key material exists outside the process. */
@@ -202,6 +216,7 @@ describe("anchor operator — production client against the real database", { sk
       await admin.end();
     }
     assert.ok(process.env.DATABASE_URL, "DATABASE_URL is required");
+    assertDisposableApplicationTarget(process.env.DATABASE_URL);
     operatorUrl = operatorConnectionString(process.env.DATABASE_URL, password);
     client = createAnchorOperatorClient(operatorUrl);
     await client.assertIdentity();
@@ -234,25 +249,30 @@ describe("anchor operator — production client against the real database", { sk
 
   it("the operator cannot UPDATE or DELETE lifecycle tables directly (42501)", async () => {
     const row = await seedAnchorRow();
-    const pool = safePool({ connectionString: operatorUrl, max: 1 });
+    const pool = verifiedOperatorPool(operatorUrl);
+    const client = await pool.connect();
     try {
+      await verifyDisposableBootstrapServer(operatorUrl, (sql) => client.query(sql), {
+        expectedRole: "ponte_anchor_operator",
+      });
       await assert.rejects(
-        pool.query("UPDATE evidence_outbox SET attempt_count = 0 WHERE id = $1", [
+        client.query("UPDATE evidence_outbox SET attempt_count = 0 WHERE id = $1", [
           row.outboxId,
         ]),
         (error: { code?: string }) => error.code === "42501",
       );
       await assert.rejects(
-        pool.query("UPDATE route_decision_evidence SET sequence = 2 WHERE id = $1", [
+        client.query("UPDATE route_decision_evidence SET sequence = 2 WHERE id = $1", [
           row.evidenceId,
         ]),
         (error: { code?: string }) => error.code === "42501",
       );
       await assert.rejects(
-        pool.query("DELETE FROM evidence_outbox WHERE id = $1", [row.outboxId]),
+        client.query("DELETE FROM evidence_outbox WHERE id = $1", [row.outboxId]),
         (error: { code?: string }) => error.code === "42501",
       );
     } finally {
+      client.release();
       await pool.end();
       await fixtures("DELETE FROM evidence_outbox WHERE id = $1", [row.outboxId]);
     }

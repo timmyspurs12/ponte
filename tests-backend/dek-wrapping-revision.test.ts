@@ -1118,6 +1118,20 @@ describe("Phase 2D.2.3 dek wrapping revisions", { skip: !provisioned }, () => {
     const clientA = await activePool!.connect();
     const clientB = await activePool!.connect();
     try {
+      // Bind disposable-server identity to each exact checked-out client;
+      // pool-level provisioning checks do not identify these two sessions.
+      await verifyDerivedDisposableDatabase(
+        bootstrapUrl,
+        name,
+        (sql) => clientA.query(sql),
+        DEK_DERIVED_POLICY,
+      );
+      await verifyDerivedDisposableDatabase(
+        bootstrapUrl,
+        name,
+        (sql) => clientB.query(sql),
+        DEK_DERIVED_POLICY,
+      );
       // Promise.all (not allSettled): a rejection — including a 23505 unique
       // violation — propagates and fails the test rather than being caught.
       const [resultA, resultB] = await Promise.all([

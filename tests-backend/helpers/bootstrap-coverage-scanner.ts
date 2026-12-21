@@ -129,6 +129,24 @@ export type CoverageFinding = {
   snippet: string;
 };
 
+type SqlOperationKind =
+  | "supported-read"
+  | "insert"
+  | "update"
+  | "delete"
+  | "transaction-control"
+  | "role-session-control"
+  | "bounded-custom-guc"
+  | "effectful-named-function";
+
+type SqlOperation = {
+  kind: SqlOperationKind;
+  /** Recognition is separate from this operation's required identity proof. */
+  requiresIdentity: boolean;
+  /** Effectful forms also use the mutation-before-identity path. */
+  mutating: boolean;
+};
+
 const ORIGIN_KINDS: Record<string, "bootstrap" | "test-admin"> = {
   bootstrapUrl: "bootstrap",
   bootstrap: "bootstrap",
@@ -159,6 +177,7 @@ const GATED_CALLEES = new Set([
 
 const GATE_CALLS = new Set([
   "assertDisposableBootstrapTarget",
+  "assertDisposableApplicationTarget",
   "assertDisposableTestAdminTarget",
   "guardedBootstrapPool",
   "guardedBootstrapClient",
@@ -248,6 +267,8 @@ type Construction = {
    * known to differ from `ponte`.
    */
   provenRole?: string;
+  /** True only when the imported wrapper and call-site proof were verified. */
+  hooked?: boolean;
 };
 
 /** Collapse whitespace so exception snippets stay stable under reformatting. */
@@ -359,6 +380,8 @@ export function scanBootstrapCoverage(
      * `ponte` without trusting a scanner exception.
      */
     roleConstants?: Record<string, string>;
+    /** Source text for explicitly resolved relative imports used by proof-bearing wrappers. */
+    moduleSources?: Record<string, string>;
   } = {},
 ): CoverageFinding[] {
   const file = options.file ?? "<anonymous>";
@@ -375,6 +398,19 @@ export function scanBootstrapCoverage(
   host.fileExists = (name) => name === sourceName;
   host.readFile = (name) => name === sourceName ? source : undefined;
   const checker = ts.createProgram([sourceName], { noLib: true, noResolve: true }, host).getTypeChecker();
+  const moduleSourceFiles = new Map<string, ts.SourceFile>();
+  for (const [specifier, text] of Object.entries(options.moduleSources ?? {})) {
+    moduleSourceFiles.set(
+      specifier,
+      ts.createSourceFile(
+        specifier,
+        text,
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.TS,
+      ),
+    );
+  }
   // Accept merged symbols only when every declaration is a compatible
   // function-scoped var in the same function or module, optionally with
   // its single simple parameter. Other merges stay ambiguous.
@@ -728,6 +764,570 @@ export function scanBootstrapCoverage(
     return undefined;
   };
 
+  const importedAs = (
+    expr: ts.Expression,
+    moduleSpecifier: string,
+    exportedName: string,
+  ): boolean => {
+    if (!ts.isIdentifier(expr)) return false;
+    const symbol = checker.getSymbolAtLocation(expr);
+    const declarations = symbol?.declarations;
+    if (!declarations || declarations.length !== 1 ||
+        !ts.isImportSpecifier(declarations[0])) return false;
+    const specifier = declarations[0];
+    const importClause = specifier.parent.parent;
+    if (!ts.isImportClause(importClause)) return false;
+    const importDecl = importClause.parent;
+    if (!ts.isImportDeclaration(importDecl) ||
+        !ts.isStringLiteral(importDecl.moduleSpecifier)) return false;
+    const actualName = specifier.propertyName?.text ?? specifier.name.text;
+    return importDecl.moduleSpecifier.text === moduleSpecifier &&
+      actualName === exportedName;
+  };
+
+  /** Verifier calls count only through the imported helper binding. */
+  const isIdentityVerifierCall = (expr: ts.Expression): boolean =>
+    [...VERIFY_CALLS].some((name) =>
+      importedAs(expr, "./helpers/bootstrap-target", name),
+    );
+
+  const exportedFunction = (
+    moduleSpecifier: string,
+    name: string,
+  ): ts.FunctionDeclaration | undefined => {
+    const importedSource = moduleSourceFiles.get(moduleSpecifier);
+    if (!importedSource) return undefined;
+    return importedSource.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === name &&
+      (ts.canHaveModifiers(statement) &&
+       (ts.getModifiers(statement)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false)),
+    );
+  };
+
+  const stripWrapperExpr = (expr: ts.Expression): ts.Expression => {
+    while (
+      ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) ||
+      ts.isNonNullExpression(expr) || ts.isAwaitExpression(expr)
+    ) expr = expr.expression;
+    return expr;
+  };
+
+  const moduleExportedString = (
+    moduleSpecifier: string,
+    name: string,
+  ): string | undefined => {
+    const importedSource = moduleSourceFiles.get(moduleSpecifier);
+    if (!importedSource) return undefined;
+    for (const statement of importedSource.statements) {
+      if (!ts.isVariableStatement(statement) ||
+          !statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
+      for (const declaration of statement.declarationList.declarations) {
+        if (!ts.isIdentifier(declaration.name) || declaration.name.text !== name ||
+            !declaration.initializer) continue;
+        const init = stripWrapperExpr(declaration.initializer);
+        if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) return init.text;
+      }
+    }
+    return undefined;
+  };
+
+  const staticString = (expr: ts.Expression, depth = 0): string | undefined => {
+    if (depth > 4) return undefined;
+    const unwrapped = stripWrapperExpr(expr);
+    if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) return unwrapped.text;
+    if (!ts.isIdentifier(unwrapped)) return undefined;
+    const symbol = checker.getSymbolAtLocation(unwrapped);
+    const decl = symbol?.declarations?.length === 1 ? symbol.declarations[0] : undefined;
+    if (decl && ts.isImportSpecifier(decl)) {
+      const clause = decl.parent.parent;
+      if (!ts.isImportClause(clause) || !ts.isImportDeclaration(clause.parent) ||
+          !ts.isStringLiteral(clause.parent.moduleSpecifier)) return undefined;
+      const importDecl = clause.parent;
+      if (!ts.isStringLiteral(importDecl.moduleSpecifier)) return undefined;
+      const exported = decl.propertyName?.text ?? decl.name.text;
+      return moduleExportedString(importDecl.moduleSpecifier.text, exported);
+    }
+    if (decl && ts.isVariableDeclaration(decl) && decl.initializer &&
+        ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const)) {
+      return staticString(decl.initializer, depth + 1);
+    }
+    return constLiterals.get(unwrapped.text) ?? roleConstants[unwrapped.text];
+  };
+
+  const hasExportedPoolIdentityWrapper = (): boolean => {
+    const fn = exportedFunction("./helpers/bootstrap-target", "withPoolIdentityVerification");
+    if (!fn?.body || fn.parameters.length !== 2 ||
+        !ts.isIdentifier(fn.parameters[0].name) || fn.parameters[0].name.text !== "config" ||
+        !ts.isIdentifier(fn.parameters[1].name) || fn.parameters[1].name.text !== "verify" ||
+        fn.body.statements.length !== 1 || !ts.isReturnStatement(fn.body.statements[0]) ||
+        !fn.body.statements[0].expression ||
+        !ts.isObjectLiteralExpression(fn.body.statements[0].expression)) return false;
+    const properties = fn.body.statements[0].expression.properties;
+    if (properties.length !== 2 || !ts.isSpreadAssignment(properties[0]) ||
+        !ts.isIdentifier(properties[0].expression) || properties[0].expression.text !== "config" ||
+        !ts.isPropertyAssignment(properties[1]) || properties[1].name.getText() !== "onConnect" ||
+        !ts.isArrowFunction(properties[1].initializer)) return false;
+    const hook = properties[1].initializer;
+    if (!hook.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ||
+        hook.parameters.length !== 1 || !ts.isIdentifier(hook.parameters[0].name) ||
+        hook.parameters[0].name.text !== "client" || !ts.isBlock(hook.body) ||
+        hook.body.statements.length !== 1 ||
+        !ts.isExpressionStatement(hook.body.statements[0]) ||
+        !ts.isAwaitExpression(hook.body.statements[0].expression)) return false;
+    const awaited = hook.body.statements[0].expression.expression;
+    if (!ts.isCallExpression(awaited) || !ts.isIdentifier(awaited.expression) ||
+        awaited.expression.text !== "verify" || awaited.arguments.length !== 1 ||
+        !ts.isArrowFunction(awaited.arguments[0])) return false;
+    const queryFn = awaited.arguments[0];
+    if (queryFn.parameters.length !== 1 || !ts.isIdentifier(queryFn.parameters[0].name) ||
+        queryFn.parameters[0].name.text !== "sql") return false;
+    const queryBody = stripWrapperExpr(queryFn.body as ts.Expression);
+    return ts.isCallExpression(queryBody) &&
+      ts.isPropertyAccessExpression(queryBody.expression) &&
+      queryBody.expression.name.text === "query" &&
+      ts.isIdentifier(queryBody.expression.expression) &&
+      queryBody.expression.expression.text === "client" &&
+      queryBody.arguments.length === 1 && ts.isIdentifier(queryBody.arguments[0]) &&
+      queryBody.arguments[0].text === "sql";
+  };
+
+  const hasSafePoolConstructorImplementation = (): boolean => {
+    const fn = exportedFunction("./helpers/safe-pool", "safePool");
+    const safePoolModule = moduleSourceFiles.get("./helpers/safe-pool");
+    if (!fn?.body || !safePoolModule || fn.parameters.length !== 1 ||
+        !ts.isIdentifier(fn.parameters[0].name) || fn.body.statements.length !== 3) return false;
+    const poolImport = safePoolModule.statements.some((statement) =>
+      ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) &&
+      statement.moduleSpecifier.text === "pg" && statement.importClause?.namedBindings &&
+      ts.isNamedImports(statement.importClause.namedBindings) &&
+      statement.importClause.namedBindings.elements.some((item) =>
+        (item.propertyName?.text ?? item.name.text) === "Pool",
+      ),
+    );
+    if (!poolImport) return false;
+    const first = fn.body.statements[0];
+    const second = fn.body.statements[1];
+    const third = fn.body.statements[2];
+    if (!ts.isVariableStatement(first) || first.declarationList.declarations.length !== 1 ||
+        !ts.isIdentifier(first.declarationList.declarations[0].name) ||
+        first.declarationList.declarations[0].name.text !== "pool" ||
+        !first.declarationList.declarations[0].initializer ||
+        !ts.isNewExpression(first.declarationList.declarations[0].initializer) ||
+        calleeName(first.declarationList.declarations[0].initializer.expression) !== "Pool" ||
+        first.declarationList.declarations[0].initializer.arguments?.length !== 1 ||
+        !ts.isIdentifier(first.declarationList.declarations[0].initializer.arguments[0]) ||
+        first.declarationList.declarations[0].initializer.arguments[0].text !== fn.parameters[0].name.text ||
+        !ts.isExpressionStatement(second) || !ts.isCallExpression(second.expression) ||
+        !ts.isPropertyAccessExpression(second.expression.expression) ||
+        second.expression.expression.name.text !== "on" ||
+        !ts.isIdentifier(second.expression.expression.expression) ||
+        second.expression.expression.expression.text !== "pool" ||
+        !ts.isReturnStatement(third) || !third.expression || !ts.isIdentifier(third.expression) ||
+        third.expression.text !== "pool") return false;
+    return true;
+  };
+
+  const hasServerIdentityVerifierImplementation = (): boolean => {
+    const verifier = exportedFunction("./helpers/bootstrap-target", "verifyDisposableBootstrapServer");
+    const assertion = exportedFunction("./helpers/bootstrap-target", "assertDisposableServerIdentity");
+    const reader = exportedFunction("./helpers/bootstrap-target", "readServerIdentity");
+    const helperSource = moduleSourceFiles.get("./helpers/bootstrap-target");
+    if (!verifier?.body || !assertion?.body || !reader?.body || !helperSource ||
+        verifier.parameters.length < 3 || !ts.isIdentifier(verifier.parameters[0].name) ||
+        !ts.isIdentifier(verifier.parameters[1].name) || !ts.isIdentifier(verifier.parameters[2].name)) return false;
+    const urlName = verifier.parameters[0].name.text;
+    const queryName = verifier.parameters[1].name.text;
+    const optionsName = verifier.parameters[2].name.text;
+    let parsesExpectedDatabaseFromUrl = false;
+    let readsQuery = false;
+    let passesIdentityAndPolicy = false;
+    let addressComesFromPolicy = false;
+    let constructsUrlFromArgument = false;
+    const localNames = new Set<string>();
+    const scanVerifier = (node: ts.Node): void => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) localNames.add(node.name.text);
+      if (ts.isNewExpression(node) && calleeName(node.expression) === "URL" &&
+          node.arguments?.length === 1 && ts.isIdentifier(node.arguments[0]) &&
+          node.arguments[0].text === urlName) constructsUrlFromArgument = true;
+      if (ts.isCallExpression(node) && calleeName(node.expression) === "readServerIdentity" &&
+          node.arguments.length === 1 && ts.isIdentifier(node.arguments[0]) &&
+          node.arguments[0].text === queryName) readsQuery = true;
+      if (ts.isPropertyAccessExpression(node) && node.name.text === "pathname" &&
+          ts.isIdentifier(node.expression) && node.expression.text === "url") parsesExpectedDatabaseFromUrl = true;
+      if (ts.isCallExpression(node) && calleeName(node.expression) === "assertDisposableServerIdentity" &&
+          node.arguments.length === 3 && ts.isIdentifier(node.arguments[0]) &&
+          node.arguments[0].text === "identity" && ts.isIdentifier(node.arguments[1]) &&
+          node.arguments[1].text === "expectedDatabase" && ts.isObjectLiteralExpression(node.arguments[2])) {
+        let expectedRole = false;
+        let ciAddress: ts.Expression | undefined;
+        for (const prop of node.arguments[2].properties) {
+          if (!ts.isPropertyAssignment(prop)) continue;
+          const key = ts.isIdentifier(prop.name) ? prop.name.text : prop.name.getText();
+          if (key === "expectedRole" && ts.isPropertyAccessExpression(prop.initializer) &&
+              ts.isIdentifier(prop.initializer.expression) && prop.initializer.expression.text === optionsName &&
+              prop.initializer.name.text === "expectedRole") expectedRole = true;
+          if (key === "ciAddress") ciAddress = prop.initializer;
+        }
+        passesIdentityAndPolicy = expectedRole && Boolean(ciAddress);
+        if (ciAddress) {
+          let usesConfiguredAddress = false;
+          let usesEnvironment = false;
+          let usesDefaultAddress = false;
+          let usesCiGate = false;
+          const inspectPolicy = (part: ts.Node): void => {
+            if (ts.isPropertyAccessExpression(part) && part.name.text === "addressVariable" &&
+                ts.isIdentifier(part.expression) && part.expression.text === optionsName) usesConfiguredAddress = true;
+            if (ts.isPropertyAccessExpression(part) && part.name.text === "env" &&
+                ts.isIdentifier(part.expression) && part.expression.text === "process") usesEnvironment = true;
+            if (ts.isIdentifier(part) && part.text === "CI_POSTGRES_SERVER_ADDR_VARIABLE") usesDefaultAddress = true;
+            if (ts.isCallExpression(part) && calleeName(part.expression) === "ciTestEnvironmentActive") usesCiGate = true;
+            ts.forEachChild(part, inspectPolicy);
+          };
+          inspectPolicy(ciAddress);
+          addressComesFromPolicy = usesConfiguredAddress && usesEnvironment && usesDefaultAddress && usesCiGate;
+        }
+      }
+      ts.forEachChild(node, scanVerifier);
+    };
+    scanVerifier(verifier.body);
+
+    const readerQueryName = reader.parameters[0] && ts.isIdentifier(reader.parameters[0].name)
+      ? reader.parameters[0].name.text
+      : undefined;
+    let readerExecutesIdentitySql = false;
+    let readerReturnsAllFields = false;
+    const scanReader = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+          node.expression.text === readerQueryName && node.arguments.length === 1 &&
+          ts.isIdentifier(node.arguments[0]) && node.arguments[0].text === "IDENTITY_SQL") readerExecutesIdentitySql = true;
+      if (ts.isObjectLiteralExpression(node)) {
+        const keys = node.properties.flatMap((property) => {
+          if (ts.isPropertyAssignment(property)) return [ts.isIdentifier(property.name) ? property.name.text : property.name.getText()];
+          return [];
+        });
+        if (["role", "database", "addr"].every((key) => keys.includes(key))) readerReturnsAllFields = true;
+      }
+      ts.forEachChild(node, scanReader);
+    };
+    scanReader(reader.body);
+
+    let checksRole = false;
+    let checksDatabase = false;
+    let checksAddress = false;
+    let checksLoopback = false;
+    let checksAddressPolicy = false;
+    let validatesDiscoveredAddress = false;
+    const scanAssertion = (node: ts.Node): void => {
+      if (ts.isBinaryExpression(node)) {
+        const left = normalize(node.left.getText());
+        const right = normalize(node.right.getText());
+        if (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+            left === "identity.role" && right === "expectedRole") checksRole = true;
+        if (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+            left === "identity.database" && right === "expectedDatabase") checksDatabase = true;
+        if (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+            left === "addr" && right === "expected") checksAddress = true;
+        if (left === "policy.ciAddress" && right === "undefined") checksAddressPolicy = true;
+      }
+      if (ts.isCallExpression(node) && calleeName(node.expression) === "isLoopbackHostname") checksLoopback = true;
+      if (ts.isCallExpression(node) && calleeName(node.expression) === "isValidDiscoveredAddress") validatesDiscoveredAddress = true;
+      ts.forEachChild(node, scanAssertion);
+    };
+    scanAssertion(assertion.body);
+    const readerSql = helperSource.text;
+    return constructsUrlFromArgument && parsesExpectedDatabaseFromUrl && readsQuery &&
+      passesIdentityAndPolicy && addressComesFromPolicy && readerExecutesIdentitySql &&
+      readerReturnsAllFields && checksRole && checksDatabase && checksAddress &&
+      checksLoopback && checksAddressPolicy && validatesDiscoveredAddress &&
+      /current_user\s+AS\s+role/i.test(readerSql) &&
+      /current_database\(\)\s+AS\s+database/i.test(readerSql) &&
+      /inet_server_addr\(\)\s+AS\s+addr/i.test(readerSql) &&
+      localNames.has("expectedDatabase") && localNames.has("identity");
+  };
+
+  const hasImportedBinding = (
+    expr: ts.Expression,
+    moduleSpecifier: string,
+    exportedName: string,
+  ): boolean => importedAs(expr, moduleSpecifier, exportedName);
+
+  const sameBinding = (left: ts.Expression, right: ts.Expression): boolean => {
+    const a = stripWrapperExpr(left);
+    const b = stripWrapperExpr(right);
+    if (ts.isIdentifier(a) && ts.isIdentifier(b)) {
+      const sa = checker.getSymbolAtLocation(a);
+      const sb = checker.getSymbolAtLocation(b);
+      return Boolean(sa && sb && sa === sb);
+    }
+    return normalize(a.getText()) === normalize(b.getText());
+  };
+
+  const configProp = (object: ts.ObjectLiteralExpression, key: string): ts.Expression | undefined => {
+    for (const property of object.properties) {
+      if (ts.isPropertyAssignment(property) &&
+          (ts.isIdentifier(property.name) ? property.name.text : property.name.getText()) === key) {
+        return property.initializer;
+      }
+      if (ts.isShorthandPropertyAssignment(property) && property.name.text === key) return property.name;
+    }
+    return undefined;
+  };
+
+  const verifyUrlMatchesConfig = (
+    url: ts.Expression,
+    config: ts.ObjectLiteralExpression,
+  ): boolean => {
+    const connectionString = configProp(config, "connectionString");
+    if (connectionString) {
+      if (!sameBinding(url, connectionString)) return false;
+      const trackedUrl = trackExpr(connectionString);
+      if (!trackedUrl) return false;
+      const base = stripWrapperExpr(connectionString);
+      if (trackedUrl.derived) {
+        if (!ts.isIdentifier(base)) return false;
+        const symbol = checker.getSymbolAtLocation(base);
+        const decl = symbol?.declarations?.length === 1 &&
+          ts.isVariableDeclaration(symbol.declarations[0])
+          ? symbol.declarations[0]
+          : undefined;
+        if (!decl?.initializer || !ts.isCallExpression(stripWrapperExpr(decl.initializer))) return false;
+        const rewrite = stripWrapperExpr(decl.initializer) as ts.CallExpression;
+        if (!ts.isPropertyAccessExpression(rewrite.expression) ||
+            rewrite.expression.name.text !== "replace" || rewrite.arguments.length !== 2 ||
+            !ts.isRegularExpressionLiteral(rewrite.arguments[0]) ||
+            rewrite.arguments[0].text !== "/^postgres:\\\/\\\/[^@]+@/" ||
+            !ts.isTemplateExpression(rewrite.arguments[1]) ||
+            !rewrite.arguments[1].head.text.startsWith("postgres://") ||
+            rewrite.arguments[1].templateSpans.at(-1)?.literal.text !== "@" ||
+            !ts.isIdentifier(stripWrapperExpr(rewrite.expression.expression)) ||
+            !trackExpr(stripWrapperExpr(rewrite.expression.expression) as ts.Expression)) return false;
+      }
+      return true;
+    }
+
+    const database = configProp(config, "database");
+    const host = configProp(config, "host");
+    const port = configProp(config, "port");
+    const urlExpr = stripWrapperExpr(url);
+    if (!database || !host || !port || !ts.isIdentifier(urlExpr)) return false;
+    const urlSymbol = checker.getSymbolAtLocation(urlExpr);
+    const urlDecl = urlSymbol?.declarations?.find(ts.isVariableDeclaration);
+    if (!urlDecl?.initializer || !ts.isCallExpression(stripWrapperExpr(urlDecl.initializer))) return false;
+    const derive = stripWrapperExpr(urlDecl.initializer) as ts.CallExpression;
+    if (!hasImportedBinding(derive.expression, "./helpers/bootstrap-target", "deriveDisposableDatabaseUrl") ||
+        derive.arguments.length < 3 || !sameBinding(derive.arguments[1], database)) return false;
+    const hostExpr = stripWrapperExpr(host);
+    const portExpr = stripWrapperExpr(port);
+    if (!ts.isPropertyAccessExpression(hostExpr) || hostExpr.name.text !== "host" ||
+        !ts.isPropertyAccessExpression(portExpr) || portExpr.name.text !== "port" ||
+        !sameBinding(hostExpr.expression, portExpr.expression)) return false;
+    const params = stripWrapperExpr(hostExpr.expression);
+    if (!ts.isIdentifier(params)) return false;
+    const paramsSymbol = checker.getSymbolAtLocation(params);
+    const paramsDecl = paramsSymbol?.declarations?.find(ts.isVariableDeclaration);
+    if (!paramsDecl?.initializer) return false;
+    let parsesBase = false;
+    const findParse = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && calleeName(node.expression) === "parsePgUrl" &&
+          node.arguments.length === 1 && sameBinding(node.arguments[0], derive.arguments[0])) parsesBase = true;
+      ts.forEachChild(node, findParse);
+    };
+    findParse(paramsDecl.initializer);
+    return parsesBase;
+  };
+
+  const wrapperCallbackProof = (
+    wrapper: ts.CallExpression,
+    config: ts.ObjectLiteralExpression,
+  ): { role: string; url: ts.Expression; address: string | undefined } | undefined => {
+    if (!hasImportedBinding(wrapper.expression, "./helpers/bootstrap-target", "withPoolIdentityVerification") ||
+        !hasExportedPoolIdentityWrapper() || !hasSafePoolConstructorImplementation() ||
+        !hasServerIdentityVerifierImplementation() || wrapper.arguments.length !== 2 ||
+        !ts.isObjectLiteralExpression(wrapper.arguments[0]) ||
+        wrapper.arguments[0] !== config || !ts.isArrowFunction(wrapper.arguments[1])) return undefined;
+    const callback = wrapper.arguments[1];
+    if (callback.parameters.length !== 1 || !ts.isIdentifier(callback.parameters[0].name)) return undefined;
+    const body = stripWrapperExpr(callback.body as ts.Expression);
+    if (!ts.isCallExpression(body) ||
+        !hasImportedBinding(body.expression, "./helpers/bootstrap-target", "verifyDisposableBootstrapServer") ||
+        body.arguments.length < 2 || !ts.isIdentifier(body.arguments[1]) ||
+        body.arguments[1].text !== callback.parameters[0].name.text ||
+        !sameBinding(body.arguments[1], callback.parameters[0].name as ts.Identifier)) return undefined;
+    const url = body.arguments[0];
+    if (!verifyUrlMatchesConfig(url, config)) return undefined;
+    const optionsArg = body.arguments[2];
+    if (!optionsArg || !ts.isObjectLiteralExpression(optionsArg)) return undefined;
+    const expectedRoleExpr = configProp(optionsArg, "expectedRole");
+    if (!expectedRoleExpr) return undefined;
+    const role = staticString(expectedRoleExpr);
+    if (!role || role === "ponte") return undefined;
+    const configRole = configProp(config, "user");
+    if (configRole) {
+      const configuredRole = staticString(configRole);
+      if (!configuredRole || configuredRole !== role) return undefined;
+    }
+    const addressExpr = configProp(optionsArg, "addressVariable");
+    const address = addressExpr ? staticString(addressExpr) : undefined;
+    if (addressExpr && !address) return undefined;
+    if (address && !/^PONTE_CI_[A-Z0-9_]+$/.test(address)) return undefined;
+    let isolatedTarget = false;
+    const urlRoot = stripWrapperExpr(url);
+    const urlSymbol = ts.isIdentifier(urlRoot) ? checker.getSymbolAtLocation(urlRoot) : undefined;
+    const urlDeclaration = urlSymbol?.declarations?.length === 1 &&
+      ts.isVariableDeclaration(urlSymbol.declarations[0])
+      ? urlSymbol.declarations[0]
+      : undefined;
+    const inspectIsolatedOrigin = (root: ts.Node): void => {
+      const inspect = (node: ts.Node): void => {
+        if (ts.isIdentifier(node) && node.text === "isolatedUrl" &&
+            trackExpr(node)?.kind === "bootstrap") isolatedTarget = true;
+        ts.forEachChild(node, inspect);
+      };
+      inspect(root);
+    };
+    inspectIsolatedOrigin(urlDeclaration?.initializer ?? url);
+    if (isolatedTarget && address !== "PONTE_CI_ISOLATED_POSTGRES_SERVER_ADDR") return undefined;
+    if (!isolatedTarget && address && address !== "PONTE_CI_POSTGRES_SERVER_ADDR") return undefined;
+    return { role, url, address };
+  };
+
+  const directPoolBinding = (call: ts.CallExpression): { id: ts.Identifier; symbol: ts.Symbol } | undefined => {
+    const parent = call.parent;
+    let id: ts.Identifier | undefined;
+    if (ts.isVariableDeclaration(parent) && parent.initializer === call && ts.isIdentifier(parent.name)) {
+      id = parent.name;
+    } else if (ts.isBinaryExpression(parent) && parent.right === call &&
+               parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(parent.left)) {
+      id = parent.left;
+    }
+    if (!id) return undefined;
+    const symbol = checker.getSymbolAtLocation(id);
+    return symbol ? { id, symbol } : undefined;
+  };
+
+  const isSafePoolIdentityConsumer = (call: ts.CallExpression): boolean => {
+    if (!importedAs(call.expression, "../src/server/rewrap/worker", "assertRewrapWorkerIdentity") ||
+        call.arguments.length !== 1) return false;
+    const fn = exportedFunction("../src/server/rewrap/worker", "assertRewrapWorkerIdentity");
+    if (!fn?.body || fn.parameters.length !== 1 || !ts.isIdentifier(fn.parameters[0].name) ||
+        fn.parameters[0].name.text !== "client" || fn.body.statements.length !== 2 ||
+        !ts.isVariableStatement(fn.body.statements[0]) ||
+        fn.body.statements[0].declarationList.declarations.length !== 1 ||
+        !ts.isIdentifier(fn.body.statements[0].declarationList.declarations[0].name) ||
+        fn.body.statements[0].declarationList.declarations[0].name.text !== "result" ||
+        !fn.body.statements[0].declarationList.declarations[0].initializer ||
+        !ts.isIfStatement(fn.body.statements[1])) return false;
+    const query = stripWrapperExpr(fn.body.statements[0].declarationList.declarations[0].initializer!);
+    if (!ts.isCallExpression(query) || !ts.isPropertyAccessExpression(query.expression) ||
+        query.expression.name.text !== "query" || !ts.isIdentifier(query.expression.expression) ||
+        query.expression.expression.text !== "client" || query.arguments.length !== 1 ||
+        !ts.isStringLiteral(query.arguments[0]) ||
+        !/SELECT\s+current_user\s+AS\s+principal/i.test(query.arguments[0].text)) return false;
+    let queryOnly = true;
+    const inspect = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && node !== query &&
+          !(ts.isNewExpression(node.expression) && calleeName(node.expression) === "RewrapWorkerError")) queryOnly = false;
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) queryOnly = false;
+      ts.forEachChild(node, inspect);
+    };
+    inspect(fn.body);
+    return queryOnly;
+  };
+
+  const hasNoPoolHookOverride = (call: ts.CallExpression): boolean => {
+    const binding = directPoolBinding(call);
+    if (!binding) return false;
+    let safe = true;
+    const poolAliases = new Set<ts.Symbol>([binding.symbol]);
+    const optionsAliases = new Set<ts.Symbol>();
+    const rootAndPath = (expr: ts.Expression): { root: ts.Symbol; path: string[] } | undefined => {
+      const path: string[] = [];
+      let current = stripWrapperExpr(expr);
+      while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current)) {
+        path.unshift(ts.isPropertyAccessExpression(current)
+          ? current.name.text
+          : current.argumentExpression && (ts.isStringLiteral(current.argumentExpression) || ts.isNumericLiteral(current.argumentExpression))
+            ? current.argumentExpression.text
+            : "*");
+        current = current.expression;
+      }
+      if (!ts.isIdentifier(current)) return undefined;
+      const root = checker.getSymbolAtLocation(current);
+      return root ? { root, path } : undefined;
+    };
+    // Track direct aliases and aliases of the options object before checking
+    // writes, so a same-file local cannot mutate the hook through a new name.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const collectAliases = (node: ts.Node): void => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          const target = checker.getSymbolAtLocation(node.name);
+          const source = rootAndPath(node.initializer);
+          if (target && source && poolAliases.has(source.root) && source.path.length === 0 &&
+              !poolAliases.has(target)) {
+            poolAliases.add(target);
+            changed = true;
+          }
+          if (target && source && poolAliases.has(source.root) && source.path[0] === "options" &&
+              !optionsAliases.has(target)) {
+            optionsAliases.add(target);
+            changed = true;
+          }
+          if (target && source && optionsAliases.has(source.root) && !optionsAliases.has(target)) {
+            optionsAliases.add(target);
+            changed = true;
+          }
+        }
+        ts.forEachChild(node, collectAliases);
+      };
+      collectAliases(sf);
+    }
+    const visit = (node: ts.Node): void => {
+      if (!safe) return;
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          node.getStart(sf) > call.getStart(sf) && ts.isIdentifier(node.left)) {
+        const target = checker.getSymbolAtLocation(node.left);
+        if (target === binding.symbol || (target && poolAliases.has(target)) ||
+            (target && optionsAliases.has(target))) safe = false;
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const target = rootAndPath(node.left);
+        if (target && (poolAliases.has(target.root) || optionsAliases.has(target.root)) &&
+            (target.path[0] === "options" || target.path[0] === "onConnect")) safe = false;
+      }
+      if (ts.isCallExpression(node)) {
+        const isObjectMutation = ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.expression.getText() === "Object" &&
+          ["assign", "defineProperty", "defineProperties"].includes(node.expression.name.text);
+        if (isObjectMutation && node.arguments.some((arg) => {
+          const source = rootAndPath(arg);
+          return source && (poolAliases.has(source.root) || optionsAliases.has(source.root));
+        })) safe = false;
+        if (node.arguments.some((arg) => {
+          const source = rootAndPath(arg);
+          return source && source.path.length === 0 && poolAliases.has(source.root);
+        }) && !isSafePoolIdentityConsumer(node)) safe = false;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return safe;
+  };
+
+  const verifiedWrapperForPool = (
+    call: ts.CallExpression,
+  ): { config: ts.ObjectLiteralExpression; role: string } | undefined => {
+    if (calleeName(call.expression) !== "safePool" ||
+        !hasImportedBinding(call.expression, "./helpers/safe-pool", "safePool") ||
+        !hasSafePoolConstructorImplementation() || call.arguments.length !== 1 ||
+        !ts.isCallExpression(call.arguments[0]) || !hasNoPoolHookOverride(call)) return undefined;
+    const wrapper = call.arguments[0];
+    if (!ts.isObjectLiteralExpression(wrapper.arguments[0])) return undefined;
+    const proof = wrapperCallbackProof(wrapper, wrapper.arguments[0]);
+    return proof ? { config: wrapper.arguments[0], role: proof.role } : undefined;
+  };
+
   /** True when a proven non-`ponte` role can be established for `expr`. */
   const provenNonBootstrapRole = (expr: ts.Expression): string | undefined => {
     const lit = literalValue(expr);
@@ -1043,6 +1643,308 @@ export function scanBootstrapCoverage(
     ts.forEachChild(node, collectEvalEscapes);
   };
   collectEvalEscapes(sf);
+
+  // A function body is not an execution site merely because it contains a
+  // possible eval call. Resolve the function's lexical binding and require
+  // some reference to that same binding outside its own body before treating
+  // the body as potentially executable. This deliberately remains
+  // conservative for aliases, calls in any control-flow branch/loop, helper
+  // arguments, property/object escapes, and reassigned bindings: those all
+  // create binding-resolved references. An unreferenced declaration (or
+  // function-valued local) is inert, and a same-spelled shadow is irrelevant.
+  const callableBinding = (fn: ts.FunctionLikeDeclaration): ts.Symbol | undefined => {
+    if (ts.isFunctionDeclaration(fn) && fn.name) {
+      return checker.getSymbolAtLocation(fn.name);
+    }
+    if (ts.isMethodDeclaration(fn) || ts.isGetAccessorDeclaration(fn) ||
+        ts.isSetAccessorDeclaration(fn)) {
+      return checker.getSymbolAtLocation(fn.name);
+    }
+    let expression: ts.Node = fn;
+    while (expression.parent && (
+      ts.isParenthesizedExpression(expression.parent) ||
+      ts.isAsExpression(expression.parent) ||
+      ts.isNonNullExpression(expression.parent) ||
+      ts.isTypeAssertionExpression(expression.parent)
+    )) expression = expression.parent;
+    const parent = expression.parent;
+    if (ts.isVariableDeclaration(parent) && parent.initializer === expression &&
+        ts.isIdentifier(parent.name)) {
+      return checker.getSymbolAtLocation(parent.name);
+    }
+    if (ts.isBinaryExpression(parent) && parent.right === expression &&
+        parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(parent.left)) {
+      return checker.getSymbolAtLocation(parent.left);
+    }
+    if (ts.isPropertyAssignment(parent) && parent.initializer === expression) {
+      return checker.getSymbolAtLocation(parent.name);
+    }
+    if (ts.isPropertyDeclaration(parent) && parent.initializer === expression) {
+      return checker.getSymbolAtLocation(parent.name);
+    }
+    return undefined;
+  };
+  const hasExportModifier = (node: ts.Node): boolean =>
+    ts.canHaveModifiers(node) && Boolean(ts.getModifiers(node)?.some(
+      (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword ||
+        modifier.kind === ts.SyntaxKind.DefaultKeyword,
+    ));
+  const isExportedBinding = (binding: ts.Symbol): boolean => {
+    for (const declaration of binding.declarations ?? []) {
+      let owner: ts.Node = declaration;
+      while (ts.isBindingElement(owner) || ts.isObjectBindingPattern(owner) ||
+             ts.isArrayBindingPattern(owner) || ts.isVariableDeclaration(owner) ||
+             ts.isVariableDeclarationList(owner)) {
+        owner = owner.parent;
+      }
+      if (hasExportModifier(owner)) return true;
+    }
+    let exported = false;
+    const visitExports = (node: ts.Node): void => {
+      if (exported) return;
+      if (ts.isExportSpecifier(node)) {
+        const symbol = checker.getSymbolAtLocation(node.propertyName ?? node.name);
+        if (symbol === binding ||
+            (symbol && (symbol.flags & ts.SymbolFlags.Alias) !== 0 &&
+             checker.getAliasedSymbol(symbol) === binding)) {
+          exported = true;
+          return;
+        }
+      } else if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression) &&
+                 checker.getSymbolAtLocation(node.expression) === binding) {
+        exported = true;
+        return;
+      }
+      ts.forEachChild(node, visitExports);
+    };
+    visitExports(sf);
+    return exported;
+  };
+  const unwrapExpression = (node: ts.Node): ts.Node => {
+    let expression = node;
+    while (expression.parent && (
+      ts.isParenthesizedExpression(expression.parent) ||
+      ts.isAsExpression(expression.parent) ||
+      ts.isNonNullExpression(expression.parent) ||
+      ts.isTypeAssertionExpression(expression.parent)
+    )) expression = expression.parent;
+    return expression;
+  };
+  const expressionIsExported = (node: ts.Expression): boolean => {
+    const expression = unwrapExpression(node);
+    const parent = expression.parent;
+    if (ts.isExportAssignment(parent) && parent.expression === expression) return true;
+    if (ts.isVariableDeclaration(parent) && parent.initializer === expression &&
+        ts.isIdentifier(parent.name)) {
+      const binding = checker.getSymbolAtLocation(parent.name);
+      if (binding && isExportedBinding(binding)) return true;
+    }
+    if (ts.isPropertyAssignment(parent) && parent.initializer === expression &&
+        ts.isObjectLiteralExpression(parent.parent)) {
+      return expressionIsExported(parent.parent);
+    }
+    return false;
+  };
+  const classIsExported = (node: ts.ClassDeclaration | ts.ClassExpression): boolean => {
+    if (hasExportModifier(node)) return true;
+    if (ts.isClassDeclaration(node) && node.name) {
+      const binding = checker.getSymbolAtLocation(node.name);
+      if (binding && isExportedBinding(binding)) return true;
+    }
+    return ts.isClassExpression(node) && expressionIsExported(node);
+  };
+  const activationSitesForBinding = (
+    binding: ts.Symbol,
+    seenBindings = new Set<ts.Symbol>(),
+  ): ts.Node[] => {
+    if (seenBindings.has(binding)) return [];
+    const nextBindings = new Set(seenBindings);
+    nextBindings.add(binding);
+    const sites: ts.Node[] = [];
+    const visit = (node: ts.Node): void => {
+      if (ts.isIdentifier(node) && checker.getSymbolAtLocation(node) === binding) {
+        const parent = node.parent;
+        if ((ts.isVariableDeclaration(parent) && parent.name === node) ||
+            (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+            ((ts.isMethodDeclaration(parent) || ts.isGetAccessorDeclaration(parent) ||
+              ts.isSetAccessorDeclaration(parent) || ts.isPropertyAssignment(parent) ||
+              ts.isPropertyDeclaration(parent)) && parent.name === node) ||
+            (ts.isParameter(parent) && parent.name === node)) return;
+        // Rebinding alone does not execute the function. Calls using the
+        // resulting ambiguous binding are still found below and remain
+        // conservative.
+        if (ts.isBinaryExpression(parent) && parent.left === node &&
+            parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) return;
+
+        let reference: ts.Node = node;
+        if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) {
+          reference = node.parent;
+        }
+        while (reference.parent && (
+          ts.isParenthesizedExpression(reference.parent) ||
+          ts.isAsExpression(reference.parent) ||
+          ts.isNonNullExpression(reference.parent) ||
+          ts.isTypeAssertionExpression(reference.parent)
+        )) reference = reference.parent;
+
+        // Direct, optional, and .call/.apply invocations are execution sites.
+        const directCall = reference.parent;
+        if (ts.isCallExpression(directCall) && directCall.expression === reference) {
+          sites.push(directCall);
+          return;
+        }
+        if (ts.isPropertyAccessExpression(directCall) &&
+            (directCall.name.text === "call" || directCall.name.text === "apply") &&
+            ts.isCallExpression(directCall.parent) &&
+            directCall.parent.expression === directCall) {
+          sites.push(directCall.parent);
+          return;
+        }
+
+        // Passing/storing/returning the value is an escape, and may invoke it
+        // synchronously or later. Keep the escape site fail-closed.
+        let ancestor: ts.Node = reference;
+        while (ancestor.parent && !ts.isStatement(ancestor.parent) &&
+               !ts.isFunctionLike(ancestor.parent)) {
+          const owner = ancestor.parent;
+          if ((ts.isCallExpression(owner) || ts.isNewExpression(owner)) &&
+              (owner.arguments ?? []).some((arg) => within(reference, arg))) {
+            sites.push(owner);
+            return;
+          }
+          if ((ts.isPropertyAssignment(owner) && within(reference, owner.initializer)) ||
+              (ts.isShorthandPropertyAssignment(owner) && owner.name === reference) ||
+              (ts.isArrayLiteralExpression(owner) && within(reference, owner)) ||
+              (ts.isReturnStatement(owner) && owner.expression && within(reference, owner.expression))) {
+            sites.push(owner);
+            return;
+          }
+          ancestor = owner;
+        }
+
+        // A simple local alias is not an execution by itself. Follow its
+        // binding so only a later call or escape of that alias activates the
+        // original function. Conditional initializer branches are included.
+        let container: ts.Node = reference;
+        while (container.parent && (
+          ts.isParenthesizedExpression(container.parent) ||
+          ts.isAsExpression(container.parent) ||
+          ts.isNonNullExpression(container.parent) ||
+          ts.isTypeAssertionExpression(container.parent) ||
+          ts.isConditionalExpression(container.parent) ||
+          (ts.isBinaryExpression(container.parent) &&
+           [ts.SyntaxKind.CommaToken, ts.SyntaxKind.BarBarToken,
+            ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.QuestionQuestionToken]
+             .includes(container.parent.operatorToken.kind))
+        )) container = container.parent;
+        const aliasParent = container.parent;
+        let alias: ts.Symbol | undefined;
+        if (ts.isVariableDeclaration(aliasParent) && aliasParent.initializer === container &&
+            ts.isIdentifier(aliasParent.name)) {
+          alias = checker.getSymbolAtLocation(aliasParent.name);
+        } else if (ts.isBinaryExpression(aliasParent) && aliasParent.right === container &&
+                   aliasParent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                   ts.isIdentifier(aliasParent.left)) {
+          alias = checker.getSymbolAtLocation(aliasParent.left);
+        }
+        if (alias) {
+          sites.push(...activationSitesForBinding(alias, nextBindings));
+          return;
+        }
+
+        // Any other unresolved read is ambiguous (for example a property or
+        // computed use the local scanner cannot model); preserve invalidation.
+        sites.push(node);
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return sites;
+  };
+
+  const functionIsExported = (
+    fn: ts.FunctionLikeDeclaration,
+    binding: ts.Symbol,
+  ): boolean => {
+    if (hasExportModifier(fn) || isExportedBinding(binding)) return true;
+    let container: ts.Node | undefined;
+    if (ts.isMethodDeclaration(fn) || ts.isGetAccessorDeclaration(fn) ||
+        ts.isSetAccessorDeclaration(fn)) {
+      container = fn.parent;
+    } else {
+      let expression: ts.Node = fn;
+      while (expression.parent && (
+        ts.isParenthesizedExpression(expression.parent) ||
+        ts.isAsExpression(expression.parent) ||
+        ts.isNonNullExpression(expression.parent) ||
+        ts.isTypeAssertionExpression(expression.parent)
+      )) expression = expression.parent;
+      const parent = expression.parent;
+      if (ts.isPropertyAssignment(parent) && parent.initializer === expression) {
+        container = parent.parent;
+      } else if (ts.isPropertyDeclaration(parent) && parent.initializer === expression) {
+        container = parent.parent;
+      }
+    }
+    if (container &&
+        (ts.isClassDeclaration(container) || ts.isClassExpression(container)) &&
+        classIsExported(container)) return true;
+    if (container && ts.isObjectLiteralExpression(container) &&
+        expressionIsExported(container)) return true;
+    let expression: ts.Node = fn;
+    while (expression.parent && (
+      ts.isParenthesizedExpression(expression.parent) ||
+      ts.isAsExpression(expression.parent) ||
+      ts.isNonNullExpression(expression.parent) ||
+      ts.isTypeAssertionExpression(expression.parent)
+    )) expression = expression.parent;
+    const parent = expression.parent;
+    if (ts.isVariableDeclaration(parent) && parent.initializer === expression) {
+      let owner: ts.Node = parent.parent;
+      while (ts.isVariableDeclarationList(owner)) owner = owner.parent;
+      if (hasExportModifier(owner)) return true;
+    }
+    return ts.isExportAssignment(parent) && within(expression, parent.expression);
+  };
+
+  function functionMayExecute(
+    fn: ts.Node,
+    use: ts.Node,
+    seen = new Set<ts.Node>(),
+  ): boolean {
+    if (!(ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn) ||
+          ts.isArrowFunction(fn) || ts.isMethodDeclaration(fn) ||
+          ts.isGetAccessorDeclaration(fn) || ts.isSetAccessorDeclaration(fn))) return true;
+    if (seen.has(fn)) return false;
+    const nextSeen = new Set(seen);
+    nextSeen.add(fn);
+    const binding = callableBinding(fn);
+    // Anonymous callbacks and function values without a single lexical
+    // binding can escape through their syntactic parent; keep them fail-closed.
+    if (!binding) return true;
+    // An exported declaration may be invoked by another module without any
+    // same-file reference. Treat that public entry point as reachable.
+    if (functionIsExported(fn, binding)) return true;
+    const useScope = executionScope(use);
+    const canReachUse = (site: ts.Node): boolean => {
+      const siteScope = executionScope(site);
+      if (siteScope === sf && useScope !== sf) {
+        // Module setup executes before a test/helper body is entered.
+        return true;
+      }
+      if (siteScope === useScope) {
+        return site.getStart(sf) < use.getStart(sf) ||
+          sharesSqlRepeatedLoop(site, use);
+      }
+      if (siteScope !== sf && ts.isFunctionLike(siteScope)) {
+        return functionMayExecute(siteScope, use, nextSeen);
+      }
+      return false;
+    };
+    return activationSitesForBinding(binding).some(canReachUse);
+  }
   const isMutableScriptGlobal = (binding: ts.Symbol): boolean => {
     if (ts.isExternalModule(sf)) return false;
     return Boolean(binding.declarations?.some((declaration) => {
@@ -1067,16 +1969,26 @@ export function scanBootstrapCoverage(
       next.add(binding);
       // Direct eval sees the call's lexical environment. Indirect eval sees
       // script globals instead, irrespective of shadowing at the call site.
-      const evalWrites: SqlWrite[] = evalCalls.filter(({ node, direct }) => direct
-        ? checker.resolveName(expr.text, node, ts.SymbolFlags.Value, false) === binding
-        : isMutableScriptGlobal(binding),
-      ).map(({ node }) => ({ binding, node }));
-      const events = [...sqlWrites.filter((event) => event.binding === binding), ...evalWrites];
       const useScope = executionScope(expr);
+      const evalWrites: SqlWrite[] = evalCalls.filter(({ node, direct }) => {
+        const callScope = executionScope(node);
+        // The containing function is already the scanner's active analysis
+        // context when the query and eval share it. For another function body,
+        // require a binding-resolved reference before treating its eval as
+        // reachable; spelling alone can never connect a shadowing call.
+        if (callScope !== useScope && !functionMayExecute(callScope, expr)) return false;
+        return direct
+          ? checker.resolveName(expr.text, node, ts.SymbolFlags.Value, false) === binding
+          : isMutableScriptGlobal(binding);
+      }).map(({ node }) => ({ binding, node }));
+      const events = [...sqlWrites.filter((event) => event.binding === binding), ...evalWrites];
       // Escaped eval may be retained and invoked after any intervening write.
-      if (isMutableScriptGlobal(binding) && evalEscapes.some((escape) =>
-        executionScope(escape) !== useScope || escape.getEnd() <= expr.getStart(sf) ||
-        (escape.getStart(sf) > expr.getStart(sf) && sharesSqlRepeatedLoop(escape, expr)))) return undefined;
+      if (isMutableScriptGlobal(binding) && evalEscapes.some((escape) => {
+        const escapeScope = executionScope(escape);
+        if (escapeScope !== useScope && !functionMayExecute(escapeScope, expr)) return false;
+        return escapeScope !== useScope || escape.getEnd() <= expr.getStart(sf) ||
+          (escape.getStart(sf) > expr.getStart(sf) && sharesSqlRepeatedLoop(escape, expr));
+      })) return undefined;
       // Captured writes or mutable outer variables can execute in an unknown
       // order. Do not assume an unused closure or escaped callback is inert.
       const foreignWrite = events.some((event) => !event.declaration && executionScope(event.node) !== useScope);
@@ -1108,6 +2020,42 @@ export function scanBootstrapCoverage(
     return undefined;
   };
 
+  /** Resolve finite SQL text variants (not arbitrary runtime interpolation). */
+  const resolveSqlVariants = (expr: ts.Expression): string[] | undefined => {
+    const exact = resolveSqlText(expr);
+    if (exact !== undefined) return [exact];
+    if (!ts.isTemplateExpression(expr)) return undefined;
+    let variants = [expr.head.text];
+    for (const span of expr.templateSpans) {
+      let values = resolveSqlText(span.expression);
+      if (values === undefined) values = staticString(span.expression);
+      if (values === undefined) {
+        const type = checker.getTypeAtLocation(span.expression);
+        const members = type.isUnion() ? type.types : [type];
+        const literals = members.map((member) =>
+          member.flags & ts.TypeFlags.StringLiteral
+            ? (member as ts.StringLiteralType).value
+            : undefined,
+        );
+        if (literals.length > 0 && literals.every((value) => value !== undefined)) {
+          const distinct = [...new Set(literals as string[])];
+          if (distinct.length <= 8) values = distinct.join("\\u0000");
+        }
+      }
+      if (values === undefined) return undefined;
+      const choices = values.includes("\\u0000") ? values.split("\\u0000") : [values];
+      const next: string[] = [];
+      for (const prefix of variants) {
+        for (const value of choices) {
+          next.push(prefix + value + span.literal.text);
+          if (next.length > 32) return undefined;
+        }
+      }
+      variants = next;
+    }
+    return variants;
+  };
+
   /** Strip leading SQL line/block comments to expose the statement. */
   const stripLeadingSqlComments = (text: string): string => {
     let rest = text;
@@ -1131,46 +2079,107 @@ export function scanBootstrapCoverage(
   const POTENTIALLY_PRIVILEGED_HEAD = /^(DO|CALL)\b/i;
 
   /**
-   * True means a known privileged operation requiring identity evidence;
-   * false is reserved for complete, narrowly supported statements. Unknown
-   * SQL is null. Semicolon splitting is conservative: it can reject quoted
-   * semicolons, but cannot make an unknown component safe.
+   * Resolve the operation class first, then independently decide whether the
+   * class needs identity evidence. A recognized head is never a safety
+   * exemption: SELECTs beyond the literal constant subset, DML, role/session
+   * changes, and callable functions all flow through identity verification.
    */
-  const classifySql = (text: string): boolean | null => {
-    const classifyOne = (segment: string): boolean | null => {
-      const effective = stripLeadingSqlComments(segment)
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!effective) return null;
-      if (PRIVILEGED.test(effective) || POTENTIALLY_PRIVILEGED_HEAD.test(effective)) return true;
-      // These complete forms do not invoke arbitrary functions, change
-      // authority, or depend on the contents of another SQL statement.
-      if (/^SELECT\s+(?:[0-9]+|NULL|TRUE|FALSE)$/i.test(effective) ||
-          /^SET\s+TRANSACTION\s+READ\s+ONLY$/i.test(effective) ||
-          /^(?:BEGIN|ROLLBACK)$/i.test(effective)) return false;
-      // All other statements, including DML, COMMIT, role/session changes,
-      // prepared execution, wrappers, and utility commands, lack enough
-      // information to classify their effect safely from a head alone.
-      return null;
-    };
-    if (!text.includes(";")) return classifyOne(text);
-    let sawUnknown = false;
-    let sawPrivileged = false;
-    for (const segment of text.split(";")) {
-      const cls = classifyOne(segment);
-      if (cls === true) sawPrivileged = true;
-      if (cls === null) sawUnknown = true;
+  const resolveSqlOperation = (segment: string): SqlOperation | undefined => {
+    const effective = stripLeadingSqlComments(segment).replace(/\s+/g, " ").trim();
+    if (!effective) return undefined;
+    if (/^(?:BEGIN|ROLLBACK)$/i.test(effective) ||
+        /^SET\s+TRANSACTION\s+READ\s+ONLY$/i.test(effective)) {
+      return { kind: "transaction-control", requiresIdentity: false, mutating: false };
     }
-    return sawUnknown ? null : sawPrivileged;
+    if (/^(?:COMMIT|END|ABORT)\b/i.test(effective)) {
+      return { kind: "transaction-control", requiresIdentity: true, mutating: true };
+    }
+    if (/^RESET\s+ROLE\s*$/i.test(effective) ||
+        /^SET\s+(?:LOCAL\s+)?ROLE\s+[^;]+$/i.test(effective)) {
+      return { kind: "role-session-control", requiresIdentity: true, mutating: true };
+    }
+    if (/^SET\s+(?:LOCAL\s+)?ponte\.inventory_stage\s*=\s*'(?:pre|post|guarded|current)'\s*$/i.test(effective)) {
+      return { kind: "bounded-custom-guc", requiresIdentity: true, mutating: true };
+    }
+    if (/^SET\b/i.test(effective) || /^RESET\b/i.test(effective)) return undefined;
+    if (/^INSERT\b/i.test(effective)) {
+      return { kind: "insert", requiresIdentity: true, mutating: true };
+    }
+    if (/^UPDATE\b/i.test(effective)) {
+      return { kind: "update", requiresIdentity: true, mutating: true };
+    }
+    if (/^DELETE\b/i.test(effective)) {
+      return { kind: "delete", requiresIdentity: true, mutating: true };
+    }
+    if (PRIVILEGED.test(effective) || POTENTIALLY_PRIVILEGED_HEAD.test(effective)) {
+      return { kind: "effectful-named-function", requiresIdentity: true, mutating: true };
+    }
+    if (/^SELECT\b/i.test(effective) || /^WITH\b/i.test(effective)) {
+      // A SELECT is not accepted merely because of its head. Reject locking,
+      // SELECT INTO, data-modifying CTEs, and unreviewed function calls. The
+      // small built-in allowlist contains catalog/introspection functions
+      // used by these suites; arbitrary named calls are potentially effectful.
+      if (/\b(?:FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+SHARE|INTO)\b/i.test(effective) ||
+          (/^WITH\b/i.test(effective) && /\b(?:INSERT|UPDATE|DELETE)\b/i.test(effective))) {
+        return { kind: "supported-read", requiresIdentity: true, mutating: true };
+      }
+      const calls = [...effective.matchAll(/\b([a-z_][\w$]*)\s*\(/gi)]
+        .map((match) => match[1].toLowerCase())
+        .filter((name) => !["in", "values", "select", "exists", "over", "filter", "any"].includes(name));
+      const pureCalls = new Set([
+        "count", "sum", "min", "max", "avg", "coalesce", "nullif",
+        "lower", "upper", "length", "substring", "round", "abs",
+        "to_regclass", "to_regnamespace", "has_function_privilege",
+        "has_database_privilege", "has_table_privilege", "has_schema_privilege",
+        "current_database", "pg_backend_pid",
+      ]);
+      if (calls.some((name) => !pureCalls.has(name))) {
+        return { kind: "effectful-named-function", requiresIdentity: true, mutating: true };
+      }
+      return { kind: "supported-read", requiresIdentity: false, mutating: false };
+    }
+    return undefined;
   };
 
-  /** Interpolation can alter any otherwise recognized statement. */
+  /**
+   * Operation recognition is not authorization. Only complete, side-effect
+   * free reads and existing DDL/CALL/DO statements have a settled scanner
+   * verdict here; operations requiring identity/role-flow evidence stay
+   * unclassified until that evidence can be bound to the exact connection.
+   */
+  const classifySql = (text: string): boolean | null => {
+    const segments = text.includes(";") ? text.split(";") : [text];
+    let verdict = false;
+    for (const segment of segments) {
+      if (!stripLeadingSqlComments(segment).trim()) continue;
+      const operation = resolveSqlOperation(segment);
+      if (!operation) return null;
+      const effective = stripLeadingSqlComments(segment).replace(/\s+/g, " ").trim();
+      if (PRIVILEGED.test(effective) || POTENTIALLY_PRIVILEGED_HEAD.test(effective)) {
+        verdict = true;
+        continue;
+      }
+      // Recognition is not authorization: identity-requiring operations are
+      // sent to the existing same-connection mutation verifier. A recognized
+      // statement with missing proof becomes a mutation finding, not an
+      // unclassified-query finding.
+      if (operation.requiresIdentity) {
+        verdict = true;
+        continue;
+      }
+      if (operation.kind === "supported-read" ||
+          operation.kind === "transaction-control") continue;
+      return null;
+    }
+    return verdict;
+  };
+
+  /** Dynamic authority-changing heads remain potentially privileged. */
   const classifyTemplateHead = (head: string): boolean | null => {
-    const effective = stripLeadingSqlComments(head)
-      .replace(/\s+/g, " ")
-      .trim();
-    if (PRIVILEGED.test(effective) || POTENTIALLY_PRIVILEGED_HEAD.test(effective)) return true;
-    return null;
+    const effective = stripLeadingSqlComments(head).replace(/\s+/g, " ").trim();
+    return PRIVILEGED.test(effective) || POTENTIALLY_PRIVILEGED_HEAD.test(effective)
+      ? true
+      : null;
   };
 
   const trackExpr = (
@@ -1982,6 +2991,7 @@ export function scanBootstrapCoverage(
   // Pass B — collect constructions, gates, verifies, helpers.
   // -------------------------------------------------------------------------
   const constructions: Construction[] = [];
+  const verifiedWrapperCalls = new Set<ts.CallExpression>();
   const gateSites: { pos: number; fn: ts.Node; name: string }[] = [];
   const verifySites: VerifySite[] = [];
   const deferredHelpers = new Map<
@@ -2188,6 +3198,7 @@ export function scanBootstrapCoverage(
         // constants) to their VALUE so role comparisons are exact.
         const resolved =
           literalValue(v) ??
+          staticString(v) ??
           (ts.isIdentifier(v) ? roleConstants[v.text] : undefined);
         return resolved ?? normalizeReceiver(v.getText());
       }
@@ -2203,7 +3214,7 @@ export function scanBootstrapCoverage(
       if (
         (ts.isArrowFunction(p) || ts.isFunctionExpression(p)) &&
         ts.isCallExpression(p.parent) &&
-        VERIFY_CALLS.has(calleeName(p.parent.expression))
+        isIdentityVerifierCall(p.parent.expression)
       ) {
         return true;
       }
@@ -2219,9 +3230,16 @@ export function scanBootstrapCoverage(
   const classifyQueryArg = (
     arg: ts.Expression,
   ): { privileged: boolean | null; head: string } => {
-    const resolved = resolveSqlText(arg);
-    if (resolved !== undefined) {
-      return { privileged: classifySql(resolved), head: resolved };
+    const variants = resolveSqlVariants(arg);
+    if (variants) {
+      const classifications = variants.map(classifySql);
+      if (classifications.some((classification) => classification === null)) {
+        return { privileged: null, head: variants[0] ?? "" };
+      }
+      return {
+        privileged: classifications.some(Boolean),
+        head: variants[0] ?? "",
+      };
     }
     if (ts.isTemplateExpression(arg)) {
       const head = arg.head.text;
@@ -2252,7 +3270,7 @@ export function scanBootstrapCoverage(
             name,
           });
         }
-        if (VERIFY_CALLS.has(name)) {
+        if (isIdentityVerifierCall(callLike.expression)) {
           // Issue 2: only an AWAITED verification registers an execution
           // event, and it is bound to its own function and statement
           // path — a definition inside a helper never serves mutations
@@ -2319,7 +3337,16 @@ export function scanBootstrapCoverage(
         ts.isNewExpression(callLike) &&
         ["Pool", "Client"].includes(name);
       const isKnownCall = ts.isCallExpression(callLike) && CONSTRUCTION_CALLEES.has(name);
-      const objectConfig = args.length > 0 ? resolveConfigLiteral(args[0]) : undefined;
+      const verifiedPool = ts.isCallExpression(callLike)
+        ? verifiedWrapperForPool(callLike)
+        : undefined;
+      if (verifiedPool && ts.isCallExpression(args[0])) {
+        verifiedWrapperCalls.add(args[0]);
+      }
+      const isVerifiedWrapperConfig = ts.isCallExpression(callLike) &&
+        verifiedWrapperCalls.has(callLike);
+      const initialConfig = verifiedPool?.config ?? args[0];
+      const objectConfig = initialConfig ? resolveConfigLiteral(initialConfig) : undefined;
       const isObjectFactory =
         ts.isCallExpression(callLike) &&
         objectConfig !== undefined &&
@@ -2328,10 +3355,11 @@ export function scanBootstrapCoverage(
             p.key === "connectionString" || p.key === "host",
         );
       const looksLikeConstruction =
-        (isNew || isKnownCall || isObjectFactory) && !GATED_CALLEES.has(name);
+        (isNew || isKnownCall || isObjectFactory) && !GATED_CALLEES.has(name) &&
+        !isVerifiedWrapperConfig;
 
       if (looksLikeConstruction) {
-        const config = args[0];
+        const config = initialConfig;
         let origin: Tracked | undefined;
         let roleExempt = false;
         let provenRole: string | undefined;
@@ -2422,7 +3450,8 @@ export function scanBootstrapCoverage(
             snippet: normalize(callLike.getText()),
             tracked: origin,
             roleExempt,
-            derived,
+            derived: verifiedPool ? false : derived,
+            hooked: Boolean(verifiedPool),
             fn: enclosingFunction(callLike),
             configText: cfgNode ? normalize(cfgNode.getText()) : "",
             configNode: cfgNode,
@@ -2455,8 +3484,7 @@ export function scanBootstrapCoverage(
         [];
       const scan = (n: ts.Node): void => {
         if (ts.isCallExpression(n)) {
-          const name = calleeName(n.expression);
-          if (VERIFY_CALLS.has(name) && isAwaitedCall(n)) {
+          if (isIdentityVerifierCall(n.expression) && isAwaitedCall(n)) {
             verifyCandidates.push({
               pos: n.getStart(sf),
               receivers: extractVerifyReceivers(n),
@@ -2570,8 +3598,7 @@ export function scanBootstrapCoverage(
       let sawVerify = false;
       const scan = (n: ts.Node): void => {
         if (ts.isCallExpression(n)) {
-          const called = calleeName(n.expression);
-          if (VERIFY_CALLS.has(called)) {
+          if (isIdentityVerifierCall(n.expression)) {
             sawVerify = true;
             expectedRole ??= extractExpectedRole(n);
             const path = statementPath(fn!, n);
@@ -2813,6 +3840,10 @@ export function scanBootstrapCoverage(
   };
 
   for (const c of constructions) {
+    // Only the binding-aware wrapper proof above can set `hooked`; it proves
+    // the imported config wrapper, physical-client callback, identity verifier,
+    // target flow, expected role/address, and direct safePool construction.
+    if (c.hooked) continue;
     const exc = exceptionMatched(c.snippet);
     if (c.roleExempt && !c.tracked.mixedOrigin) {
       // Issue 4B: a connection outside the bootstrap role must be listed
@@ -2953,7 +3984,7 @@ export function scanBootstrapCoverage(
           // Issue 3/4B/4D: hook provenance, the proving construction, and
           // the origin kind travel with the binding.
           constructionPos: c?.pos,
-          hooked: HOOKED_POOL_FACTORIES.has(callee),
+          hooked: Boolean(c?.hooked) || HOOKED_POOL_FACTORIES.has(callee),
           originKind: c?.tracked.kind,
         });
         return;
@@ -3279,6 +4310,119 @@ export function scanBootstrapCoverage(
   };
   runExportRounds();
 
+  /**
+   * Prove role/transaction commands against one verified client. This is a
+   * tiny path-sensitive session model: commands in other functions, other
+   * receivers, divergent branches, or before a same-client role-pinned
+   * identity check cannot establish the flow.
+   */
+  const roleEventsCache = new WeakMap<ts.Node, Map<string, { call: ts.CallExpression; statements: string[] }[]>>();
+
+  const roleTransactionFlow = (
+    use: ts.CallExpression,
+    receiver: string,
+    currentSql: readonly string[],
+  ): { ok: boolean; reason: string } => {
+    const fn = enclosingFunction(use);
+    const pos = use.getStart(sf);
+    const configuredRole = provenRoleFor(receiver, pos);
+    const origin = entryOriginKind(resolveEntry(receiver, pos), pos);
+    const liveIdentitySites = verifySites.filter((site) =>
+      site.pos < pos && verifyBinds(site.receivers, receiver) && verifyLiveAt(site, use),
+    );
+    const identity = liveIdentitySites.find((site) => {
+      const assertedRole = site.expectedRole ?? (origin === "bootstrap" ? "ponte" : undefined);
+      const independentlyKnownRole = configuredRole ??
+        (origin === "bootstrap"
+          ? (isRoleExemptReceiver(receiver, pos) ? site.expectedRole : "ponte")
+          : origin === "test-admin" ? site.expectedRole : undefined);
+      return assertedRole !== undefined && (
+        (independentlyKnownRole !== undefined && assertedRole === independentlyKnownRole) ||
+        (configuredRole === undefined && Object.values(roleConstants).includes(assertedRole))
+      );
+    });
+    if (!identity) {
+      const asserted = liveIdentitySites.map((site) => site.expectedRole ?? "ponte(default)").join(",") || "none";
+      return { ok: false, reason: `no same-client verification pins the connection role (configured=${configuredRole ?? "unknown"}, origin=${origin ?? "unknown"}, roleExempt=${isRoleExemptReceiver(receiver, pos)}, asserted=${asserted})` };
+    }
+
+    let byReceiver = roleEventsCache.get(fn);
+    if (!byReceiver) {
+      byReceiver = new Map();
+      roleEventsCache.set(fn, byReceiver);
+    }
+    let events = byReceiver.get(receiver);
+    if (!events) {
+      events = [];
+      const visitEvents = (candidate: ts.Node): void => {
+        if (ts.isCallExpression(candidate) &&
+            enclosingFunction(candidate) === fn && queryReceiver(candidate) === receiver &&
+            candidate.arguments.length > 0) {
+          const statements = resolveSqlVariants(candidate.arguments[0]);
+          if (statements) events!.push({ call: candidate, statements });
+        }
+        ts.forEachChild(candidate, visitEvents);
+      };
+      visitEvents(fn);
+      events.sort((a, b) => a.call.getStart(sf) - b.call.getStart(sf));
+      byReceiver.set(receiver, events);
+    }
+
+    let inTransaction = false;
+    let roleWasChanged = false;
+    for (const event of events) {
+      const eventPath = statementPath(fn, event.call);
+      const eventSite: VerifySite = {
+        pos: event.call.getStart(sf), receivers: [receiver], fn, path: eventPath,
+      };
+      const priorDominatesUse = dominates(
+        eventSite, fn, statementPath(fn, use), pos,
+      );
+      if (!priorDominatesUse) continue;
+      for (const text of event.statements) {
+        const sql = stripLeadingSqlComments(text).replace(/\s+/g, " ").trim();
+        if (/^(?:BEGIN|START TRANSACTION)\b/i.test(sql)) inTransaction = true;
+        else if (/^SET\s+TRANSACTION\s+READ\s+ONLY$/i.test(sql)) {
+          if (!inTransaction) return { ok: false, reason: "SET TRANSACTION is outside a proven transaction" };
+        } else if (/^SET\s+LOCAL\s+ROLE\s+([a-z_][a-z0-9_]*)$/i.test(sql)) {
+          if (!inTransaction) return { ok: false, reason: "SET LOCAL ROLE is not enclosed by BEGIN" };
+          roleWasChanged = true;
+        } else if (/^SET\s+ROLE\s+([a-z_][a-z0-9_]*)$/i.test(sql)) {
+          roleWasChanged = true;
+        } else if (/^(?:COMMIT|END)\b/i.test(sql)) {
+          if (!inTransaction) return { ok: false, reason: "COMMIT has no dominating BEGIN on this client" };
+          inTransaction = false;
+        } else if (/^(?:ROLLBACK|ABORT)\b/i.test(sql)) {
+          if (!inTransaction) return { ok: false, reason: "ROLLBACK has no active transaction on this client" };
+          inTransaction = false;
+        } else if (/^RESET\s+ROLE\s*$/i.test(sql)) {
+          if (!roleWasChanged) return { ok: false, reason: "RESET ROLE has no preceding verified role transition" };
+          roleWasChanged = false;
+        }
+      }
+    }
+
+    for (const text of currentSql) {
+      const sql = stripLeadingSqlComments(text).replace(/\s+/g, " ").trim();
+      if (/^SET\s+LOCAL\s+ROLE\s+([a-z_][a-z0-9_]*)$/i.test(sql)) {
+        const target = sql.match(/^SET\s+LOCAL\s+ROLE\s+([a-z_][a-z0-9_]*)$/i)![1];
+        if (!inTransaction || !/^ponte_[a-z0-9_]+$/i.test(target)) {
+          return { ok: false, reason: "SET LOCAL ROLE requires an active transaction and a finite Ponte role" };
+        }
+      } else if (/^SET\s+ROLE\s+([a-z_][a-z0-9_]*)$/i.test(sql)) {
+        const target = sql.match(/^SET\s+ROLE\s+([a-z_][a-z0-9_]*)$/i)![1];
+        if (!/^ponte_[a-z0-9_]+$/i.test(target)) {
+          return { ok: false, reason: "SET ROLE target is not a finite approved role name" };
+        }
+      } else if (/^(?:COMMIT|END)\b/i.test(sql)) {
+        if (!inTransaction) return { ok: false, reason: "COMMIT has no dominating BEGIN on this client" };
+      } else if (/^RESET\s+ROLE\s*$/i.test(sql)) {
+        if (!roleWasChanged) return { ok: false, reason: "RESET ROLE has no preceding verified role transition" };
+      }
+    }
+    return { ok: true, reason: "same-client identity and role/transaction flow verified" };
+  };
+
   const visitD = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       const name = calleeName(node.expression);
@@ -3289,12 +4433,33 @@ export function scanBootstrapCoverage(
       const recv = queryReceiver(node);
       if (recv && node.arguments.length > 0) {
         const arg = node.arguments[0];
-        const cls = classifyQueryArg(arg);
+        let cls = classifyQueryArg(arg);
         const pool = resolveReceiverPool(recv, pos);
         const entry = resolveEntry(recv, pos);
         const originKind = entryOriginKind(entry, pos);
+        const sqlVariants = resolveSqlVariants(arg);
+        const roleFlowOperations = sqlVariants?.map(resolveSqlOperation);
+        const needsRoleFlow = Boolean(roleFlowOperations?.length) &&
+          roleFlowOperations!.every((operation) =>
+            operation?.kind === "role-session-control" ||
+            (operation?.kind === "transaction-control" && operation.requiresIdentity),
+          );
+        let roleFlowRejected = false;
+        if (needsRoleFlow && pool && originKind === "bootstrap") {
+          const flow = roleTransactionFlow(node, recv, sqlVariants!);
+          if (flow.ok) cls = { privileged: false, head: cls.head };
+          else {
+            roleFlowRejected = true;
+            findings.push({
+              kind: "mutation-before-identity-verification",
+              line,
+              detail: `${cls.head.slice(0, 60)}… has unverified same-client role/transaction flow: ${flow.reason}`,
+              snippet: normalize(node.getText()).slice(0, 200),
+            });
+          }
+        }
 
-        if (cls.privileged === null && pool && originKind === "bootstrap") {
+        if (!roleFlowRejected && cls.privileged === null && pool && originKind === "bootstrap") {
           // Issue 4D: SQL that cannot be classified on a bootstrap
           // connection is itself a finding — unless this sits inside an
           // identity-verification callback (checked by the verify call).
@@ -3308,7 +4473,7 @@ export function scanBootstrapCoverage(
               snippet: normalize(node.getText()).slice(0, 200),
             });
           }
-        } else if (cls.privileged === true && pool) {
+        } else if (!roleFlowRejected && cls.privileged === true && pool) {
           // Issue 3: hooked pool factories verify every physical client
           // before it becomes available — no per-call verify is needed.
           if (!entryHooked(entry, pos)) {

@@ -1211,12 +1211,12 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
           await adminClient.query(
             `CREATE FUNCTION ${PONTE_SCHEMA}.test_adp_fn() RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$`,
           );
+          await adminClient.query("RESET ROLE");
           await adminClient.query("COMMIT");
         } catch (err) {
           await adminClient.query("ROLLBACK").catch(() => {});
           throw err;
         } finally {
-          await adminClient.query(`RESET ROLE`).catch(() => {});
           adminClient.release();
         }
         await suClient.query(`GRANT ${OWNER_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE`);
@@ -1291,6 +1291,17 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       // chained SET ROLE (which legitimately succeeds through ponte_migrator).
       const adminClient = await pool.connect();
       try {
+        // Bind server-side identity to this exact checked-out physical client
+        // before the role-transition probe; pool configuration is not proof.
+        await verifyDisposableBootstrapServer(
+          await deriveDisposableDatabaseUrl(
+            bootstrapUrl,
+            db,
+            AIVEN_P1_DERIVED_POLICY,
+          ),
+          (sql) => adminClient.query(sql),
+          { expectedRole: ADMIN_ROLE },
+        );
         // SET ROLE ponte_owner succeeds through the ponte_migrator chain —
         // this is expected and not a drift. The direct membership SET=false
         // is the property the ADP cleanup guarantees (verified by adminCheck).

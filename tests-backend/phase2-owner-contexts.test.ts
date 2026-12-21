@@ -41,6 +41,7 @@ import {
   guardedDerivedBootstrapPool,
   verifyDerivedDisposableDatabase,
   verifyDisposableBootstrapServer,
+  withPoolIdentityVerification,
 } from "./helpers/bootstrap-target";
 import { applyMigrations } from "../scripts/migrate";
 import {
@@ -652,19 +653,25 @@ async function freshDatabase(
   } finally {
     admin.release();
   }
-  // Narrow exception (non-bootstrap role): this pool authenticates as the
-  // suite's non-superuser CREATEROLE administrator — never the bootstrap
-  // role — so the derived bootstrap-role policy does not apply; the fresh
-  // database was just created and owner-altered over a verified bootstrap
-  // connection above, and its authority derives from the approved
-  // bootstrap URL asserted in this function.
-  const pool = safePool({
+  // Derive the expected target independently from the bootstrap URL, then
+  // verify every physical admin connection's actual role, database and
+  // server address before it becomes available to a query.
+  const adminIdentityUrl = deriveDisposableDatabaseUrl(
+    bootstrapUrl,
+    name,
+    DERIVED_DATABASE_POLICY,
+  );
+  const pool = safePool(withPoolIdentityVerification({
     host: bootstrapParams!.host,
     port: bootstrapParams!.port,
     user: ADMIN_ROLE,
     database: name,
     max: 2,
-  });
+  }, (query) => verifyDisposableBootstrapServer(
+    adminIdentityUrl,
+    query,
+    { expectedRole: ADMIN_ROLE },
+  )));
   return { name, pool };
 }
 

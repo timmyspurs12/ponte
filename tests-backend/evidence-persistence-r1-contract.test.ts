@@ -40,6 +40,12 @@ import {
 } from "../src/server/evidence/prepare-candidate";
 import { readEvidencePreparationSnapshot } from "../src/server/repository";
 import { fixtures } from "./helpers/fixtures";
+import {
+  assertDisposableApplicationTarget,
+  verifyDisposableBootstrapServer,
+} from "./helpers/bootstrap-target";
+
+const appUrl = process.env.DATABASE_URL;
 
 const REGISTRY_ADDRESS = "0x1111111111111111111111111111111111111111";
 
@@ -504,8 +510,12 @@ test("final membership authorization locks the active membership row", {
 
   // Session A (application identity): take the membership row lock through
   // the lock function inside an open transaction.
+  assertDisposableApplicationTarget(appUrl);
   const clientA = await pool.connect();
   try {
+    await verifyDisposableBootstrapServer(appUrl, (sql) => clientA.query(sql), {
+      expectedRole: "ponte_app_login",
+    });
     await clientA.query("BEGIN");
     const locked = await clientA.query<{ role: string | null }>(
       "SELECT public.ponte_lock_routing_membership($1,$2) AS role",
