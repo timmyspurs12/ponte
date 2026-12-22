@@ -58,9 +58,11 @@ import {
   OWNER_ROLE,
   PONTE_SCHEMA,
   REWRAP_OPERATOR_ROLE,
+  AIVEN_GRANTOR_ROLE,
   TRIGGER_FUNCTIONS,
   provisionDatabasePhase1,
   provisionDatabasePhase2,
+  provisioningPlanPhase2,
 } from "../src/server/database-provisioning";
 import { fixtureScopeAvailable } from "./helpers/fixtures";
 
@@ -78,6 +80,11 @@ before(() => {
 after(async () => {
   await bootstrap?.end().catch(() => {});
 });
+
+/** Quote a role name used as a SQL identifier in test-only fixture setup. */
+function quoteRole(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
 
 /** Creates a fresh disposable database and returns its connection pool. */
 async function freshDatabase(prefix: string): Promise<{ name: string; pool: Pool }> {
@@ -538,6 +545,317 @@ describe("anchor submission provisioning", { skip: !provisioned }, () => {
         "the anchor roles must have no parent memberships",
       );
     } finally {
+      await pool.end().catch(() => {});
+      await dropDatabase(name);
+    }
+  });
+
+  test("Phase 2 removes every invalid anchor self-membership across grantors and preserves valid rows", async () => {
+    const { name, pool } = await freshDatabase("phase2_memberships");
+    const invalidGrantors = [
+      "ponte_cleanup_grantor_a",
+      "ponte_cleanup_grantor_b",
+    ] as const;
+    const targets = [ANCHOR_TRANSITION_ROLE, ANCHOR_OPERATOR_ROLE];
+    let provisioner = "";
+    let postgresMember = "";
+    let postgresMemberCreated = false;
+    let grantorsCreated = false;
+    let postgresGrantorCreated = false;
+    const postgresTargetMembershipsCreated = new Set<string>();
+    const postgresMemberMembershipsCreated = new Set<string>();
+    try {
+      await provisionDatabasePhase1(pool, { allowScratchSchemaCreates: true });
+      await applyMigrations(pool);
+      provisioner = (
+        await superuser(pool, "SELECT current_user AS name")
+      ).rows[0].name as string;
+      postgresMember = `ponte_postgres_member_${randomUUID().slice(0, 8)}`;
+      await superuser(pool, `CREATE ROLE ${quoteRole(postgresMember)} NOLOGIN`);
+      postgresMemberCreated = true;
+
+      // Model the production membership shape: a legitimate ADMIN-OPTION-only
+      // row plus multiple unexpected INHERIT/SET-enabled rows for the
+      // provisioner on each anchor role, each with a distinct grantor.
+      // Phase 1's permanent ponte_owner membership is also retained in the
+      // complete catalogue snapshots below.
+      grantorsCreated = true;
+      for (const grantor of invalidGrantors) {
+        await superuser(pool, `CREATE ROLE ${quoteRole(grantor)} NOLOGIN`);
+      }
+      const postgresRole = await superuser(
+        pool,
+        `SELECT rolsuper FROM pg_roles WHERE rolname = '${AIVEN_GRANTOR_ROLE}'`,
+      );
+      if (postgresRole.rowCount === 0) {
+        await superuser(
+          pool,
+          `CREATE ROLE ${AIVEN_GRANTOR_ROLE} SUPERUSER NOLOGIN`,
+        );
+        postgresGrantorCreated = true;
+      } else {
+        assert.equal(
+          postgresRole.rows[0].rolsuper,
+          true,
+          "postgres grantor fixture must be a superuser",
+        );
+      }
+      for (const target of targets) {
+        for (const grantor of invalidGrantors) {
+          await superuser(
+            pool,
+            `GRANT ${target} TO ${quoteRole(grantor)} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
+          );
+        }
+
+        // PostgreSQL requires an explicit GRANTED BY identity to hold
+        // ADMIN OPTION on the target. Install this prerequisite, then use
+        // postgres as the named grantor for a legitimate ADMIN-OPTION-only
+        // row on the provisioner. The cleanup under test must preserve that
+        // row while deleting only the provisioner's SET-enabled rows.
+        const postgresMembership = await superuser(
+          pool,
+          `SELECT admin_option, inherit_option, set_option
+             FROM pg_auth_members
+            WHERE roleid = '${target}'::regrole
+              AND member = '${AIVEN_GRANTOR_ROLE}'::regrole`,
+        );
+        if (postgresMembership.rowCount === 0) {
+          const postgresMembershipClient = await pool.connect();
+          try {
+            await postgresMembershipClient.query("SET ROLE ponte_cleanup_grantor_a");
+            try {
+              await postgresMembershipClient.query(
+                `GRANT ${target} TO ${AIVEN_GRANTOR_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE GRANTED BY ponte_cleanup_grantor_a`,
+              );
+              postgresTargetMembershipsCreated.add(target);
+            } finally {
+              await postgresMembershipClient.query("RESET ROLE");
+            }
+          } finally {
+            postgresMembershipClient.release();
+          }
+        } else {
+          assert.ok(
+            postgresMembership.rows.some(
+              (row) => row.admin_option && !row.inherit_option && !row.set_option,
+            ),
+            `${target}: postgres must already have an ADMIN-OPTION-only grant path`,
+          );
+        }
+        const postgresGrantClient = await pool.connect();
+        try {
+          await postgresGrantClient.query("SET ROLE postgres");
+          try {
+            const existing = await postgresGrantClient.query(
+              `SELECT 1 FROM pg_auth_members
+                WHERE roleid = $1::regrole
+                  AND member = $2::regrole
+                  AND grantor = 'postgres'::regrole`,
+              [target, postgresMember],
+            );
+            if (existing.rowCount === 0) {
+              await postgresGrantClient.query(
+                `GRANT ${target} TO ${quoteRole(postgresMember)} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
+              );
+              postgresMemberMembershipsCreated.add(target);
+            }
+          } finally {
+            await postgresGrantClient.query("RESET ROLE");
+          }
+        } finally {
+          postgresGrantClient.release();
+        }
+      }
+
+      const grantMembershipAsA = async (target: string) => {
+        const client = await pool.connect();
+        try {
+          await client.query("SET ROLE ponte_cleanup_grantor_a");
+          try {
+            await client.query(
+              `GRANT ${target} TO ${quoteRole(provisioner)} WITH INHERIT TRUE, SET TRUE, ADMIN FALSE`,
+            );
+          } finally {
+            await client.query("RESET ROLE");
+          }
+        } finally {
+          client.release();
+        }
+      };
+      const grantMembershipAsB = async (target: string) => {
+        const client = await pool.connect();
+        try {
+          await client.query("SET ROLE ponte_cleanup_grantor_b");
+          try {
+            await client.query(
+              `GRANT ${target} TO ${quoteRole(provisioner)} WITH INHERIT TRUE, SET TRUE, ADMIN FALSE`,
+            );
+          } finally {
+            await client.query("RESET ROLE");
+          }
+        } finally {
+          client.release();
+        }
+      };
+      for (const target of targets) {
+        await grantMembershipAsA(target);
+        await grantMembershipAsB(target);
+      }
+
+      const membershipState = async () =>
+        (await superuser(
+          pool,
+          `SELECT am.roleid::regrole::text AS role_name,
+                  am.member::regrole::text AS member_name,
+                  am.grantor::regrole::text AS grantor_name,
+                  am.admin_option, am.inherit_option, am.set_option
+             FROM pg_auth_members am
+            WHERE am.roleid = ANY($1::regrole[])
+            ORDER BY role_name, member_name, grantor_name`,
+          [targets],
+        )).rows;
+      const before = await membershipState();
+      for (const target of targets) {
+        assert.ok(
+          before.some(
+            (row) =>
+              row.role_name === target &&
+              row.member_name === OWNER_ROLE &&
+              !row.admin_option &&
+              !row.inherit_option &&
+              row.set_option,
+          ),
+          `${target}: permanent ponte_owner SET-only membership must exist before cleanup`,
+        );
+        const matching = before.filter(
+          (row) => row.role_name === target && row.member_name === provisioner,
+        );
+        assert.ok(matching.length >= 2, `${target}: both injected provisioner grantor rows must exist`);
+        assert.equal(
+          matching.filter((row) => row.inherit_option && row.set_option && !row.admin_option).length,
+          2,
+          `${target}: both unexpected INHERIT/SET rows must exist before Phase 2`,
+        );
+        assert.ok(
+          before.some(
+            (row) =>
+              row.role_name === target &&
+              row.member_name === postgresMember &&
+              row.grantor_name === AIVEN_GRANTOR_ROLE &&
+              row.admin_option &&
+              !row.inherit_option &&
+              !row.set_option,
+          ),
+          `${target}: postgres-granted ADMIN-OPTION-only membership must exist before cleanup`,
+        );
+      }
+
+      const cleanupStep = provisioningPlanPhase2({
+        allowScratchSchemaCreates: true,
+        database: name,
+      }).find((step) => step.id === "membership:cleanup-anchor-self-set-memberships");
+      assert.ok(cleanupStep, "Phase 2 plan must include anchor self-membership cleanup");
+      await superuser(pool, cleanupStep.sql);
+
+      const expectedAfterCleanup = before.filter(
+        (row) => row.member_name !== provisioner || !row.set_option,
+      );
+      assert.deepEqual(
+        await membershipState(),
+        expectedAfterCleanup,
+        "anchor cleanup must remove every SET-enabled provisioner row while preserving all other pg_auth_members state",
+      );
+
+      // The temporary grantor identities were fixture prerequisites for
+      // producing distinct grantor rows. Once those rows have been cleaned,
+      // remove their ADMIN OPTION memberships so the full Phase 2 verifier
+      // sees only the approved member graph.
+      for (const target of targets) {
+        for (const grantor of invalidGrantors) {
+          await superuser(
+            pool,
+            `REVOKE ${target} FROM ${quoteRole(provisioner)} GRANTED BY ${quoteRole(grantor)}`,
+          );
+        }
+        if (postgresMemberMembershipsCreated.has(target)) {
+          await superuser(
+            pool,
+            `REVOKE ${target} FROM ${quoteRole(postgresMember)} GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
+          );
+        }
+        if (postgresTargetMembershipsCreated.has(target)) {
+          await superuser(
+            pool,
+            `REVOKE ${target} FROM ${AIVEN_GRANTOR_ROLE} GRANTED BY ponte_cleanup_grantor_a`,
+          );
+        }
+      }
+      for (const target of targets) {
+        for (const grantor of invalidGrantors) {
+          await superuser(
+            pool,
+            `REVOKE ${target} FROM ${quoteRole(grantor)} GRANTED BY ${quoteRole(provisioner)}`,
+          );
+        }
+      }
+      await superuser(pool, `DROP ROLE ${quoteRole(postgresMember)}`);
+      postgresMemberCreated = false;
+      const cleanMembershipState = await membershipState();
+
+      await provisionDatabasePhase2(pool, { allowScratchSchemaCreates: true });
+      assert.deepEqual(
+        await membershipState(),
+        cleanMembershipState,
+        "first complete Phase 2 run must preserve the post-cleanup membership catalogue state",
+      );
+
+      await provisionDatabasePhase2(pool, { allowScratchSchemaCreates: true });
+      assert.deepEqual(
+        await membershipState(),
+        cleanMembershipState,
+        "repeated Phase 2 must preserve the same complete membership catalogue state",
+      );
+    } finally {
+      if (grantorsCreated && provisioner) {
+        for (const target of targets) {
+          for (const grantor of invalidGrantors) {
+            await superuser(
+              pool,
+              `REVOKE ${target} FROM ${quoteRole(provisioner)} GRANTED BY ${quoteRole(grantor)}`,
+            ).catch(() => {});
+          }
+          if (postgresMemberMembershipsCreated.has(target)) {
+            await superuser(
+              pool,
+              `REVOKE ${target} FROM ${quoteRole(postgresMember)} GRANTED BY ${AIVEN_GRANTOR_ROLE}`,
+            ).catch(() => {});
+          }
+          if (postgresTargetMembershipsCreated.has(target)) {
+            await superuser(
+              pool,
+              `REVOKE ${target} FROM ${AIVEN_GRANTOR_ROLE} GRANTED BY ponte_cleanup_grantor_a`,
+            ).catch(() => {});
+          }
+        }
+        for (const target of targets) {
+          for (const grantor of invalidGrantors) {
+            await superuser(
+              pool,
+              `REVOKE ${target} FROM ${quoteRole(grantor)} GRANTED BY ${quoteRole(provisioner)}`,
+            ).catch(() => {});
+          }
+        }
+        for (const grantor of invalidGrantors) {
+          await superuser(pool, `DROP ROLE IF EXISTS ${quoteRole(grantor)}`).catch(() => {});
+        }
+      }
+      if (postgresMemberCreated) {
+        await superuser(pool, `DROP ROLE IF EXISTS ${quoteRole(postgresMember)}`).catch(() => {});
+      }
+      if (postgresGrantorCreated) {
+        await superuser(pool, `DROP ROLE IF EXISTS ${AIVEN_GRANTOR_ROLE}`).catch(() => {});
+      }
       await pool.end().catch(() => {});
       await dropDatabase(name);
     }

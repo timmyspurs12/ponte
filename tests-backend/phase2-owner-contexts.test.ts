@@ -1418,12 +1418,69 @@ describe(
         });
         await applyMigrations(pool);
 
+        // Inject the exact non-superuser self-grants that Phase 2 must clean up.
+        const anchorTargets = [ANCHOR_TRANSITION_ROLE, ANCHOR_OPERATOR_ROLE];
+        const anchorMembershipState = async () =>
+          (
+            await superuser(
+              pool,
+              `SELECT am.roleid::regrole::text AS role_name,
+                      am.member::regrole::text AS member_name,
+                      am.grantor::regrole::text AS grantor_name,
+                      am.admin_option, am.inherit_option, am.set_option
+                 FROM pg_auth_members am
+                WHERE am.roleid = ANY($1::regrole[])
+                ORDER BY role_name, member_name, grantor_name`,
+              [anchorTargets],
+            )
+          ).rows;
+        const adminConn = await pool.connect();
+        try {
+          const identity = await adminConn.query(`SELECT current_user AS name`);
+          assert.equal(identity.rows[0].name, ADMIN_ROLE);
+          for (const target of anchorTargets) {
+            await adminConn.query(
+              `GRANT ${target} TO current_user WITH INHERIT TRUE, SET TRUE, ADMIN FALSE`,
+            );
+          }
+        } finally {
+          adminConn.release();
+        }
+        const beforeCleanup = await anchorMembershipState();
+        for (const target of anchorTargets) {
+          assert.ok(
+            beforeCleanup.some(
+              (row) =>
+                row.role_name === target &&
+                row.member_name === ADMIN_ROLE &&
+                row.grantor_name === ADMIN_ROLE &&
+                row.inherit_option &&
+                row.set_option &&
+                !row.admin_option,
+            ),
+            `${target}: non-superuser avnadmin self-membership must be present before Phase 2 cleanup`,
+          );
+        }
+
         const first = await provisionDatabasePhase2(pool, {
           allowScratchSchemaCreates: true,
         });
+        const afterCleanup = beforeCleanup.filter(
+          (row) => row.member_name !== ADMIN_ROLE || !row.set_option,
+        );
+        assert.deepEqual(
+          await anchorMembershipState(),
+          afterCleanup,
+          "non-superuser Phase 2 cleanup must remove its SET-enabled anchor self-memberships and preserve the exact remaining pg_auth_members state",
+        );
         const second = await provisionDatabasePhase2(pool, {
           allowScratchSchemaCreates: true,
         });
+        assert.deepEqual(
+          await anchorMembershipState(),
+          afterCleanup,
+          "repeated non-superuser Phase 2 must preserve the same anchor membership state",
+        );
 
         // The membership summary must be identical across runs.
         assert.deepEqual(second.memberships, first.memberships);
