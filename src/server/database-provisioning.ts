@@ -2181,8 +2181,8 @@ BEGIN
   LOOP
     EXECUTE format(
       'GRANT %I TO %I WITH INHERIT %s, SET %s, ADMIN %s GRANTED BY %I',
-      '${OWNER_ROLE}', member_name, membership.inherit_option,
-      membership.set_option, membership.admin_option,
+      '${OWNER_ROLE}', member_name, membership.inherit_option::text,
+      membership.set_option::text, membership.admin_option::text,
       pg_get_userbyid(membership.grantor)
     );
   END LOOP;
@@ -2310,8 +2310,8 @@ BEGIN
   LOOP
     EXECUTE format(
       'GRANT %I TO %I WITH INHERIT %s, SET %s, ADMIN %s GRANTED BY %I',
-      '${role}', member_name, membership.inherit_option,
-      membership.set_option, membership.admin_option,
+      '${role}', member_name, membership.inherit_option::text,
+      membership.set_option::text, membership.admin_option::text,
       pg_get_userbyid(membership.grantor)
     );
   END LOOP;

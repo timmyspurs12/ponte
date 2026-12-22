@@ -45,6 +45,7 @@ import {
   ANCHOR_CLEARANCE_INSERT_COLUMNS,
   ANCHOR_CLEARANCE_SELECT_COLUMNS,
   ANCHOR_CLEAR_FUNCTION,
+  ANCHOR_CONFIRM_ROLE,
   ANCHOR_FINGERPRINT_FUNCTION,
   ANCHOR_FUNCTIONS,
   ANCHOR_OPERATOR_EVIDENCE_COLUMNS,
@@ -55,13 +56,16 @@ import {
   ANCHOR_TRANSITION_ROLE,
   APP_ROLE,
   APP_LOGIN_ROLE,
+  DEK_REWRAP_ROLE,
   OWNER_ROLE,
   PONTE_SCHEMA,
   REWRAP_OPERATOR_ROLE,
+  ROUTING_LOCK_ROLE,
   AIVEN_GRANTOR_ROLE,
   TRIGGER_FUNCTIONS,
   provisionDatabasePhase1,
   provisionDatabasePhase2,
+  provisioningPlanPhase1,
   provisioningPlanPhase2,
 } from "../src/server/database-provisioning";
 import { fixtureScopeAvailable } from "./helpers/fixtures";
@@ -856,6 +860,136 @@ describe("anchor submission provisioning", { skip: !provisioned }, () => {
       if (postgresGrantorCreated) {
         await superuser(pool, `DROP ROLE IF EXISTS ${AIVEN_GRANTOR_ROLE}`).catch(() => {});
       }
+      await pool.end().catch(() => {});
+      await dropDatabase(name);
+    }
+  });
+
+  /**
+   * Regression: `regrole::text` already quotes names that need it, so passing
+   * it to `format('%I')` quoted hyphenated names twice and cleanup failed with
+   * 42704. Every membership-cleanup step in the real plans runs here as a
+   * hyphenated administrator. Each scenario is rolled back, so the cluster-wide
+   * roles and memberships it creates never reach other suites.
+   */
+  test("membership cleanup handles administrator and grantor names that need quoting", async () => {
+    const { name, pool } = await freshDatabase("quoted_roles");
+    const suffix = randomUUID().slice(0, 8);
+    const admin = `probe-admin-${suffix}`;
+    const grantor = `probe-grantor-${suffix}`;
+    const targets = [ANCHOR_TRANSITION_ROLE, ANCHOR_OPERATOR_ROLE];
+    // Every role a cleanup step touches; the administrator needs ADMIN OPTION on each.
+    const adminRoles = [
+      OWNER_ROLE,
+      ROUTING_LOCK_ROLE,
+      DEK_REWRAP_ROLE,
+      ANCHOR_CONFIRM_ROLE,
+      ...targets,
+    ];
+    const options = { allowScratchSchemaCreates: true, database: name };
+    const anchorCleanupId = "membership:cleanup-anchor-self-set-memberships";
+    try {
+      await provisionDatabasePhase1(pool, { allowScratchSchemaCreates: true });
+      await applyMigrations(pool);
+      await provisionDatabasePhase2(pool, { allowScratchSchemaCreates: true });
+
+      const usesTemporaryGrant = (step: { sql: string }) =>
+        step.sql.includes("ponte_membership_snapshot");
+      const phase1Steps = provisioningPlanPhase1(options).filter(usesTemporaryGrant);
+      const phase2Steps = provisioningPlanPhase2(options).filter(usesTemporaryGrant);
+      const anchorCleanup = provisioningPlanPhase2(options).find(
+        (step) => step.id === anchorCleanupId,
+      );
+      assert.equal(phase1Steps.length, 1, "Phase 1 must have one temporary-grant step");
+      assert.ok(phase2Steps.length > 0, "Phase 2 must have owner-context steps");
+      assert.ok(anchorCleanup, "Phase 2 must include the anchor cleanup step");
+
+      const scenarios = [
+        // The self-grant makes the quoted name both member and grantor.
+        { label: "non-superuser", attributes: "NOSUPERUSER CREATEROLE", injectAs: admin },
+        // A superuser's temporary grant updates its existing ADMIN row, which
+        // exercises the restore path; its anchor rows come from another role.
+        { label: "superuser", attributes: "SUPERUSER", injectAs: grantor },
+      ];
+      const cleanupSteps = [...phase1Steps, ...phase2Steps, anchorCleanup];
+      for (const scenario of scenarios) {
+        for (const step of cleanupSteps) {
+          const context: string = `${scenario.label}, ${step.id}`;
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            await client.query(
+              `CREATE ROLE ${quoteRole(admin)} LOGIN ${scenario.attributes}`,
+            );
+            await client.query(`CREATE ROLE ${quoteRole(grantor)} NOLOGIN`);
+            await client.query(
+              `GRANT TEMPORARY ON DATABASE ${name} TO ${quoteRole(admin)}`,
+            );
+            for (const role of adminRoles) {
+              await client.query(
+                `GRANT ${role} TO ${quoteRole(admin)} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
+              );
+            }
+            for (const target of targets) {
+              await client.query(
+                `GRANT ${target} TO ${quoteRole(grantor)} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
+              );
+            }
+            const memberships = async () =>
+              (
+                await client.query(
+                  `SELECT r.rolname AS role_name, g.rolname AS grantor_name,
+                          am.admin_option, am.inherit_option, am.set_option
+                     FROM pg_auth_members am
+                     JOIN pg_roles r ON r.oid = am.roleid
+                     JOIN pg_roles m ON m.oid = am.member
+                     JOIN pg_roles g ON g.oid = am.grantor
+                    WHERE m.rolname = $1
+                    ORDER BY role_name, grantor_name`,
+                  [admin],
+                )
+              ).rows;
+            const expected = await memberships();
+            assert.equal(expected.length, adminRoles.length, `${context}: ADMIN-only rows must exist`);
+
+            if (step.id === anchorCleanupId) {
+              await client.query(
+                `SET LOCAL SESSION AUTHORIZATION ${quoteRole(scenario.injectAs)}`,
+              );
+              for (const target of targets) {
+                await client.query(
+                  `GRANT ${target} TO ${quoteRole(admin)} WITH INHERIT TRUE, SET TRUE, ADMIN FALSE`,
+                );
+              }
+              const injected = (await memberships()).filter((row) => row.set_option);
+              assert.deepEqual(
+                injected.map((row) => [row.role_name, row.grantor_name]),
+                [...targets].sort().map((target) => [target, scenario.injectAs]),
+                `${context}: stale rows must be recorded under the quoted grantor`,
+              );
+            }
+
+            await client.query(`SET LOCAL SESSION AUTHORIZATION ${quoteRole(admin)}`);
+            await client.query(step.sql);
+            assert.deepEqual(
+              await memberships(),
+              expected,
+              `${context}: cleanup must leave exactly the original ADMIN-only rows`,
+            );
+          } finally {
+            await client.query("ROLLBACK").catch(() => {});
+            client.release();
+          }
+        }
+      }
+
+      const leftovers = await superuser(
+        pool,
+        "SELECT 1 FROM pg_roles WHERE rolname = ANY($1::text[])",
+        [[admin, grantor]],
+      );
+      assert.equal(leftovers.rowCount, 0, "rollback must remove the test roles");
+    } finally {
       await pool.end().catch(() => {});
       await dropDatabase(name);
     }
