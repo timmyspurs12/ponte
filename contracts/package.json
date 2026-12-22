@@ -18,5 +18,10 @@
     "@foundry-rs/forge": "1.7.1",
     "js-sha3": "0.8.0",
     "solc": "0.8.28"
+  },
+  "overrides": {
+    "solc": {
+      "tmp": "0.2.7"
+    }
   }
 }
