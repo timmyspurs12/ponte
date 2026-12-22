@@ -1120,17 +1120,48 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
     }
   });
 
-  test("15. Temporary memberships disappear after success", async () => {
-    const { db, pool, report } = await provisionFresh();
+  test("15. Temporary memberships disappear after success, including avnadmin's unexpected self-membership", async () => {
+    const { name: db, pool } = await createFreshDb();
     try {
+      const membershipState = async () =>
+        (
+          await bootstrap.query(
+            `SELECT roleid::regrole::text AS role_name,
+                    member::regrole::text AS member_name,
+                    grantor::regrole::text AS grantor_name,
+                    admin_option, inherit_option, set_option
+               FROM pg_auth_members
+              WHERE roleid = '${OWNER_ROLE}'::regrole
+              ORDER BY member::regrole::text, grantor::regrole::text`,
+          )
+        ).rows;
+      const beforeMembershipState = await membershipState();
+
+      const membershipClient = await adminPool.connect();
+      try {
+        const identity = await membershipClient.query(`SELECT current_user AS name`);
+        assert.equal(identity.rows[0].name, ADMIN_ROLE);
+        await membershipClient.query(
+          `GRANT ${OWNER_ROLE} TO current_user WITH INHERIT TRUE, SET TRUE, ADMIN FALSE`,
+        );
+      } finally {
+        membershipClient.release();
+      }
+
+      const report = await provisionDatabasePhase1(pool, {
+        allowScratchSchemaCreates: false,
+        aivenDirect: true,
+      });
       // After successful provisioning, the exact membership graph for the
-      // admin in ponte_owner must be:
-      //   grantor=<bootstrap user> (bootstrap superuser), ADMIN=true, INH=false, SET=false
-      // The explicit self-grant row (grantor=admin) must be gone.
-      // The grantor is the bootstrap connection's actual username — in CI
-      // this is ponte, locally it may be postgres. It is NOT the temporary
-      // test administrator (ADMIN_ROLE).
+      // admin in ponte_owner must be the expected bootstrap-granted row with
+      // ADMIN=true, INHERIT=false, SET=false. The explicit self-grant row
+      // (grantor=admin) must be gone.
       const expectedGrantor = bootstrapParams!.user;
+      assert.deepEqual(
+        await membershipState(),
+        beforeMembershipState,
+        "temporary avnadmin self-membership cleanup must restore exact ponte_owner pg_auth_members state",
+      );
       const adminCheck = await bootstrap.query(
         `SELECT grantor::regrole::text AS grantor,
                 admin_option, inherit_option, set_option
@@ -1140,7 +1171,6 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
           ORDER BY grantor::regrole::text`,
       );
 
-      // No SET-enabled or INHERIT-enabled row should remain.
       assert.equal(
         adminCheck.rowCount,
         1,
@@ -1149,8 +1179,6 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       assert.equal(adminCheck.rows[0].admin_option, true, "ADMIN OPTION must be true");
       assert.equal(adminCheck.rows[0].inherit_option, false, "INHERIT must be false");
       assert.equal(adminCheck.rows[0].set_option, false, "SET must be false");
-      // The grantor is the bootstrap superuser (bootstrapParams.user), NOT
-      // the admin itself — the explicit self-grant was revoked.
       assert.equal(
         adminCheck.rows[0].grantor,
         expectedGrantor,

@@ -2113,22 +2113,24 @@ END $$;`,
   }
 
   // (9) Default-function hardening. `ALTER DEFAULT PRIVILEGES` must run under
-  //     the `ponte_owner` context. The authenticated administrator has an
-  //     automatic ADMIN OPTION membership on `ponte_owner` (grantor = the
-  //     bootstrap superuser that created the admin). A temporary SET-enabled
-  //     self-grant is created (GRANT ... WITH SET TRUE creates a second
-  //     pg_auth_members row with grantor = current_user), `SET LOCAL ROLE
-  //     ponte_owner` runs the ADP, and then the explicit self-grant is
-  //     removed with a DO block that finds the grantor of the SET=true
-  //     row and revokes with that grantor (handles the superuser case
-  //     where the grantor is the bootstrap superuser, not current_user)
-  //     — this targets
-  //     ONLY the row whose grantor is current_user, preserving the
-  //     automatic ADMIN OPTION row (grantor = postgres). All in a single
-  //     implicit transaction so a failure rolls back the whole sequence.
+  //     the `ponte_owner` context. Snapshot any pre-existing ADMIN-OPTION-only
+  //     membership before the temporary self-grant: on a superuser connection
+  //     PostgreSQL can record the new grant under the same grantor and update
+  //     that existing row instead of creating a second one. Cleanup removes
+  //     every SET-enabled row for this member/role, across all grantors, and
+  //     restores a snapshotted ADMIN-OPTION-only row if the GRANT changed it.
+  //     The temporary table is transaction-local (ON COMMIT DROP), so a
+  //     failure rolls back both the grant and the snapshot.
   steps.push({
     id: "default-privileges:revoke-public-execute",
     sql: `
+CREATE TEMP TABLE ponte_membership_snapshot ON COMMIT DROP AS
+SELECT am.grantor, am.admin_option, am.inherit_option, am.set_option
+  FROM pg_auth_members am
+ WHERE am.roleid = '${OWNER_ROLE}'::regrole
+   AND am.member = current_user::regrole
+   AND am.admin_option = true
+   AND am.set_option = false;
 GRANT ${OWNER_ROLE} TO current_user WITH INHERIT FALSE, SET TRUE;
 SET LOCAL ROLE ${OWNER_ROLE};
 ALTER DEFAULT PRIVILEGES FOR ROLE ${OWNER_ROLE}
@@ -2136,23 +2138,54 @@ ALTER DEFAULT PRIVILEGES FOR ROLE ${OWNER_ROLE}
 RESET ROLE;
 DO $$
 DECLARE
-  grantor_name text;
+  membership record;
+  member_name text := current_user;
 BEGIN
-  -- The temporary self-grant row has SET=true; the automatic ADMIN
-  -- OPTION row has SET=false. Find the grantor of the SET=true row
-  -- and revoke with that grantor. When current_user is a superuser,
-  -- PostgreSQL records the grantor as the bootstrap superuser (not
-  -- current_user), so a plain REVOKE ... GRANTED BY CURRENT_USER would miss.
-  SELECT INTO grantor_name am.grantor::regrole::text
-    FROM pg_auth_members am
-   WHERE am.roleid = '${OWNER_ROLE}'::regrole
-     AND am.member = current_user::regrole
-     AND am.set_option = true
-   LIMIT 1;
-  IF grantor_name IS NOT NULL THEN
-    EXECUTE format('REVOKE %I FROM current_user GRANTED BY %I',
-                   '${OWNER_ROLE}', grantor_name);
-  END IF;
+  -- A grant can be recorded against current_user, a provider grantor, or
+  -- the bootstrap superuser. Remove every newly SET-enabled row, using its
+  -- recorded grantor explicitly. Leave each pre-existing ADMIN-OPTION-only
+  -- row alone; the exception is a superuser's grant which changed that same
+  -- grantor row, handled by restoring its snapshotted options below.
+  FOR membership IN
+    SELECT am.grantor, pg_get_userbyid(am.grantor) AS grantor_name
+      FROM pg_auth_members am
+     WHERE am.roleid = '${OWNER_ROLE}'::regrole
+       AND am.member = current_user::regrole
+       AND am.set_option = true
+     ORDER BY am.grantor
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_temp.ponte_membership_snapshot s
+       WHERE s.grantor = membership.grantor
+    ) THEN
+      EXECUTE format('REVOKE %I FROM %I GRANTED BY %I',
+                     '${OWNER_ROLE}', member_name, membership.grantor_name);
+    END IF;
+  END LOOP;
+
+  -- A superuser grant may have updated the pre-existing ADMIN row because
+  -- PostgreSQL records both grants under the bootstrap superuser. Restore
+  -- only rows whose options actually changed; ordinary Aiven execution does
+  -- not need to impersonate the provider's grantor.
+  FOR membership IN
+    SELECT s.*
+      FROM pg_temp.ponte_membership_snapshot s
+      JOIN pg_auth_members am
+        ON am.roleid = '${OWNER_ROLE}'::regrole
+       AND am.member = current_user::regrole
+       AND am.grantor = s.grantor
+     WHERE am.admin_option IS DISTINCT FROM s.admin_option
+        OR am.inherit_option IS DISTINCT FROM s.inherit_option
+        OR am.set_option IS DISTINCT FROM s.set_option
+     ORDER BY s.grantor
+  LOOP
+    EXECUTE format(
+      'GRANT %I TO %I WITH INHERIT %s, SET %s, ADMIN %s GRANTED BY %I',
+      '${OWNER_ROLE}', member_name, membership.inherit_option::text,
+      membership.set_option::text, membership.admin_option::text,
+      pg_get_userbyid(membership.grantor)
+    );
+  END LOOP;
 END $$;`,
   });
 
@@ -2203,23 +2236,20 @@ export function provisioningPlanPhase2(
    * functions owned by a different role.
    *
    * Each block therefore:
-   *   1. creates a TEMPORARY SET-enabled self-grant to the owning role
-   *      (`GRANT <role> TO current_user WITH SET TRUE`) — a distinct
-   *      `pg_auth_members` row whose grantor is `current_user`;
+   *   1. snapshots pre-existing ADMIN-OPTION-only memberships for the
+   *      connecting identity, then creates its temporary SET-enabled grant;
    *   2. `SET LOCAL ROLE <role>` so the inner statements run as the owner;
    *   3. runs the inner statements;
    *   4. `RESET ROLE` back to the connecting identity;
-   *   5. removes the temporary self-grant with a DO block that finds
-   *      the grantor of the SET=true row and revokes with that grantor
-   *      (handles the superuser case), which targets only the row this
-   *      block created and
-   *      leaves the automatic ADMIN OPTION membership (grantor = bootstrap
-   *      superuser) intact.
+   *   5. removes every SET-enabled membership for that identity/role, using
+   *      each row's recorded grantor. If a superuser grant updated a valid
+   *      ADMIN-OPTION-only row in place (same grantor), cleanup restores its
+   *      original options instead of dropping it.
    *
    * The whole block is a single multi-statement query, i.e. one implicit
-   * transaction. A failure rolls back the temporary grant with the inner
-   * statements; a success removes it explicitly before COMMIT. No temporary
-   * membership survives a completed or failed Phase 2 run.
+   * transaction. A failure rolls back the temporary grant and snapshot with
+   * the inner statements; a success removes temporary rows before COMMIT. No
+   * temporary membership survives a completed or failed Phase 2 run.
    */
   const ownerBlock = (
     role: string,
@@ -2227,27 +2257,64 @@ export function provisioningPlanPhase2(
     inner: string,
   ): ProvisioningStep => ({
     id,
-    sql: `GRANT ${role} TO current_user WITH INHERIT FALSE, SET TRUE;
+    sql: `CREATE TEMP TABLE ponte_membership_snapshot ON COMMIT DROP AS
+SELECT am.grantor, am.admin_option, am.inherit_option, am.set_option
+  FROM pg_auth_members am
+ WHERE am.roleid = '${role}'::regrole
+   AND am.member = current_user::regrole
+   AND am.admin_option = true
+   AND am.set_option = false;
+GRANT ${role} TO current_user WITH INHERIT FALSE, SET TRUE;
 SET LOCAL ROLE ${role};
 ${inner}
 RESET ROLE;
 DO $$
 DECLARE
-  grantor_name text;
+  membership record;
+  member_name text := current_user;
 BEGIN
-  -- Find the grantor of the temporary SET=true self-grant row and
-  -- revoke with that grantor. When current_user is a superuser, the
-  -- grantor is the bootstrap superuser, not current_user.
-  SELECT INTO grantor_name am.grantor::regrole::text
-    FROM pg_auth_members am
-   WHERE am.roleid = '${role}'::regrole
-     AND am.member = current_user::regrole
-     AND am.set_option = true
-   LIMIT 1;
-  IF grantor_name IS NOT NULL THEN
-    EXECUTE format('REVOKE %I FROM current_user GRANTED BY %I',
-                   '${role}', grantor_name);
-  END IF;
+  -- Remove every SET-enabled row for this member and target role. The
+  -- recorded grantor can differ across rows, so iterate deterministically;
+  -- ADMIN-OPTION-only rows from the snapshot are intentionally retained.
+  FOR membership IN
+    SELECT am.grantor, pg_get_userbyid(am.grantor) AS grantor_name
+      FROM pg_auth_members am
+     WHERE am.roleid = '${role}'::regrole
+       AND am.member = current_user::regrole
+       AND am.set_option = true
+     ORDER BY am.grantor
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_temp.ponte_membership_snapshot s
+       WHERE s.grantor = membership.grantor
+    ) THEN
+      EXECUTE format('REVOKE %I FROM %I GRANTED BY %I',
+                     '${role}', member_name, membership.grantor_name);
+    END IF;
+  END LOOP;
+
+  -- A superuser's temporary grant may update an existing membership row
+  -- under the same grantor. Restore that row's exact prior options rather
+  -- than revoking the legitimate ADMIN OPTION membership.
+  FOR membership IN
+    SELECT s.*
+      FROM pg_temp.ponte_membership_snapshot s
+      JOIN pg_auth_members am
+        ON am.roleid = '${role}'::regrole
+       AND am.member = current_user::regrole
+       AND am.grantor = s.grantor
+     WHERE am.admin_option IS DISTINCT FROM s.admin_option
+        OR am.inherit_option IS DISTINCT FROM s.inherit_option
+        OR am.set_option IS DISTINCT FROM s.set_option
+     ORDER BY s.grantor
+  LOOP
+    EXECUTE format(
+      'GRANT %I TO %I WITH INHERIT %s, SET %s, ADMIN %s GRANTED BY %I',
+      '${role}', member_name, membership.inherit_option::text,
+      membership.set_option::text, membership.admin_option::text,
+      pg_get_userbyid(membership.grantor)
+    );
+  END LOOP;
 END $$;`,
   });
 
@@ -3230,6 +3297,37 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'a privileged rewrap role is SET ROLE reachable from ponte_app';
   END IF;
+END $$;`,
+  });
+
+  // Remove stale administrator self-memberships on both PR-A anchor roles
+  // before their exact catalogue verification. Aiven can retain distinct
+  // pg_auth_members rows per grantor; remove every SET-enabled row for the
+  // connecting identity with its recorded grantor. The legitimate
+  // ADMIN-OPTION-only rows (SET=false) and permanent ponte_owner memberships
+  // are outside this predicate and remain intact. This is intentionally
+  // scoped to these two roles and never uses CASCADE.
+  steps.push({
+    id: "membership:cleanup-anchor-self-set-memberships",
+    sql: `
+DO $$
+DECLARE
+  membership record;
+  member_name text := current_user;
+BEGIN
+  FOR membership IN
+    SELECT am.roleid::regrole::text AS role_name,
+           pg_get_userbyid(am.grantor) AS grantor_name
+      FROM pg_auth_members am
+     WHERE am.roleid IN ('${ANCHOR_TRANSITION_ROLE}'::regrole,
+                         '${ANCHOR_OPERATOR_ROLE}'::regrole)
+       AND am.member = current_user::regrole
+       AND am.set_option = true
+     ORDER BY am.roleid, am.grantor
+  LOOP
+    EXECUTE format('REVOKE %I FROM %I GRANTED BY %I',
+                   membership.role_name, member_name, membership.grantor_name);
+  END LOOP;
 END $$;`,
   });
 
