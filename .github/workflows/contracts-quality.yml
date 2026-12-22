@@ -1,0 +1,48 @@
+name: Contracts quality
+# Independent quality gate for the Solidity package in contracts/. There are
+# deliberately no path filters: the check must report on every pull request
+# targeting main, including those that do not touch contracts/.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: contracts-quality-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  contracts-quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      # Actions are pinned to the immutable SHAs already used in this repository.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      # Install scripts stay disabled: tools/forge.mjs resolves the locked
+      # platform-specific Forge binary directly.
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+      - name: Audit dependencies
+        run: npm audit --audit-level=low
+      - name: Check Solidity formatting
+        run: npm run fmt:check
+      - name: Clean build artifacts
+        run: npm run forge -- clean
+      - name: Compile contracts
+        run: npm run build
+      - name: Run contract tests
+        run: npm test
+      - name: Run deployment-tooling tests
+        run: npm run test:deployment
