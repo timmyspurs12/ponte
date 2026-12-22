@@ -211,11 +211,11 @@ before(async () => {
   }
   // Round 6: Phase 1 NOINHERIT reconciliation requires the connected
   // non-superuser provisioner to hold ADMIN OPTION on ponte_rewrap_operator.
-  // Grant it (with SET FALSE) so Phase 1 can ALTER ROLE
-  // ponte_rewrap_operator NOINHERIT.
+  // Grant it in the automatic ADMIN-only shape (no INHERIT, no SET), the
+  // only one the membership guard accepts from a non-avnadmin provisioner.
   await bootstrap
     .query(
-      `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH ADMIN TRUE, SET FALSE`,
+      `GRANT ${REWRAP_OPERATOR_ROLE} TO ${ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
     )
     .catch(() => {});
 });

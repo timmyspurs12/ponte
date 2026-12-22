@@ -1074,6 +1074,206 @@ export type ProvisioningOptions = {
 };
 
 /**
+ * The complete set of permanent memberships in the PONTE identity graph, each
+ * with ADMIN FALSE. Every other membership row touching a role in
+ * `MEMBERSHIP_GUARDED_ROLES` must match one of the narrow administrative
+ * shapes documented on `managedRoleMembershipGuard`.
+ */
+export const PERMANENT_MEMBERSHIPS = [
+  { member: APP_LOGIN_ROLE, role: APP_ROLE, inherit: true, set: false },
+  { member: MIGRATOR_ROLE, role: OWNER_ROLE, inherit: false, set: true },
+  { member: OWNER_ROLE, role: ROUTING_LOCK_ROLE, inherit: false, set: true },
+  { member: OWNER_ROLE, role: ANCHOR_TRANSITION_ROLE, inherit: false, set: true },
+  { member: OWNER_ROLE, role: ANCHOR_OPERATOR_ROLE, inherit: false, set: true },
+  { member: OWNER_ROLE, role: ANCHOR_CONFIRM_ROLE, inherit: false, set: true },
+] as const;
+
+/** Roles whose memberships are verified exactly, in both directions. */
+export const MEMBERSHIP_GUARDED_ROLES = [
+  OWNER_ROLE,
+  APP_ROLE,
+  MIGRATOR_ROLE,
+  APP_LOGIN_ROLE,
+  REWRAP_OPERATOR_ROLE,
+] as const;
+
+/** Step ids of the membership guard: first and last thing each phase checks. */
+export const MEMBERSHIP_PREFLIGHT_STEP = "preflight:managed-role-memberships";
+export const MEMBERSHIP_VERIFY_STEP = "verify:managed-role-memberships";
+
+/**
+ * OID of PostgreSQL's bootstrap superuser (`BOOTSTRAP_SUPERUSERID`). It is
+ * fixed by the server, whatever the role is called: `postgres` on Aiven,
+ * `ponte` in CI. PostgreSQL records it as the grantor of every membership
+ * granted by a superuser and of the automatic ADMIN OPTION row a CREATEROLE
+ * administrator receives on each role it creates.
+ */
+const BOOTSTRAP_SUPERUSER_OID = 10;
+
+/**
+ * SQL predicate over `pg_auth_members am`: the ADMIN-only row PostgreSQL
+ * itself gives a CREATEROLE administrator on a role it created. It conveys
+ * neither inheritance nor SET ROLE.
+ */
+const AUTOMATIC_ADMIN_ROW = `am.admin_option AND NOT am.inherit_option
+        AND NOT am.set_option AND am.grantor = ${BOOTSTRAP_SUPERUSER_OID}`;
+
+/**
+ * Builds the read-only, fail-closed membership guard.
+ *
+ * Reads every `pg_auth_members` row in which a guarded role is the granted
+ * role OR the member, and raises on the first row (deterministic order) that
+ * is not exactly one of:
+ *
+ *   1. a `PERMANENT_MEMBERSHIPS` edge with its exact options, granted by the
+ *      bootstrap superuser or the connected provisioner;
+ *   2. the Aiven control-plane row: `avnadmin` in a provider-managed login,
+ *      ADMIN/INHERIT/SET all true, granted by the `postgres` superuser;
+ *   3. the `postgres` superuser holding ADMIN OPTION on a provider-managed
+ *      login, granted by the bootstrap superuser (it needs the row to be the
+ *      grantor of (2) when it is not itself the bootstrap superuser);
+ *   4. the connected provisioner's automatic ADMIN-only row — except
+ *      `avnadmin` on a provider-managed login, which must match (2);
+ *   5. preflight only: the provisioner's own SET-enabled self-grant on
+ *      `ponte_owner`, i.e. residue of a temporary elevation that the
+ *      owner-context steps already clean up.
+ *
+ * Because all five allowances name the grantor, a second row for an approved
+ * pair issued by anyone else is also rejected. The guard never grants or
+ * revokes. Messages carry only role names and options, and a role name that
+ * is not a plain identifier is replaced by a placeholder.
+ *
+ * `requirePermanent` additionally fails when an approved edge is absent.
+ * It is off only for the Phase 1 preflight, which runs before they exist.
+ */
+function managedRoleMembershipGuard(
+  id: string,
+  options: { requirePermanent: boolean; allowOwnElevation: boolean },
+): ProvisioningStep {
+  const guarded = arrayLiteral(MEMBERSHIP_GUARDED_ROLES);
+  const providerLogins = arrayLiteral(PROVIDER_MANAGED_LOGIN_ROLES);
+  const permanent = PERMANENT_MEMBERSHIPS.map(
+    (edge) =>
+      `('${edge.member}', '${edge.role}', ${edge.inherit}, ${edge.set})`,
+  ).join(",\n      ");
+  const safeName = (expression: string) =>
+    `CASE WHEN ${expression} ~ '^[A-Za-z_][A-Za-z0-9_-]*$' THEN ${expression} ELSE '<non-standard role name>' END`;
+
+  return {
+    id,
+    sql: `
+DO $$
+DECLARE
+  v_superuser boolean;
+  v_bad record;
+  v_problem text;
+BEGIN
+  SELECT rolsuper INTO v_superuser FROM pg_roles WHERE rolname = current_user;
+
+  WITH permanent(member_name, role_name, inherit_option, set_option) AS (
+    VALUES
+      ${permanent}
+  )
+  SELECT r.rolname::text AS role_name,
+         m.rolname::text AS member_name,
+         COALESCE(g.rolname::text, 'unknown') AS grantor_name,
+         am.admin_option, am.inherit_option, am.set_option,
+         r.rolname = ANY(${guarded}) AS role_is_guarded,
+         m.rolname = '${AIVEN_ADMIN_ROLE}' AND r.rolname = ANY(${providerLogins}) AS is_aiven,
+         EXISTS (SELECT 1 FROM permanent p
+                  WHERE p.member_name = m.rolname AND p.role_name = r.rolname) AS is_permanent,
+         count(*) OVER () AS total
+    INTO v_bad
+    FROM pg_auth_members am
+    JOIN pg_roles r ON r.oid = am.roleid
+    JOIN pg_roles m ON m.oid = am.member
+    LEFT JOIN pg_roles g ON g.oid = am.grantor
+   WHERE (r.rolname = ANY(${guarded}) OR m.rolname = ANY(${guarded}))
+     -- (1) Permanent PONTE edge.
+     AND NOT (
+       EXISTS (SELECT 1 FROM permanent p
+                WHERE p.member_name = m.rolname AND p.role_name = r.rolname
+                  AND p.inherit_option = am.inherit_option
+                  AND p.set_option = am.set_option)
+       AND NOT am.admin_option
+       AND (am.grantor = ${BOOTSTRAP_SUPERUSER_OID} OR g.rolname IS NOT DISTINCT FROM current_user))
+     -- (2) Aiven control-plane administrator row.
+     AND NOT (
+       m.rolname = '${AIVEN_ADMIN_ROLE}' AND r.rolname = ANY(${providerLogins})
+       AND am.admin_option AND am.inherit_option AND am.set_option
+       AND g.rolname IS NOT DISTINCT FROM '${AIVEN_GRANTOR_ROLE}' AND COALESCE(g.rolsuper, false))
+     -- (3) The Aiven grantor superuser's own ADMIN OPTION row.
+     AND NOT (
+       m.rolname = '${AIVEN_GRANTOR_ROLE}' AND m.rolsuper AND r.rolname = ANY(${providerLogins})
+       AND am.admin_option AND am.grantor = ${BOOTSTRAP_SUPERUSER_OID})
+     -- (4) The provisioner's automatic ADMIN-only row.
+     AND NOT (
+       m.rolname = current_user
+       AND ${AUTOMATIC_ADMIN_ROW}
+       AND NOT (m.rolname = '${AIVEN_ADMIN_ROLE}' AND r.rolname = ANY(${providerLogins})))${
+         options.allowOwnElevation
+           ? `
+     -- (5) Residue of the provisioner's own temporary owner elevation.
+     AND NOT (
+       r.rolname = '${OWNER_ROLE}' AND m.rolname = current_user
+       AND am.set_option AND NOT am.admin_option
+       AND (g.rolname IS NOT DISTINCT FROM current_user
+            OR (v_superuser AND am.grantor = ${BOOTSTRAP_SUPERUSER_OID})))`
+           : ""
+       }
+   -- Unknown identities first, then approved pairs with a wrong shape.
+   ORDER BY is_aiven, is_permanent, r.rolname, m.rolname, g.rolname
+   LIMIT 1;
+
+  IF FOUND THEN
+    v_problem := CASE
+      WHEN v_bad.is_aiven THEN
+        v_bad.role_name || ' has an Aiven administrator membership with unexpected options or an unexpected grantor'
+      WHEN v_bad.is_permanent THEN
+        v_bad.member_name || ' membership of ' || v_bad.role_name || ' has unexpected options or an unexpected grantor'
+      WHEN v_bad.role_is_guarded THEN
+        v_bad.role_name || ' has unexpected members'
+      ELSE
+        v_bad.member_name || ' has an unexpected parent membership'
+    END;
+    RAISE EXCEPTION
+      '%: member %, role %, grantor %, ADMIN=%, INHERIT=%, SET=%; % unexpected row(s); nothing was revoked. Review pg_auth_members and reconcile manually',
+      v_problem,
+      ${safeName("v_bad.member_name")},
+      ${safeName("v_bad.role_name")},
+      ${safeName("v_bad.grantor_name")},
+      v_bad.admin_option::text, v_bad.inherit_option::text,
+      v_bad.set_option::text
+        || CASE WHEN v_bad.admin_option AND NOT v_bad.inherit_option AND NOT v_bad.set_option
+                THEN ' (ADMIN-only membership)' ELSE '' END,
+      v_bad.total;
+  END IF;${
+    options.requirePermanent
+      ? `
+
+  SELECT p.member_name, p.role_name INTO v_bad
+    FROM (VALUES
+      ${permanent}
+    ) AS p(member_name, role_name, inherit_option, set_option)
+   WHERE NOT EXISTS (
+     SELECT 1 FROM pg_auth_members am
+       JOIN pg_roles r ON r.oid = am.roleid
+       JOIN pg_roles m ON m.oid = am.member
+      WHERE m.rolname = p.member_name AND r.rolname = p.role_name)
+   ORDER BY p.role_name, p.member_name
+   LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION
+      'approved membership of % in % is missing; run Phase 1 provisioning',
+      v_bad.member_name, v_bad.role_name;
+  END IF;`
+      : ""
+  }
+END $$;`,
+  };
+}
+
+/**
  * Phase 1 plan — the pre-migration bootstrap.
  *
  * Ordering is load-bearing: the version guard runs first (the membership
@@ -1211,6 +1411,15 @@ BEGIN
   END IF;
 END $$;`,
   });
+
+  // (2c2) Exact, bidirectional membership preflight. Read-only, and before
+  //       the first mutation of the phase.
+  steps.push(
+    managedRoleMembershipGuard(MEMBERSHIP_PREFLIGHT_STEP, {
+      requirePermanent: false,
+      allowOwnElevation: true,
+    }),
+  );
 
   // (2d) NOINHERIT establishment for `ponte_rewrap_operator`. The live
   //      Aiven creation process has not been shown to create the rewrap
@@ -1764,9 +1973,9 @@ DO $$ BEGIN
     -- (ADMIN=true, INHERIT=true, SET=true, grantor=postgres superuser).
     -- Reject every other member, EXCEPT the current provisioner's own
     -- automatic ADMIN OPTION (PostgreSQL auto-grants ADMIN OPTION to a
-    -- CREATEROLE user on every role it creates; the CI superuser ponte
-    -- gets this on ponte_rewrap_operator when it creates the fixture).
-    -- The provisioner's own ADMIN OPTION row is safe and expected.
+    -- CREATEROLE user on every role it creates). That exemption is limited
+    -- to the exact automatic row: ADMIN only, no INHERIT, no SET, granted
+    -- by the bootstrap superuser.
     -- The Aiven bootstrap superuser (postgres) is also permitted as a
     -- member ONLY when it is a superuser: it holds ADMIN OPTION on each
     -- provider login as the prerequisite for the GRANTED BY grantor
@@ -1778,7 +1987,7 @@ DO $$ BEGIN
       JOIN pg_roles m ON m.oid = am.member
       WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
         AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
-        AND m.rolname <> current_user
+        AND NOT (m.rolname = current_user AND ${AUTOMATIC_ADMIN_ROW})
         AND NOT (m.rolname = '${AIVEN_GRANTOR_ROLE}' AND m.rolsuper)
     ) THEN
       RAISE EXCEPTION
@@ -1911,7 +2120,8 @@ END $$;`,
   });
 
   // (5) Membership options, stated on every run. A bare `GRANT` leaves stored
-  //     options untouched, and an explicit `GRANT` *corrects* drifted ones.
+  //     options untouched, so they are explicit here. Drifted options do not
+  //     reach this point: the membership preflight has already rejected them.
   //     These are the ONLY permanent memberships in the PONTE identity graph.
   steps.push({
     id: "membership:app-login",
@@ -1994,7 +2204,7 @@ DO $$ BEGIN
     JOIN pg_roles m ON m.oid = am.member
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
       AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
-      AND m.rolname <> current_user
+      AND NOT (m.rolname = current_user AND ${AUTOMATIC_ADMIN_ROW})
       AND NOT (m.rolname = '${AIVEN_GRANTOR_ROLE}' AND m.rolsuper)
   ) THEN
     RAISE EXCEPTION
@@ -2189,6 +2399,15 @@ BEGIN
 END $$;`,
   });
 
+  // (10) Final membership verification. Strict: every approved edge exists
+  //      and no temporary elevation row survived the phase.
+  steps.push(
+    managedRoleMembershipGuard(MEMBERSHIP_VERIFY_STEP, {
+      requirePermanent: true,
+      allowOwnElevation: false,
+    }),
+  );
+
   return steps;
 }
 
@@ -2317,6 +2536,14 @@ BEGIN
   END LOOP;
 END $$;`,
   });
+
+  // (0) Exact, bidirectional membership preflight, before any mutation.
+  steps.push(
+    managedRoleMembershipGuard(MEMBERSHIP_PREFLIGHT_STEP, {
+      requirePermanent: true,
+      allowOwnElevation: true,
+    }),
+  );
 
   // (1) Application schema reachability. This is the ONLY schema-level grant
   //     in Phase 2 and it runs as the connecting administrator (the database
@@ -3166,7 +3393,9 @@ BEGIN
   --     service administrator (explicitly identified as avnadmin, not an
   --     arbitrary current_user) with the observed Aiven ADMIN OPTION
   --     membership (grantor=postgres superuser, ADMIN=true, INHERIT=true,
-  --     SET=true). Every other member is rejected, and every row for the
+  --     SET=true). Every other member is rejected (including the
+  --     provisioner, unless its row is exactly the automatic ADMIN-only
+  --     one), and every row for the
   --     permitted administrator must match the expected options and
   --     grantor. ponte_app_login has exactly one membership (ponte_app)
   --     with INHERIT TRUE, SET FALSE, ADMIN FALSE; ponte_app has no
@@ -3194,7 +3423,7 @@ BEGIN
     JOIN pg_roles m ON m.oid = am.member
     WHERE am.roleid = '${REWRAP_OPERATOR_ROLE}'::regrole
       AND m.rolname <> '${AIVEN_ADMIN_ROLE}'
-      AND m.rolname <> current_user
+      AND NOT (m.rolname = current_user AND ${AUTOMATIC_ADMIN_ROW})
       AND NOT (m.rolname = '${AIVEN_GRANTOR_ROLE}' AND m.rolsuper)) THEN
     RAISE EXCEPTION 'ponte_rewrap_operator has unexpected members';
   END IF;
@@ -4481,6 +4710,15 @@ BEGIN
 END $$;`,
   });
 
+  // (final) Final membership verification. Strict: every approved edge exists
+  //      and no temporary elevation row survived the phase.
+  steps.push(
+    managedRoleMembershipGuard(MEMBERSHIP_VERIFY_STEP, {
+      requirePermanent: true,
+      allowOwnElevation: false,
+    }),
+  );
+
   // `database` is unused in Phase 2 but kept in the signature so both phases
   // share one options type.
   void database;
@@ -4714,7 +4952,20 @@ export async function applyProvisioningPhase1(
   const steps = provisioningPlanPhase1(options);
   const stepsApplied: string[] = [];
   for (const step of steps) {
-    await client.query(step.sql);
+    try {
+      await client.query(step.sql);
+    } catch (error) {
+      // The membership guard's message is what tells the operator which row
+      // to reconcile, so it is typed for sanitized display by the runner.
+      // Every other Phase 1 failure keeps its existing, untyped contract.
+      if (
+        step.id === MEMBERSHIP_PREFLIGHT_STEP ||
+        step.id === MEMBERSHIP_VERIFY_STEP
+      ) {
+        throw ProvisioningFailureError.wrap("phase1", step.id, step.id, error);
+      }
+      throw error;
+    }
     stepsApplied.push(step.id);
   }
   return readProvisioningReport(client, { stepsApplied, phase: "phase1" });

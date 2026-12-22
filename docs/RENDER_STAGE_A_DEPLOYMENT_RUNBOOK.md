@@ -1598,6 +1598,15 @@ with the PostgreSQL default `INHERIT=true` (as observed for
 
 Only NOINHERIT is altered. Passwords, LOGIN, SUPERUSER, CREATEDB,
 CREATEROLE, REPLICATION, and BYPASSRLS are never changed by this step.
+This is the single approved exception to read-only verification of
+provider-managed logins; its limits are recorded in
+`docs/PHASE2C2B_PRIVILEGE_MODEL.md`.
+
+**Membership verification failures.** Both phases stop before changing
+anything when a managed role has an unapproved membership, option or
+grantor (step `preflight:managed-role-memberships`). The error names the
+row. Nothing is revoked automatically; follow the reconciliation steps in
+`docs/PHASE2C2B_PRIVILEGE_MODEL.md` and re-run the phase.
 
 **Backward compatibility.** When the Aiven administrator membership is
 absent (e.g. Neon, or an Aiven service where the control plane has not

@@ -29,6 +29,56 @@ being dormant — is described in
 `SET LOCAL ROLE` is transaction-scoped, so a pooled connection returned to the
 pool is never left elevated. No code path issues a session-level `SET ROLE`.
 
+## Membership verification (Phase 1 and Phase 2)
+
+Provisioning verifies every `pg_auth_members` row that touches `ponte_owner`,
+`ponte_app`, `ponte_migrator`, `ponte_app_login` or `ponte_rewrap_operator`, in
+**both directions** (who is a member of the role, and what the role is a member
+of). It runs before the first change of each phase
+(`preflight:managed-role-memberships`) and again as the last step
+(`verify:managed-role-memberships`). Member, options **and grantor** must match
+one of these rows; anything else stops the run.
+
+| Member | Role | ADMIN | INHERIT | SET | Grantor |
+| --- | --- | --- | --- | --- | --- |
+| `ponte_app_login` | `ponte_app` | false | true | false | bootstrap superuser or provisioner |
+| `ponte_migrator` | `ponte_owner` | false | false | true | bootstrap superuser or provisioner |
+| `ponte_owner` | `ponte_routing_lock`, `ponte_anchor_transition`, `ponte_anchor_operator`, `ponte_anchor_confirm` | false | false | true | bootstrap superuser or provisioner |
+| `avnadmin` (Aiven) | the three provider-managed logins | true | true | true | `postgres`, a superuser |
+| `postgres`, a superuser | the three provider-managed logins | true | any | any | bootstrap superuser |
+| connected provisioner | any role above, except `avnadmin` on a provider-managed login | true | false | false | bootstrap superuser |
+
+"Bootstrap superuser" is the role with OID 10: `postgres` on Aiven, `ponte` in
+CI. The last row is the one PostgreSQL creates automatically for a `CREATEROLE`
+administrator; it conveys neither inheritance nor `SET ROLE`. The preflight
+additionally tolerates a leftover SET-enabled self-grant of `ponte_owner` by
+the provisioner, because the owner-context steps remove their own temporary
+elevation; the final check does not.
+
+**Provisioning never revokes or corrects an unexpected membership.** The error
+names the member, role, grantor and options. To reconcile, find out who made
+the grant and why, then remove it deliberately as its grantor
+(`REVOKE <role> FROM <member> GRANTED BY <grantor>`), or through the provider
+control plane for provider-managed logins, and re-run the phase.
+
+### Approved exception: `ponte_rewrap_operator NOINHERIT`
+
+Provider-managed logins are otherwise verified read-only. One change is
+approved: Phase 1 step `establish-role:rewrap-operator-noinherit` runs
+`ALTER ROLE ponte_rewrap_operator NOINHERIT`, because the provider may create
+the login with the PostgreSQL default `INHERIT` and the operator must never
+inherit from a role it is wrongly added to. Its limits:
+
+- `NOINHERIT` on `ponte_rewrap_operator` is the only attribute PONTE alters on
+  any provider-managed login. Password, `LOGIN`, `SUPERUSER`, `CREATEDB`,
+  `CREATEROLE`, `REPLICATION` and `BYPASSRLS` are never changed.
+- A non-superuser provisioner must hold `CREATEROLE` and `ADMIN OPTION` on the
+  role; in `aiven-direct` mode it must also be `avnadmin`.
+- The step reads the catalogue back and fails unless `rolinherit = false`.
+
+Extending this exception to another attribute or login needs a new security
+decision. `tests-backend/managed-role-membership-guards.test.ts` pins it.
+
 ## Schema and database ACL
 
 - `ponte_owner` owns the schema and every object; `GRANT USAGE, CREATE ON SCHEMA`
