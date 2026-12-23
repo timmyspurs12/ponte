@@ -521,6 +521,236 @@ describe(
       );
     });
 
+    test("the superuser provisioner's own ponte_owner row must be exactly the temporary elevation", async () => {
+      // Revoking an ADMIN row cascades to the migrator edge, which the same
+      // superuser granted, so the fixture puts that edge back.
+      const undoOwnRow = () =>
+        run([
+          `REVOKE ${OWNER_ROLE} FROM ${bootstrapUser} CASCADE`,
+          `GRANT ${OWNER_ROLE} TO ${MIGRATOR_ROLE} WITH INHERIT FALSE, SET TRUE`,
+        ]);
+
+      // Every option combination except the elevation itself (SET only) and
+      // PostgreSQL's automatic ADMIN-only row.
+      for (const shape of [
+        { inherit: false, set: false, admin: false },
+        { inherit: true, set: false, admin: false },
+        { inherit: true, set: true, admin: false },
+        { inherit: false, set: true, admin: true },
+        { inherit: true, set: false, admin: true },
+        { inherit: true, set: true, admin: true },
+      ]) {
+        await refusedByBothPhases({
+          label: `provisioner in ${OWNER_ROLE} ${withOptions(shape)}`,
+          inject: () =>
+            run([
+              `GRANT ${OWNER_ROLE} TO ${bootstrapUser} ${withOptions(shape)}`,
+            ]),
+          undo: undoOwnRow,
+          expected: new RegExp(
+            `${OWNER_ROLE} has unexpected members: member ${bootstrapUser}, role ${OWNER_ROLE}, grantor ${bootstrapUser}, ADMIN=${shape.admin}, INHERIT=${shape.inherit}, SET=${shape.set}`,
+          ),
+        });
+      }
+
+      // Exact options, but granted by a third party. Its own ADMIN row is the
+      // second unexpected row; the elevation-shaped one must be counted too.
+      await refusedByBothPhases({
+        label: `provisioner in ${OWNER_ROLE} granted by ${OUTSIDER}`,
+        inject: async () => {
+          await run([
+            `GRANT ${OWNER_ROLE} TO ${OUTSIDER} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
+          ]);
+          await run(
+            [`GRANT ${OWNER_ROLE} TO ${bootstrapUser} WITH INHERIT FALSE, SET TRUE`],
+            OUTSIDER,
+          );
+        },
+        undo: () => run([`REVOKE ${OWNER_ROLE} FROM ${OUTSIDER} CASCADE`]),
+        expected: /2 unexpected row\(s\)/,
+      });
+
+      // The exact elevation is still tolerated and cleaned up by both phases.
+      for (const provision of [provisionDatabasePhase1, provisionDatabasePhase2]) {
+        await run([
+          `GRANT ${OWNER_ROLE} TO ${bootstrapUser} WITH INHERIT FALSE, SET TRUE`,
+        ]);
+        assert.equal((await graph()).length, initialGraph.length + 1);
+        await provision(bootstrap, options);
+        assert.deepEqual(await graph(), initialGraph);
+      }
+    });
+
+    test("a non-superuser provisioner's own ponte_owner row must be exactly the temporary elevation", async () => {
+      await withAdministrator(
+        NEON_ADMIN,
+        () =>
+          run([
+            `GRANT ${REWRAP_OPERATOR_ROLE} TO ${NEON_ADMIN} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
+          ]),
+        async (pool) => {
+          await provisionDatabasePhase1(pool, options);
+          await applyMigrations(pool);
+          await provisionDatabasePhase2(pool, options);
+          const clean = await graph();
+          const phases = [
+            ["Phase 1", () => provisionDatabasePhase1(pool, options)],
+            ["Phase 2", () => provisionDatabasePhase2(pool, options)],
+          ] as const;
+          const refused = async (label: string, expected: RegExp) => {
+            for (const [phase, provision] of phases) {
+              await assertRefused(provision, expected, `${label} (${phase})`);
+            }
+          };
+
+          // Self-granted, as the real elevation is, with wrong options.
+          for (const [inherit, set] of [
+            [true, true],
+            [true, false],
+            [false, false],
+          ]) {
+            await pool.query(
+              `GRANT ${OWNER_ROLE} TO current_user WITH INHERIT ${inherit}, SET ${set}`,
+            );
+            await refused(
+              `self-grant INHERIT ${inherit}, SET ${set}`,
+              new RegExp(
+                `${OWNER_ROLE} has unexpected members: member ${NEON_ADMIN}, role ${OWNER_ROLE}, grantor ${NEON_ADMIN}, ADMIN=false, INHERIT=${inherit}, SET=${set}; 1 unexpected`,
+              ),
+            );
+            await pool.query(
+              `REVOKE ${OWNER_ROLE} FROM ${NEON_ADMIN} GRANTED BY ${NEON_ADMIN}`,
+            );
+          }
+          assert.deepEqual(await graph(), clean);
+
+          // Exact options, wrong grantor: a third party.
+          await run([
+            `GRANT ${OWNER_ROLE} TO ${OUTSIDER} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
+          ]);
+          await run(
+            [`GRANT ${OWNER_ROLE} TO ${NEON_ADMIN} WITH INHERIT FALSE, SET TRUE`],
+            OUTSIDER,
+          );
+          await refused(`granted by ${OUTSIDER}`, /2 unexpected row\(s\)/);
+          await run([`REVOKE ${OWNER_ROLE} FROM ${OUTSIDER} CASCADE`]);
+          assert.deepEqual(await graph(), clean);
+
+          // The exact elevation is tolerated and cleaned up by both phases.
+          for (const [phase, provision] of phases) {
+            await pool.query(
+              `GRANT ${OWNER_ROLE} TO current_user WITH INHERIT FALSE, SET TRUE`,
+            );
+            assert.equal((await graph()).length, clean.length + 1, phase);
+            await provision();
+            assert.deepEqual(await graph(), clean, phase);
+          }
+
+          // Exact options, wrong grantor: the bootstrap superuser. That grant
+          // would merge into the automatic ADMIN row, so replace the row.
+          await run([
+            `REVOKE ${OWNER_ROLE} FROM ${NEON_ADMIN} CASCADE`,
+            `GRANT ${OWNER_ROLE} TO ${NEON_ADMIN} WITH INHERIT FALSE, SET TRUE`,
+          ]);
+          await refused(
+            `granted by ${bootstrapUser}`,
+            new RegExp(
+              `${OWNER_ROLE} has unexpected members: member ${NEON_ADMIN}, role ${OWNER_ROLE}, grantor ${bootstrapUser}, ADMIN=false, INHERIT=false, SET=true`,
+            ),
+          );
+        },
+      );
+    });
+
+    test("provisioner exceptions never cover a managed role, so they cannot mask a wrong permanent edge", async () => {
+      const database = new URL(bootstrapUrl!).pathname.slice(1);
+      const guards = [
+        ...provisioningPlanPhase1({ ...options, database }),
+        ...provisioningPlanPhase2({ ...options, database }),
+      ].filter(
+        (step) =>
+          step.id === MEMBERSHIP_PREFLIGHT_STEP ||
+          step.id === MEMBERSHIP_VERIFY_STEP,
+      );
+      assert.equal(guards.length, 4);
+
+      const connectedAs = async (member: string, selfGrants: string[]) => {
+        const pool = poolAs(member, database);
+        try {
+          await run([
+            `REVOKE ${OWNER_ROLE} FROM ${member}`,
+            `GRANT ${OWNER_ROLE} TO ${member} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
+          ]);
+          for (const selfGrant of ["", ...selfGrants]) {
+            if (selfGrant) {
+              await pool.query(
+                `GRANT ${OWNER_ROLE} TO current_user WITH ${selfGrant}`,
+              );
+            }
+            const label = `${member} connected, self-grant "${selfGrant}"`;
+            const expected = new RegExp(
+              `member ${member}, role ${OWNER_ROLE}, grantor`,
+            );
+            await assertRefused(
+              () => provisionDatabasePhase1(pool, options),
+              expected,
+              `${label} (Phase 1)`,
+            );
+            await assertRefused(
+              () => provisionDatabasePhase2(pool, options),
+              expected,
+              `${label} (Phase 2)`,
+            );
+            // The strict final checks must refuse it on their own as well.
+            for (const guard of guards) {
+              await assert.rejects(() => pool.query(guard.sql), expected, label);
+            }
+          }
+        } finally {
+          await pool.end().catch(() => {});
+          await run([`REVOKE ${OWNER_ROLE} FROM ${member} CASCADE`]);
+          await provisionDatabasePhase1(bootstrap, options);
+        }
+        assert.deepEqual(await graph(), initialGraph);
+      };
+      const selfGrants = [
+        "INHERIT FALSE, SET TRUE",
+        "INHERIT TRUE, SET TRUE",
+      ];
+      await connectedAs(MIGRATOR_ROLE, selfGrants);
+      await connectedAs(APP_LOGIN_ROLE, selfGrants);
+
+      // A login wrongly made superuser needs no ADMIN row, so this
+      // elevation-shaped row stands alone and only the exclusion refuses it.
+      const pool = poolAs(APP_LOGIN_ROLE, database);
+      try {
+        await run([
+          `ALTER ROLE ${APP_LOGIN_ROLE} SUPERUSER`,
+          `GRANT ${OWNER_ROLE} TO ${APP_LOGIN_ROLE} WITH INHERIT FALSE, SET TRUE`,
+        ]);
+        const injected = await graph();
+        const expected = new RegExp(
+          `${OWNER_ROLE} has unexpected members: member ${APP_LOGIN_ROLE}, .*; 1 unexpected`,
+        );
+        for (const guard of guards) {
+          await assert.rejects(() => pool.query(guard.sql), expected);
+        }
+        await assertRefused(
+          () => provisionDatabasePhase2(pool, options),
+          expected,
+          "superuser ponte_app_login (Phase 2)",
+        );
+        assert.deepEqual(await graph(), injected);
+      } finally {
+        await pool.end().catch(() => {});
+        await run([
+          `ALTER ROLE ${APP_LOGIN_ROLE} NOSUPERUSER`,
+          `REVOKE ${OWNER_ROLE} FROM ${APP_LOGIN_ROLE}`,
+        ]);
+      }
+      assert.deepEqual(await graph(), initialGraph);
+    });
+
     test("the exact Aiven avnadmin pattern passes both phases twice with an unchanged graph", async () => {
       await installPostgresFixture();
       try {
@@ -557,6 +787,30 @@ describe(
               await provisionDatabasePhase1(pool, aiven);
               await provisionDatabasePhase2(pool, options);
               assert.deepEqual(await graph(), provisioned);
+
+              // avnadmin's own ponte_owner self-grant: refused and left alone
+              // with INHERIT TRUE, cleaned up when it is the exact elevation.
+              for (const provision of [
+                () => provisionDatabasePhase1(pool, aiven),
+                () => provisionDatabasePhase2(pool, options),
+              ]) {
+                await pool.query(
+                  `GRANT ${OWNER_ROLE} TO current_user WITH INHERIT TRUE, SET TRUE`,
+                );
+                await assertRefused(
+                  provision,
+                  new RegExp(
+                    `${OWNER_ROLE} has unexpected members: member ${AIVEN_ADMIN_ROLE}, role ${OWNER_ROLE}, grantor ${AIVEN_ADMIN_ROLE}, ADMIN=false, INHERIT=true, SET=true`,
+                  ),
+                  "avnadmin self-grant with INHERIT TRUE",
+                );
+                await pool.query(
+                  `GRANT ${OWNER_ROLE} TO current_user WITH INHERIT FALSE, SET TRUE`,
+                );
+                assert.equal((await graph()).length, provisioned.length + 1);
+                await provision();
+                assert.deepEqual(await graph(), provisioned);
+              }
             },
           );
         } finally {

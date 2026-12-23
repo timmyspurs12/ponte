@@ -1141,8 +1141,32 @@ describe("Phase 1 Aiven-compatible provisioning", { skip: !provisioned ? "PONTE_
       try {
         const identity = await membershipClient.query(`SELECT current_user AS name`);
         assert.equal(identity.rows[0].name, ADMIN_ROLE);
+
+        // A self-grant that is not exactly the temporary elevation (here
+        // INHERIT TRUE) is refused and left in place, never cleaned up.
         await membershipClient.query(
           `GRANT ${OWNER_ROLE} TO current_user WITH INHERIT TRUE, SET TRUE, ADMIN FALSE`,
+        );
+        const injected = await membershipState();
+        try {
+          await assert.rejects(
+            () =>
+              provisionDatabasePhase1(pool, {
+                allowScratchSchemaCreates: false,
+                aivenDirect: true,
+              }),
+            /ponte_owner has unexpected members: member avnadmin, .*INHERIT=true, SET=true/,
+          );
+          assert.deepEqual(await membershipState(), injected);
+        } finally {
+          await membershipClient.query(
+            `REVOKE ${OWNER_ROLE} FROM ${ADMIN_ROLE} GRANTED BY ${ADMIN_ROLE}`,
+          );
+        }
+
+        // Residue with the elevation's exact options is cleaned up.
+        await membershipClient.query(
+          `GRANT ${OWNER_ROLE} TO current_user WITH INHERIT FALSE, SET TRUE, ADMIN FALSE`,
         );
       } finally {
         membershipClient.release();

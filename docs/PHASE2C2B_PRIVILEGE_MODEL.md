@@ -50,10 +50,19 @@ one of these rows; anything else stops the run.
 
 "Bootstrap superuser" is the role with OID 10: `postgres` on Aiven, `ponte` in
 CI. The last row is the one PostgreSQL creates automatically for a `CREATEROLE`
-administrator; it conveys neither inheritance nor `SET ROLE`. The preflight
-additionally tolerates a leftover SET-enabled self-grant of `ponte_owner` by
-the provisioner, because the owner-context steps remove their own temporary
-elevation; the final check does not.
+administrator; it conveys neither inheritance nor `SET ROLE`.
+
+The preflight additionally tolerates one leftover: the provisioner's own
+temporary elevation on `ponte_owner`, which the owner-context steps remove. It
+must be exactly the row those steps create: ADMIN false, INHERIT false, SET
+true, granted by the provisioner itself (or by the bootstrap superuser when the
+provisioner is a superuser). A self-grant with any other option, for example
+`INHERIT TRUE`, is refused and must be revoked by hand. The final check
+tolerates no leftover.
+
+Neither this allowance nor the automatic ADMIN-only row applies when the
+connected provisioner is itself one of the five verified roles, so they cannot
+hide a wrong permanent membership.
 
 **Provisioning never revokes or corrects an unexpected membership.** The error
 names the member, role, grantor and options. To reconcile, find out who made

@@ -1134,9 +1134,16 @@ const AUTOMATIC_ADMIN_ROW = `am.admin_option AND NOT am.inherit_option
  *      grantor of (2) when it is not itself the bootstrap superuser);
  *   4. the connected provisioner's automatic ADMIN-only row — except
  *      `avnadmin` on a provider-managed login, which must match (2);
- *   5. preflight only: the provisioner's own SET-enabled self-grant on
- *      `ponte_owner`, i.e. residue of a temporary elevation that the
- *      owner-context steps already clean up.
+ *   5. preflight only: residue of the provisioner's own temporary elevation
+ *      on `ponte_owner`, which the owner-context steps already clean up. It
+ *      must be exactly the row those steps create: INHERIT FALSE, SET TRUE,
+ *      ADMIN FALSE, granted by the provisioner itself, or by the bootstrap
+ *      superuser when the provisioner is a superuser (PostgreSQL records
+ *      every superuser grant that way).
+ *
+ * (4) and (5) never apply when the connected provisioner is itself a guarded
+ * role: such a role has only its permanent edges, so an exception there could
+ * only mask a wrong one.
  *
  * Because all five allowances name the grantor, a second row for an approved
  * pair issued by anyone else is also rejected. The guard never grants or
@@ -1208,17 +1215,17 @@ BEGIN
        AND am.admin_option AND am.grantor = ${BOOTSTRAP_SUPERUSER_OID})
      -- (4) The provisioner's automatic ADMIN-only row.
      AND NOT (
-       m.rolname = current_user
+       m.rolname = current_user AND m.rolname <> ALL(${guarded})
        AND ${AUTOMATIC_ADMIN_ROW}
        AND NOT (m.rolname = '${AIVEN_ADMIN_ROLE}' AND r.rolname = ANY(${providerLogins})))${
          options.allowOwnElevation
            ? `
      -- (5) Residue of the provisioner's own temporary owner elevation.
      AND NOT (
-       r.rolname = '${OWNER_ROLE}' AND m.rolname = current_user
-       AND am.set_option AND NOT am.admin_option
-       AND (g.rolname IS NOT DISTINCT FROM current_user
-            OR (v_superuser AND am.grantor = ${BOOTSTRAP_SUPERUSER_OID})))`
+       r.rolname = '${OWNER_ROLE}'
+       AND m.rolname = current_user AND m.rolname <> ALL(${guarded})
+       AND NOT am.inherit_option AND am.set_option AND NOT am.admin_option
+       AND am.grantor = CASE WHEN v_superuser THEN ${BOOTSTRAP_SUPERUSER_OID} ELSE am.member END)`
            : ""
        }
    -- Unknown identities first, then approved pairs with a wrong shape.
