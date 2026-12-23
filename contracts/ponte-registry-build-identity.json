@@ -1,0 +1,24 @@
+{
+  "buildIdentityVersion": 1,
+  "contract": {
+    "name": "PonteRouteDecisionEvidenceRegistry",
+    "version": "1.0.0"
+  },
+  "compiler": "0.8.28+commit.7893614a",
+  "optimizer": {
+    "enabled": true,
+    "runs": 200
+  },
+  "evmVersion": "prague",
+  "viaIR": false,
+  "creationBytecodeHashAlgorithm": "keccak256",
+  "creationBytecodeHash": "0x940b3099535852d50430c006678e4d35aafd493e6659bda1250e5f6ea9d56573",
+  "runtimeBytecodeHashAlgorithm": "keccak256",
+  "runtimeBytecodeHash": "0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345",
+  "runtimeBytecodeBytes": 2131,
+  "abi": {
+    "version": 1,
+    "hashAlgorithm": "sha256",
+    "hash": "0x57b13e4d181c4ccdd584a71cf26fe8277fb34cc991b5d59b591ba630cc82e88a"
+  }
+}
