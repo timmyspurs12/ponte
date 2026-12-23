@@ -1,0 +1,38 @@
+{
+  "manifestVersion": 1,
+  "chainId": "421614",
+  "contract": {
+    "name": "PonteRouteDecisionEvidenceRegistry",
+    "version": "1.0.0"
+  },
+  "deployment": {
+    "registryAddress": "0xf35e06d6c1c93be386f130c20b7ee57300a32a4e",
+    "transactionHash": "0x00e7d71fea2fe5ea8742a8e99cd4efeab527cacaf1e4e1961469c9be453c3c06",
+    "blockNumber": "340277748",
+    "runtimeBytecodeHash": "0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345"
+  },
+  "roles": {
+    "administrator": "0xbba605128ce1c3f0d2ed078b09e2330b6c9dfe4a",
+    "initialAttestor": "0x0dff874a01a2ca7b95b534bae649facb3c6affff"
+  },
+  "build": {
+    "solidityCompiler": "0.8.28+commit.7893614a",
+    "optimizer": {
+      "enabled": true,
+      "runs": 200
+    },
+    "evmVersion": "prague",
+    "viaIR": false,
+    "runtimeBytecodeHashAlgorithm": "keccak256",
+    "runtimeBytecodeHash": "0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345"
+  },
+  "abi": {
+    "version": 1,
+    "hashAlgorithm": "sha256",
+    "hash": "0x57b13e4d181c4ccdd584a71cf26fe8277fb34cc991b5d59b591ba630cc82e88a"
+  },
+  "sourceVerification": {
+    "status": "verified",
+    "url": "https://sepolia.arbiscan.io/address/0xf35e06d6c1c93be386f130c20b7ee57300a32a4e#code"
+  }
+}
