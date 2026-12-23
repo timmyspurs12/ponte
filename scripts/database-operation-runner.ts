@@ -6,7 +6,10 @@ import type {
 } from "../src/server/database-provisioning";
 // Loaded at module scope: provisioning-failure is dependency-free (no pg, no
 // provisioning SQL graph), so it does not load the fixture graph.
-import { provisioningFailureText } from "../src/server/provisioning-failure";
+import {
+  ProvisioningFailureError,
+  provisioningFailureText,
+} from "../src/server/provisioning-failure";
 import {
   parseDatabasePoolingMode,
   runtimeDatabaseConfigFailureText,
@@ -291,6 +294,12 @@ export async function runDatabaseOperation(
       const report = await provisionRoles(pool, "phase1");
       return { ok: true, lines: provisioningLines(report) };
     } catch (error) {
+      // Typed failures (the managed-role membership guard) carry a sanitized,
+      // bounded message naming the row to reconcile. Anything else keeps the
+      // message-free line below.
+      if (error instanceof ProvisioningFailureError) {
+        return { ok: false, lines: [provisioningFailureText(error, "phase1")] };
+      }
       const reason =
         typeof (error as { reason?: unknown })?.reason === "string"
           ? ` [${(error as { reason: string }).reason}]`

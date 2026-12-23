@@ -391,7 +391,7 @@ test("CLI in aiven-direct mode rejects a non-superuser identity other than avnad
     `GRANT CONNECT ON DATABASE ${new URL(adminUrl!).pathname.replace(/^\//, "")} TO ${OTHER_ADMIN_ROLE}`,
   );
   await bootstrap!.query(
-    `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH ADMIN TRUE`,
+    `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
   );
   try {
     const env: NodeJS.ProcessEnv = { ...process.env };
@@ -426,7 +426,7 @@ test("runner in aiven-direct mode rejects a non-superuser identity other than av
 }, async () => {
   await bootstrap!.query(`ALTER ROLE ${REWRAP_OPERATOR_ROLE} INHERIT`);
   await bootstrap!.query(
-    `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH ADMIN TRUE`,
+    `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
   );
   await grantGroupRoleAdmin(OTHER_ADMIN_ROLE);
   const fresh = await createFreshDb(OTHER_ADMIN_ROLE);
@@ -487,7 +487,7 @@ test("runner in neon-pooler mode preserves the existing behaviour for a non-avna
   skip: !provisioned,
 }, async () => {
   await bootstrap!.query(
-    `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH ADMIN TRUE`,
+    `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
   );
   await grantGroupRoleAdmin(OTHER_ADMIN_ROLE);
   const fresh = await createFreshDb(OTHER_ADMIN_ROLE);
@@ -515,7 +515,7 @@ test("runner with an unset provider selector preserves the existing behaviour", 
   skip: !provisioned,
 }, async () => {
   await bootstrap!.query(
-    `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH ADMIN TRUE`,
+    `GRANT ${REWRAP_OPERATOR_ROLE} TO ${OTHER_ADMIN_ROLE} WITH INHERIT FALSE, SET FALSE, ADMIN TRUE`,
   );
   await grantGroupRoleAdmin(OTHER_ADMIN_ROLE);
   const fresh = await createFreshDb(OTHER_ADMIN_ROLE);

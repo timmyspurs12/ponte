@@ -54,6 +54,7 @@ import {
   ROUTING_LOCK_SEARCH_PATH,
   provisionDatabasePhase1,
   provisionDatabasePhase2,
+  provisioningPlanPhase1,
 } from "../src/server/database-provisioning";
 import {
   fixtureScopeAvailable,
@@ -426,6 +427,15 @@ describe("routing lock migration and provisioning", {
       await superuser(bootstrap, `ALTER ROLE ${ROUTING_LOCK_ROLE} NOLOGIN`);
     }
 
+    // The managed-role membership preflight rejects cases (2) and (3) first,
+    // from the ponte_app / ponte_owner side and before any mutation. The
+    // routing-lock step must still reject them on its own.
+    const routingLockCheck = provisioningPlanPhase1({
+      allowScratchSchemaCreates: true,
+      database: "unused",
+    }).find((step) => step.id === "reconcile-role:routing-lock");
+    assert.ok(routingLockCheck);
+
     // (2) Unexpected member: a role other than ponte_owner inside the lock
     // role. `GRANT A TO B` makes B a member of A, so granting the lock
     // role TO ponte_app puts ponte_app inside ponte_routing_lock.
@@ -433,6 +443,10 @@ describe("routing lock migration and provisioning", {
     try {
         await assert.rejects(
           () => provisionDatabasePhase1(bootstrap, { allowScratchSchemaCreates: true }),
+          /ponte_app has an unexpected parent membership: member ponte_app, role ponte_routing_lock/,
+        );
+        await assert.rejects(
+          () => superuser(bootstrap, routingLockCheck.sql),
           /ponte_routing_lock has unexpected members/,
         );
     } finally {
@@ -450,6 +464,10 @@ describe("routing lock migration and provisioning", {
         await superuser(bootstrap, `GRANT ${OWNER_ROLE} TO ${ROUTING_LOCK_ROLE}`);
         await assert.rejects(
           () => provisionDatabasePhase1(bootstrap, { allowScratchSchemaCreates: true }),
+          /ponte_owner has unexpected members: member ponte_routing_lock/,
+        );
+        await assert.rejects(
+          () => superuser(bootstrap, routingLockCheck.sql),
           /ponte_routing_lock must be a leaf role/,
         );
     } finally {
