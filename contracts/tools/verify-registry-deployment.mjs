@@ -406,7 +406,7 @@ export function createFetchRpcClient(rpcUrl) {
     throw new RegistryRpcError("RPC_URL_INVALID");
   }
   if (
-    !/^https?:$/.test(endpoint.protocol) ||
+    endpoint.protocol !== "https:" ||
     endpoint.username ||
     endpoint.password
   ) {
