@@ -16,7 +16,9 @@ import {
   validateDeploymentManifest,
 } from "./registry-deployment-manifest.mjs";
 import {
+  createFetchRpcClient,
   REGISTRY_INTERFACE_SELECTORS,
+  RegistryRpcError,
   verifyRegistryDeployment,
 } from "./verify-registry-deployment.mjs";
 
@@ -456,4 +458,29 @@ test("verification returns a sanitized machine-readable RPC failure", async () =
   assert.equal(result.status, "rpc_error");
   assert.equal(result.errorCode, "RPC_REQUEST_FAILED");
   assert.equal(result.checks.chainId.ok, null);
+});
+
+
+test("RPC client rejects non-HTTPS URLs and embedded credentials", () => {
+  const invalidUrls = [
+    "http://rpc.example",
+    "ws://rpc.example",
+    "ftp://rpc.example",
+    "https://user:password@rpc.example",
+  ];
+
+  for (const rpcUrl of invalidUrls) {
+    assert.throws(
+      () => createFetchRpcClient(rpcUrl),
+      (error) =>
+        error instanceof RegistryRpcError &&
+        error.code === "RPC_URL_INVALID",
+    );
+  }
+});
+
+test("RPC client accepts HTTPS without making a network request at construction", () => {
+  const rpcCall = createFetchRpcClient("https://rpc.example/v1");
+
+  assert.equal(typeof rpcCall, "function");
 });
