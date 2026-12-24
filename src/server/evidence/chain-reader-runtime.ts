@@ -7,49 +7,29 @@ import {
 } from "./trusted-reader-config";
 
 /**
- * Runtime resolution of the evidence chain reader (Phase 2C.2A).
+ * Server-only runtime composition for the trusted, read-only Registry reader.
  *
- * ## This returns `null` in the current repository, on purpose
+ * The reader is configured from the committed deployment manifest, matching
+ * build identity, and fixed Arbitrum Sepolia HTTPS RPC endpoint.
  *
- * No real Registry deployment manifest exists yet. Without one there is no pinned
- * Registry address and no pinned runtime bytecode hash, so a reader could only be
- * built from placeholders — and a reader built from placeholders would silently
- * "verify" whatever an operator pointed it at. The resolver therefore returns `null`
- * and every anchoring claim stays unverified.
+ * Constructing the reader validates its configuration but does not contact the
+ * RPC endpoint. A chain read occurs only when readAnchorObservation() is invoked.
+ * An anchor remains unverified until a matching finalized EvidenceAnchored
+ * receipt is successfully checked.
  *
- * ## No switch, no bypass
- *
- * There is deliberately no `PONTE_*` environment variable, feature flag, or test
- * hook that can enable a reader here. A test constructs `TrustedEvidenceChainReader`
- * directly against an in-process mock server; nothing in `src/` constructs a fake,
- * and no request field can reach this function. That is what makes "no production
- * reader" a property of the code rather than of configuration hygiene.
- *
- * ## Where configuration would come from, and where it never comes from
- *
- * `resolveTrustedReaderConfig()` takes no arguments, and this module passes it
- * none. Nothing here — and nothing anywhere else — hands it a pinned
- * configuration. If a reviewed manifest is introduced in a future change, it must
- * be loaded **internally** by `resolveTrustedReaderConfig()` from an approved,
- * server-controlled artifact. No argument, request field or environment variable
- * supplies configuration to this module.
- *
- * An earlier revision of this comment said a manifest "is supplied to
- * `resolveTrustedReaderConfig` in exactly one place — here", which implied a
- * supply point that does not exist.
+ * No caller input, request field, or environment variable can choose or override
+ * the Registry address, expected runtime hash, or RPC endpoint.
  */
 export function resolveEvidenceChainReader(): TrustedEvidenceChainReader | null {
   return resolveTrustedEvidenceReader();
 }
 
 /**
- * Resolves the trusted reader, or `null` when no pinned deployment exists.
+ * Resolves the trusted read-only reader, or `null` if committed configuration
+ * fails validation.
  *
- * Takes **no parameters**, deliberately. An earlier revision accepted a
- * caller-supplied pinned configuration, which let any module manufacture the
- * production reader with an address and endpoint of its choosing. Nothing outside
- * this function may now choose the Registry address, expected bytecode hash, manifest
- * or RPC endpoint.
+ * Takes no parameters. Deployment identity and endpoint values come exclusively
+ * from the committed server-controlled records.
  */
 export function resolveTrustedEvidenceReader(): TrustedEvidenceChainReader | null {
   const resolved: TrustedReaderConfigResult = resolveTrustedReaderConfig();
@@ -58,9 +38,10 @@ export function resolveTrustedEvidenceReader(): TrustedEvidenceChainReader | nul
 }
 
 /**
- * Describes why anchoring cannot be verified in this runtime, for operational logs
- * and documentation. Never surfaced to an API client as a claim.
+ * Describes the current reader and evidence-verification state for operational
+ * logs and documentation. A configured reader does not itself prove an anchor.
+ * Never surfaced to an API client as a verification claim.
  */
 export function evidenceChainReaderUnavailableReason(): string {
-  return "no pinned Registry deployment manifest is configured; no reader is enabled and anchoring is not verified";
+  return "the read-only Registry reader is configured from committed Arbitrum Sepolia records; anchoring is not verified until a matching finalized EvidenceAnchored receipt is checked";
 }

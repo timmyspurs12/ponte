@@ -210,19 +210,15 @@ test("production composition never accepts malformed KMS key resources", () => {
   }
 });
 
-test("missing reviewed configuration fails closed even with a valid KMS environment setting", () => {
+test("the committed Registry manifest is accepted while KMS preparation remains fail-closed", () => {
   withProductionRuntime();
   process.env[PRODUCTION_KMS_CRYPTO_KEY_VERSION_ENV] = KEY_VERSION_A;
   try {
-    // The production configuration source takes no input and reports
-    // CONFIG_MISSING until reviewed deployment configuration exists: both
-    // the approved KMS key-version unit and the Registry manifest. No
-    // Registry address is invented, no key resource is invented, and no
-    // environment variable is accepted as proof of a deployment.
-    assert.deepEqual(resolveTrustedReaderConfig(), {
-      ok: false,
-      failure: "CONFIG_MISSING",
-    });
+    const resolved = resolveTrustedReaderConfig();
+    assert.equal(resolved.ok, true);
+    if (!resolved.ok) throw new Error("Committed Registry configuration was rejected");
+    assert.equal(resolved.config.chainId, "421614");
+    assert.equal(resolved.config.testOnly, false);
     assert.throws(
       () => resolveProductionRoutingEvidencePreparationDependencies(),
       isProviderFailure,
@@ -837,5 +833,5 @@ test("no KMS client or ADC lookup occurs at module-import time", () => {
       },
     },
   );
-  assert.equal(output.trim(), "0");
+  assert.equal(output.replace(/\u001b\[[0-9;]*m/g, "").trim(), "0");
 });

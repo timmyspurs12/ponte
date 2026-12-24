@@ -88,20 +88,21 @@ function input(overrides: Record<string, unknown> = {}) {
   };
 }
 
-// ------------------------------------------------- production stays disabled
+// ------------------------------------------ production uses committed records
 
-test("the production reader is disabled and its resolver takes no input", () => {
-  assert.equal(resolveEvidenceChainReader(), null);
-  assert.equal(resolveTrustedEvidenceReader(), null);
+test("the production reader uses committed deployment records and takes no input", () => {
   const resolved = resolveTrustedReaderConfig();
-  assert.equal(resolved.ok, false);
-  // The production resolver accepts no arguments at all: calling it with one must
-  // not change its answer, and the parameter has been removed from the signature.
+  assert.equal(resolved.ok, true);
+  if (!resolved.ok) throw new Error("Committed Registry configuration was rejected");
+  assert.equal(resolved.config.chainId, "421614");
+  assert.equal(resolved.config.testOnly, false);
+  assert.ok(resolveEvidenceChainReader() instanceof TrustedEvidenceChainReader);
+  assert.ok(resolveTrustedEvidenceReader() instanceof TrustedEvidenceChainReader);
   assert.equal(resolveTrustedReaderConfig.length, 0);
-  assert.match(evidenceChainReaderUnavailableReason(), /no pinned Registry deployment manifest/);
+  assert.match(evidenceChainReaderUnavailableReason(), /anchoring is not verified/);
 });
 
-test("no environment variable can enable the reader", () => {
+test("environment variables cannot override the committed reader configuration", () => {
   // Scope the assertion to the *trusted reader's* namespace. `.env.local` legitimately
   // sets `PONTE_LOCAL_EVIDENCE_TEST_*` for the unrelated local routing provider, which
   // must not be mistaken for a trusted-reader switch. Neither
@@ -113,11 +114,19 @@ test("no environment variable can enable the reader", () => {
     ),
   );
   assert.deepEqual(before, [], "no trusted-reader env var exists");
+  const baseline = resolveTrustedReaderConfig();
+  assert.equal(baseline.ok, true);
+  if (!baseline.ok) throw new Error("Committed Registry configuration was rejected");
   process.env.PONTE_RPC_URL = "https://evil.example";
   process.env.PONTE_REGISTRY_MANIFEST = "/tmp/m.json";
   try {
-    assert.equal(resolveEvidenceChainReader(), null);
-    assert.equal(resolveTrustedEvidenceReader(), null);
+    const after = resolveTrustedReaderConfig();
+    assert.equal(after.ok, true);
+    if (!after.ok) throw new Error("Environment variables changed reader configuration");
+    assert.equal(after.config.rpcUrl, baseline.config.rpcUrl);
+    assert.equal(after.config.registryAddress, baseline.config.registryAddress);
+    assert.ok(resolveEvidenceChainReader() instanceof TrustedEvidenceChainReader);
+    assert.ok(resolveTrustedEvidenceReader() instanceof TrustedEvidenceChainReader);
   } finally {
     delete process.env.PONTE_RPC_URL;
     delete process.env.PONTE_REGISTRY_MANIFEST;

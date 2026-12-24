@@ -444,13 +444,14 @@ test("the chain id constant is Arbitrum Sepolia", () => {
   );
 });
 
-test("the production runtime exposes no chain reader and no test hook", async () => {
+test("the production runtime resolves a committed reader without claiming an anchor is verified", async () => {
   const runtime =
     await import("../../src/server/evidence/chain-reader-runtime");
-  // A fake reader is only ever constructed inside tests; the shipped resolver
-  // returns null, so anchoring cannot be silently verified by configuration.
-  assert.equal(runtime.resolveEvidenceChainReader(), null);
-  assert.match(runtime.evidenceChainReaderUnavailableReason(), /not verified/);
+  assert.ok(runtime.resolveEvidenceChainReader());
+  assert.match(
+    runtime.evidenceChainReaderUnavailableReason(),
+    /anchoring is not verified until a matching finalized EvidenceAnchored receipt is checked/,
+  );
 });
 
 test("a forged verified result is rejected by the proof check", () => {
