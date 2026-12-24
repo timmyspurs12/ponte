@@ -11,11 +11,11 @@
  * instance: an unexported class, registered in a module-private `WeakSet`, carrying
  * a private field. `TrustedEvidenceChainReader`'s constructor accepts nothing else.
  * **No function in this module turns caller input into operator authority.** Review
- * pass 3 removed the last one. `resolveTrustedReaderConfig()` is the single
- * server-controlled source and takes no input at all; it currently reports
- * `CONFIG_MISSING` unconditionally. The only issuer that accepts input,
- * `__issueTestConfigForHarness`, always produces a test-scoped brand, which the
- * pipeline refuses by definition.
+ * pass 3 removed the last one. `resolveTrustedReaderConfig()` is the only
+ * production issuer and takes no caller input; it validates the committed
+ * deployment manifest and build identity against the fixed HTTPS RPC endpoint.
+ * The only issuer that accepts input, `__issueTestConfigForHarness`, always
+ * produces a test-scoped brand, which the pipeline refuses by definition.
  *
  * Test configurations are a *separate* brand (`testOnly: true`) so a test-scoped
  * reader can never be mistaken for an operator one. The refusal does not depend on any
@@ -42,15 +42,17 @@
  * and `tests/evidence/trusted-reader-config.test.ts` cross-checks both validators
  * on identical inputs so they cannot silently drift.
  *
- * ## No production manifest exists
+ * ## Production manifest and build identity
  *
- * `resolveTrustedReaderConfig()` takes no arguments and returns
- * `{ ok: false, failure: "CONFIG_MISSING" }` unconditionally: there is no real
- * deployment manifest, so no address or bytecode hash can be pinned. Nothing invents
- * one, and no caller can supply one.
+ * The deployment manifest and build identity are committed server-side artefacts
+ * imported directly below. The production resolver validates them against the
+ * fixed Arbitrum Sepolia HTTPS RPC endpoint. No caller input, environment variable,
+ * or arbitrary file path can supply or override these values.
  */
 
 import "server-only";
+import registryDeploymentManifest from "../../../contracts/ponte-registry-deployment-manifest.json";
+import registryBuildIdentity from "../../../contracts/ponte-registry-build-identity.json";
 
 import {
   ARBITRUM_SEPOLIA_CHAIN_ID as MANIFEST_CHAIN_ID,
@@ -272,9 +274,8 @@ function validate(
   } else {
     // ---- operator scope: HTTPS unconditionally ----
     //
-    // Unreachable today: `resolveTrustedReaderConfig()` takes no input and always
-    // reports `CONFIG_MISSING`, so no operator brand is ever produced. The branch is
-    // kept because it is the shape a reviewed deployment will use.
+    // Production configuration uses a fixed HTTPS endpoint. This branch enforces
+    // HTTPS for the operator-scoped configuration issued from committed records.
     if (parsedUrl.protocol !== "https:") return fail("CONFIG_RPC_URL");
   }
   if (!Number.isInteger(timeoutMs)) return fail("CONFIG_TIMEOUT");
@@ -547,23 +548,21 @@ export function isNumericLoopbackHost(hostname: string): boolean {
 }
 
 /**
- * The single server-controlled configuration source.
+ * Resolves operator-scoped configuration from the committed deployment manifest
+ * and build identity, using the fixed Arbitrum Sepolia HTTPS RPC endpoint.
  *
- * Takes **no parameters**. An earlier revision accepted a caller-supplied `pinned`
- * argument, which would have let any module manufacture a production reader; that
- * parameter is gone.
- *
- * Review pass 3: this is now the only function in `src/` that could return an
- * operator-scoped configuration, and it never does — it reports unavailable
- * unconditionally. Operator brands cannot be minted in this codebase at all until a
- * real reviewed manifest exists.
- *
- * Returns an error because **no real deployment manifest exists**. When one does,
- * it is loaded here — and only here — from a reviewed server-side artefact. There is
- * deliberately no environment variable, file path, request field or flag that can
- * supply it, so the reader cannot be enabled by configuration accident.
+ * Takes no parameters. The committed server-side artefacts are the only source
+ * for deployment identity; environment variables, request fields, and arbitrary
+ * file paths cannot supply or override them.
  */
 export function resolveTrustedReaderConfig(): TrustedReaderConfigResult {
-  // Intentionally no input. Gating on an absent manifest, not on configuration.
-  return { ok: false, failure: "CONFIG_MISSING" };
+  return validate(
+    {
+      manifest: registryDeploymentManifest,
+      buildIdentity: registryBuildIdentity,
+      rpcUrl: ARBITRUM_SEPOLIA_RPC_URL,
+      timeoutMs: 5_000,
+    },
+    false,
+  );
 }
