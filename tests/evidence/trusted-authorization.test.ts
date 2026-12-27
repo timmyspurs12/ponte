@@ -317,9 +317,8 @@ test("a reader whose observation names a different registry cannot authorize", a
 });
 
 test("an event for a different evidence id cannot authorize", async () => {
-  // The provenance gate runs before any observation is read, so the caller observes
-  // `READER_NOT_TRUSTED` rather than an evaluation failure. The evaluation-level
-  // assertion lives in `trusted-pipeline.test.ts`, where the reader is driven directly.
+  // The production-pinned reader accepts the coherent chain observation, then the
+  // commitment evaluator rejects its event because the evidence ID does not match.
   configureWorld(world({}, { evidenceId: hex32("different-evidence") }));
   const outcome = await withOperatorPinnedReader(server, (reader) =>
     runTrustedVerification(reader, EXPECTED, TX_HASH),

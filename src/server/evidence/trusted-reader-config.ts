@@ -21,7 +21,7 @@
  * reader can never be mistaken for an operator one. The refusal does not depend on any
  * build-time or run-time switch:
  *
- * 1. the only issuer reachable here always sets `testOnly: true`;
+ * 1. the only issuer that accepts caller input always sets `testOnly: true`;
  * 2. the reader records that as `operatorScoped: false` in its module-private registry
  *    entry;
  * 3. `acquireForVerification()` tests that flag unconditionally, before it invokes the

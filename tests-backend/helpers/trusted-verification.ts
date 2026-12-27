@@ -57,10 +57,7 @@ export interface AnchorWorld {
   setOverride(method: string, value: unknown): void;
   /** Run the real pipeline against this world. */
   verify(commitment: ExpectedAnchorCommitment): Promise<TrustedPipelineOutcome>;
-  /**
-   * Historically verified an outbox row and narrowed to a trusted result. Since review
-   * pass 3 no test can mint one, so this always throws with that reason.
-   */
+  /** Reads the application row and obtains a production-pipeline result over loopback. */
   confirmable(
     db: PoolClient,
     outboxId: string,
@@ -173,12 +170,7 @@ export async function startAnchorWorld(
         ),
       );
     },
-    /**
-     * Historically returned a genuinely trusted result. It cannot: no operator-scoped
-     * reader can be constructed in this codebase since review pass 3. Tests that need a
-     * sealed result are skipped with that reason; calling this throws so the situation
-     * cannot be mistaken for a passing assertion.
-     */
+    /** Uses the production-pinned reader against this test's loopback endpoint. */
     async confirmable(db, outboxId) {
       const row = await readConfirmableOutboxRow(db, outboxId);
       if (!row) throw new Error("outbox row not found");
