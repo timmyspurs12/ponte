@@ -73,7 +73,6 @@ export interface AnchorWorld {
   close(): Promise<void>;
 }
 
-const DEFAULT_CODE = "0x6080604052348015600f57600080fd5b50";
 
 function anchorLogFor(options: WorldOptions) {
   return {
@@ -203,4 +202,3 @@ export async function startAnchorWorld(
   };
 }
 
-export { DEFAULT_CODE as ANCHOR_RUNTIME_CODE };
