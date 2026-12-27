@@ -229,11 +229,12 @@ seams* that made test authority convenient** — the injectable transport and th
     a configuration the trusted pipeline accepted. **Review pass 3 deleted it.** No
     caller-supplied input, option, flag, environment variable or prototype-carried value
     anywhere produces an operator brand.
-  - **The production resolver remains disabled.**
-    `resolveTrustedReaderConfig()` takes no arguments and returns
-    `{ ok: false, failure: "CONFIG_MISSING" }` unconditionally, so
-    `resolveTrustedEvidenceReader()` and `resolveEvidenceChainReader()` both return
-    `null`.
+  - **Current production resolver state:** the no-input
+    `resolveTrustedReaderConfig()` loads and validates the committed Sepolia
+    manifest/build identity. `resolveEvidenceChainReader()` can construct the
+    read-only reader; construction makes no RPC request. This does not complete
+    the independent manifest-review prerequisite or enable the operator
+    submission/confirmation path.
   - **The internal test issuer is present in `src/` and is still exported.**
     `__issueTestConfigForHarness(input)` lives in
     `src/server/evidence/trusted-reader-config.ts` and is exported from it. It is *not*
@@ -281,11 +282,12 @@ of this. The runtime boundary is the function's **signature and body**, not mere
 current callers:
 
 - `resolveTrustedReaderConfig()` takes **no arguments at all** — its parameter list is
-  empty — and its body returns `{ ok: false, failure: "CONFIG_MISSING" }`
-  unconditionally. It does not wait for a pinned configuration to be passed in, and
-  there is no argument, environment variable, file path or request field that changes
-  its result.
-- `resolveEvidenceChainReader()` returns `null`.
+  empty — and loads/validates the committed manifest/build identity internally. No
+  argument, environment variable, file path or request field can change or override
+  the pinned records.
+- `resolveEvidenceChainReader()` constructs a reader from that validated config;
+  construction itself does not call the RPC endpoint. The read-only
+  `readAnchorObservation()` method is the point at which chain I/O begins.
 
 Both statements are asserted by execution in the suite, not inferred from a lack of
 callers.
@@ -338,7 +340,7 @@ Everything that does not need a sealed result still runs: transport, decoding, f
 ordering, ABI validation, hash binding, every forgery and look-alike rejection, and the
 confirmation boundary's `TRUSTED_PROVENANCE_REQUIRED` path.
 
-**Production reader status at the original phase baseline.** At that point no operator-scoped configuration could be created and `resolveTrustedReaderConfig()` returned `CONFIG_MISSING` unconditionally. The deployment update at the top of this document supersedes that configuration statement: the resolver now loads the committed, pinned Sepolia manifest/build identity. The positive trusted-confirmation path nevertheless remains unavailable and unexercised end to end because the reader is not invoked by an application route or worker, and the operator submission capabilities remain disabled. Independent review of the manifest is still outstanding.
+**Production reader status.** The committed Sepolia manifest/build identity now resolves and the trusted reader can be constructed. PR-E2's manual CLI is its only current production-code consumer: it performs reader construction plus a read-only confirmer identity preflight, then stops at a code-held gate before any chain observation. No application route or operational worker performs trusted verification or confirmation. The operator submission capabilities remain disabled, and independent manifest review is still outstanding.
 
 ### Authorization success-path coverage boundary
 
