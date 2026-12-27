@@ -47,22 +47,22 @@ access, PDF receipts, and any deployed or activated Stylus program.
 - **USDG transfer and settlement are simulated.** No token moves; the receipt is a demo artefact with a `SIM-…` identifier.
 - **The Rust optimizer is not integrated into UI quote calculation.** The displayed candidates come from `src/lib/quotes.ts`. The optimizer is a separate, separately tested component.
 - **The Stylus wrapper is not integrated into the web application.** No page or API route calls it, and its candidate artifact is unactivated.
-- **Local Nitro execution is not a public Arbitrum deployment.** Nothing in this repository has been broadcast to Arbitrum One, Nova or Sepolia; no read-only RPC check, deployment, activation or verification was performed.
+- **The Stylus candidate is not a Nitro deployment.** The separate Rust Stylus wrapper remains unactivated and has not been deployed or verified on Arbitrum. Separately, the Solidity `PonteRouteDecisionEvidenceRegistry` was deployed to Arbitrum Sepolia on 23 December 2026; the operator's read-only RPC verification passed. That registry deployment is not an application integration or an evidence anchor.
 
-## Solidity Registry: implemented, tested, not deployed
+## Solidity Registry: deployed to Arbitrum Sepolia; no app evidence anchored
 
-The route-decision evidence registry was added to `main` by PR #16, after this
-document was first written. These statements are restricted to what the
-repository and a local test run actually establish.
+The route-decision evidence registry was added to `main` by PR #16 and subsequently deployed to Arbitrum Sepolia. The following separates the confirmed testnet deployment from application integration and evidence anchoring.
 
 | Statement | Status |
 | --- | --- |
 | Registry source code implemented | **Yes.** `contracts/src/PonteRouteDecisionEvidenceRegistry.sol` (Solidity 0.8.28): append-only per-`evidenceId` heads, monotonic sequence, predecessor-hash chaining, attestor allow-list, and a two-step admin handover. It moves no assets. |
-| Registry tests passed | **Yes, locally.** `npm test` in `contracts/` (the project's solcjs/Foundry wrapper) ran **37 tests, 37 passed, 0 failed** across the registry and deployment suites. This is a local run, not a GitHub Actions result. |
-| Deployed to Arbitrum | **No.** No deployment manifest is committed; `contracts/` ships only a manifest *schema*. No deployed registry address is recorded anywhere in the repository. |
-| Activated, or any public transaction | **No.** The constructor reverts with `UnsupportedChain` unless `block.chainid == 421614`. Nothing has been broadcast to Arbitrum One, Nova or Sepolia. |
-| Evidence panel proves anchoring | **No.** The panel states "Anchoring not verified" and "No independently verified transaction receipt and registry event are persisted." |
-| Caller-supplied registry address proves anchoring | **No.** `PONTE_LOCAL_EVIDENCE_TEST_REGISTRY_ADDRESS` is validated only for syntactic form (a non-zero EVM address); the application never checks that a contract exists at it. |
+| Registry tests passed | **Yes, locally.** The recorded local Foundry/solcjs test run reported **37 tests, 37 passed, 0 failed** across the registry and deployment suites. This is not a GitHub Actions result. |
+| Deployed to Arbitrum Sepolia | **Yes.** Chain ID `421614`; address `0xf35e06d6c1c93be386f130c20b7ee57300a32a4e`; transaction `0x00e7d71fea2fe5ea8742a8e99cd4efeab527cacaf1e4e1961469c9be453c3c06`; block `340277748`, timestamp `2026-12-23 14:44:02 UTC`. The canonical manifest and build identity are committed under `contracts/`. |
+| Read-only deployment verification | **Passed by the operator.** Chain ID, successful receipt, canonical block/hash, runtime bytecode hash, administrator, initial attestor and interface checks passed. This does not replace independent review of the committed deployment manifest. |
+| Published source metadata | The manifest records `sourceVerification.status: verified` and includes the Arbiscan source URL. This manifest field is distinct from the operator's RPC verification checks. |
+| Application evidence anchored | **No.** `evidenceHead(bytes32(0))` was the empty initial head (sequence zero, zero hash); no app evidence anchor transaction has been submitted. |
+| Application integration | **No.** The registry is not called by an application route or worker. The local test-only registry-address setting is not proof of deployment or anchoring. |
+| Stylus wrapper deployed/activated | **No.** The separate candidate artifact remains unactivated and is not part of this registry deployment. |
 
 **What the evidence panel is.** It persists a locally prepared, KMS-or-local-encrypted
 envelope with a commit-to-payload hash and an outbox submission state, using the

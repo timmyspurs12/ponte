@@ -1,8 +1,10 @@
 # PONTE Route-Decision Evidence Registry contracts
 
-This directory is a self-contained Foundry project for the local Solidity implementation and unit tests of `PonteRouteDecisionEvidenceRegistry`.
+This directory is a self-contained Foundry project for the Solidity implementation and unit tests of `PonteRouteDecisionEvidenceRegistry`.
 
-It contains an offline, configuration-guarded deployment script but no RPC configuration, private keys, credentials, hardcoded deployment addresses, wallet operations, broadcast record, public deployment, or application integration code.
+**Deployment status (23 December 2026):** the registry is deployed on Arbitrum Sepolia (chain ID `421614`). The canonical deployment record and build identity are committed as `ponte-registry-deployment-manifest.json` and `ponte-registry-build-identity.json`. The deployment address is `0xf35e06d6c1c93be386f130c20b7ee57300a32a4e`; transaction `0x00e7d71fea2fe5ea8742a8e99cd4efeab527cacaf1e4e1961469c9be453c3c06`; block `340277748` (2026-12-23 14:44:02 UTC). The runtime bytecode Keccak-256 is `0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345`. The operator's read-only RPC verification passed for chain, receipt/canonical block, runtime bytecode, administrator, initial attestor and interface checks. The manifest records `sourceVerification.status` as `verified` and includes the Arbiscan source URL; independent review of the deployment manifest remains outstanding. No application evidence has been anchored; the registry is not wired into the app.
+
+The deployment script remains configuration-guarded. This repository does not commit RPC credentials, private keys or wallet material; the manifest is a deployment record, not a signing credential. Application integration code is not present.
 
 ## Pinned tooling
 
