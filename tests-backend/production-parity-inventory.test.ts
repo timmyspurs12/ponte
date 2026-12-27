@@ -32,7 +32,7 @@ const EXPECTED_CHECK_IDS = [
   'AUD-08', 'AUD-09', 'AUD-10',
   'OUT-01', 'OUT-02', 'OUT-03', 'OUT-04', 'OUT-05', 'OUT-06', 'OUT-07',
   'OUT-08', 'OUT-09',
-  'IDX-01', 'PK-01', 'SEQ-01', 'SEQ-02', 'SEQ-03',
+  'IDX-01', 'IDX-02', 'PK-01', 'SEQ-01', 'SEQ-02', 'SEQ-03',
   'DIR-01', 'DIR-02', 'CONF-01', 'CONF-02',
   'TRG-01', 'TRG-02', 'TRG-03', 'TRG-04', 'TRG-05',
   'FN-01', 'FN-02', 'FN-03', 'FN-04', 'FN-05', 'FN-06', 'FN-07', 'FN-08',
@@ -40,7 +40,7 @@ const EXPECTED_CHECK_IDS = [
   'BOOT-01', 'BOOT-02', 'BOOT-03', 'BOOT-04', 'BOOT-05',
 ] as const;
 
-const TOTAL_ROWS = EXPECTED_CHECK_IDS.length + 1; // + SUMMARY row =74
+const TOTAL_ROWS = EXPECTED_CHECK_IDS.length + 1; // + SUMMARY row =75
 
 // The23 checks whose objects are created by migration 019: N/A in the pre
 // stage (never blocking mismatches), strict and blocking in the post stage.
@@ -67,31 +67,31 @@ const PRE_INFO_IDS = [
 // The pre stage run against this post-019 local database asserts exactly
 // these stage/ledger/orphan conflicts and nothing else (report order).
 const PRE_CONFLICT_IDS = [
-  'LEDGER-02', 'MIG-01', 'MIG-02', 'ABS-01', 'ABS-02', 'ABS-03', 'TRG-05',
+  'LEDGER-02', 'MIG-01', 'MIG-02', 'ABS-01', 'ABS-02', 'ABS-03', 'IDX-02', 'TRG-05',
 ] as const;
 
 const POST_SUMMARY =
-  '0 blocking / 0 total mismatches of 73 checks (62 OK, 11 INFO, 0 N/A)';
+  '0 blocking / 0 total mismatches of 74 checks (63 OK, 11 INFO, 0 N/A)';
 const PRE_SUMMARY =
-  '7 blocking / 7 total mismatches of 73 checks (33 OK, 10 INFO, 23 N/A)';
+  '8 blocking / 8 total mismatches of 74 checks (32 OK, 10 INFO, 23 N/A)';
 const HEALTHY_PRE_SUMMARY =
-  '0 blocking / 0 total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)';
+  '0 blocking / 0 total mismatches of 74 checks (41 OK, 10 INFO, 23 N/A)';
 const MISSING_LEDGER_SUMMARY =
-  '2 blocking / 2 total mismatches of 73 checks (60 OK, 11 INFO, 0 N/A)';
+  '2 blocking / 2 total mismatches of 74 checks (61 OK, 11 INFO, 0 N/A)';
 const ONE_LEDGER_ROW_SUMMARY =
-  '1 blocking / 1 total mismatches of 73 checks (61 OK, 11 INFO, 0 N/A)';
+  '1 blocking / 1 total mismatches of 74 checks (62 OK, 11 INFO, 0 N/A)';
 const ORPHAN_SUMMARY =
-  '4 blocking / 4 total mismatches of 73 checks (36 OK, 10 INFO, 23 N/A)';
+  '4 blocking / 4 total mismatches of 74 checks (37 OK, 10 INFO, 23 N/A)';
 // Shape-defect fixtures (stage=post on a disposable copy): each pins the
 // exact checks the new identity/PK/index rows detect.
 const MISSING_IDENTITY_SUMMARY =
-  '4 blocking / 4 total mismatches of 73 checks (58 OK, 11 INFO, 0 N/A)';
+  '4 blocking / 4 total mismatches of 74 checks (59 OK, 11 INFO, 0 N/A)';
 const ONE_SHAPE_ROW_SUMMARY =
-  '1 blocking / 1 total mismatches of 73 checks (61 OK, 11 INFO, 0 N/A)';
+  '1 blocking / 1 total mismatches of 74 checks (62 OK, 11 INFO, 0 N/A)';
 const POST_LEDGER =
-  'stage=post, applied=19, latest=019_evidence_outbox_audit,019=applied';
+  'stage=post, applied=20, latest=020_evidence_outbox_submitted_index,019=applied,020=applied';
 const PRE_LEDGER =
-  'stage=pre, applied=18, latest=018_anchor_confirmation_boundary,019=absent';
+  'stage=pre, applied=18, latest=018_anchor_confirmation_boundary,019=absent,020=absent';
 
 // ---------------------------------------------------------------------------
 // Structure tests — the file itself must stay read-only and pinned.
@@ -151,11 +151,11 @@ test('inventory script: check ids and order are pinned', () => {
     assert.ok(inventorySql.includes(`'${id}'`), `missing check ${id}`);
   }
   assert.ok(inventorySql.includes("'SUMMARY'"));
-  assert.equal(EXPECTED_CHECK_IDS.length, 73);
+  assert.equal(EXPECTED_CHECK_IDS.length, 74);
   // The expected migration sequence is pinned to the repository's
-  // migrations/*.sql list (001_foundation … 019_evidence_outbox_audit).
+  // migrations/*.sql list (001_foundation … 020_evidence_outbox_submitted_index).
   assert.ok(inventorySql.includes('001_foundation,002_audit_metadata,'));
-  assert.ok(inventorySql.includes('018_anchor_confirmation_boundary,019_evidence_outbox_audit'));
+  assert.ok(inventorySql.includes('018_anchor_confirmation_boundary,019_evidence_outbox_audit,020_evidence_outbox_submitted_index'));
 });
 
 // ---------------------------------------------------------------------------
@@ -376,7 +376,7 @@ test('stage=post against the provisioned database: exact clean report', async ()
     );
     assert.equal(
       rows.filter((r) => r.status === 'OK' && r.check_id !== 'SUMMARY').length,
-      62,
+      63,
     );
 
     const ledger1 = rowOf(rows, 'LEDGER-01');
@@ -385,7 +385,7 @@ test('stage=post against the provisioned database: exact clean report', async ()
     const ledger2 = rowOf(rows, 'LEDGER-02');
     assert.equal(ledger2.status, 'OK');
     assert.equal(ledger2.blocking, 'BLOCKS');
-    assert.equal(ledger2.actual, 'complete: 19 entries, stage=post');
+    assert.equal(ledger2.actual, 'complete: 20 entries, stage=post');
 
     const summary = rows[rows.length - 1];
     assert.equal(summary.check_id, 'SUMMARY');
