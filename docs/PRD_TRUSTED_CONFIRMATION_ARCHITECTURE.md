@@ -10,10 +10,9 @@
 >
 > **Current reality at the original PR-D review baseline:** the Registry was not deployed and no manifest existed. **Deployment update (23 December 2026):** the Registry is now deployed on Arbitrum Sepolia; the canonical manifest/build identity are committed and the no-input trusted-reader resolver can construct a read-only reader from them. PR-E2 adds a manual CLI shell, but its code-held PR-E3 gate prevents row enumeration, RPC observations and confirmation writes. Independent manifest review remains outstanding; no application evidence has been anchored or confirmed. Arbitrum One/mainnet remain out of scope.
 
-**Label convention** used throughout: **[V]** verified against current source
-at `c76bf16baac951bd475c65f321e5e42b84347762` (PR-D base, post-merge CI run
-`48380093967` green) · **[R]** recommendation, not yet implemented ·
-**[O]** open decision requiring review.
+**Label convention** used throughout: **[V]** verified against the cited
+implementation, migration or test evidence at the PR-E2 branch head · **[R]**
+recommendation, not yet implemented · **[O]** open decision requiring review.
 
 **PR-E2 scope:** bounded read-only submitted-row enumeration, a read-only
 confirmer-identity assertion, a manual single-shot dormant CLI, and focused
@@ -466,7 +465,16 @@ ordering is deterministic; the query is bounded (default 25, maximum 100),
 read-only, takes no row locks, and returns identifiers only. The three-column
 app projection is unchanged; no confirmation fields, `next_attempt_at`, or
 `created_at` are granted. The confirmer receives no table `SELECT`.
-The function is implemented and tested but the dormant worker does not call it.
+The function is implemented and tested but the dormant worker does not call
+it. Its returned row count is capped; the query's actual access plan is not
+yet proven to avoid a scan/sort at scale. The current
+`evidence_outbox_ready(next_attempt_at, created_at, id)` index does not match
+the primary-key-only ordering. Before any operational worker is enabled,
+capture `EXPLAIN (ANALYZE, BUFFERS)` against representative, disposable
+PostgreSQL 16 and 18 fixtures. If the plan is not acceptable, add a reviewed
+partial index on `(id) WHERE submission_state = 'submitted'` and include its
+provisioning/catalogue checks in a separate migration. Do not label this
+enumeration index-backed until that evidence exists.
 
 ### 5.4 Dormancy and refusal table (required behaviour) **[V]/[R]**
 
@@ -504,8 +512,8 @@ database superuser.
 
 ### 6.2 Capture taxonomy — what a row-level trigger does and does not see
 
-**[V]/[R]** This is the load-bearing correction to earlier shorthand. Any
-future audit design must keep these four categories apart:
+**[V]** This is the load-bearing correction to earlier shorthand. The
+migration 019 row-level audit must be described by these four categories:
 
 | # | Category | Captured by the row-level trigger in migration 019? | Why |
 | --- | --- | --- | --- |
@@ -678,10 +686,10 @@ required for PR-E2.
 | P2 | Internal manifest loader keeping the no-input contract | **implemented**; resolver validates committed manifest/build identity without caller-supplied address/config | `trusted-reader-config.ts`; `chain-reader-runtime.ts` |
 | P3 | Production reader construction site | **runtime construction available** from pinned configuration; no application route/worker invokes it | `chain-reader-runtime.ts`; call-path audit |
 | P4 | Confirmation worker process | **dormant single-shot CLI implemented in PR-E2**; no scheduled or operational pass | `scripts/anchor-confirmation-worker.ts` |
-| P5 | Confirmable-row enumeration query | **implemented in PR-E2**; bounded ID-only query on application identity; worker does not call it yet | `anchor-confirmation.ts:listSubmittedOutboxIds` |
+| P5 | Confirmable-row enumeration query | **functional query implemented in PR-E2**; bounded ID-only result; actual index plan not yet verified; worker does not call it | `anchor-confirmation.ts:listSubmittedOutboxIds`; §5.3 |
 | P6 | Fixture-reset synchronization before concurrent worker | documented blocker; no concurrent worker or scheduling enabled | `docs/BACKEND_ARCHITECTURE.md:114` |
 | P7 | Mechanism 2 write-audit | **implemented in PR #61 / migration 019** | `migrations/019_evidence_outbox_audit.sql`; PR #61 tests |
-| P8 | Executed success-path coverage (8 `SEAL_BLOCKED` + 8 `NEEDS_OPERATOR_READER` skips) | blocked on a genuine operator-pinned reader | `tests/evidence/trusted-authorization.test.ts:177`; `tests-backend/evidence-anchor-confirmation.test.ts:376` |
+| P8 | Executed success-path coverage (8 `SEAL_BLOCKED` + 8 `NEEDS_OPERATOR_READER` skips) | blocked on independent manifest review and an approved genuinely operator-pinned success-path test setup | `tests/evidence/trusted-authorization.test.ts`; `tests-backend/evidence-anchor-confirmation.test.ts` |
 | P9 | Reconcile/reorg client wiring | DB-ready, client-unwired | §1.5 |
 | P10 | Post-confirmation reorg monitoring | absent (acknowledged residual) | `PHASE2C2A:728–729` |
 | P11 | `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL` provisioning per environment | role exists; URL provisioned nowhere (no production op now) | `confirmation-store.ts:17,60–61` |
@@ -695,7 +703,7 @@ required for PR-E2.
 | --- | --- | --- | --- |
 | 1 | **PR-D** (this document) | Architecture + security design, documentation only | Review-approved; all statements trace to source; fail-closed language preserved; CI green; **not merged without review** |
 | 2 | **PR-E1 — complete (PR #61)** | Migration 019, write-audit table, capture/guard triggers, canonical digest, exact grants, provisioning checks and fixture-reset integration | Merged; required PostgreSQL 16/18 CI coverage green; D1–D5 resolved and implemented (§6.7). |
-| 3 | **PR-E2 — current branch** | Bounded submitted-ID enumeration and manual, **dormant** worker CLI (§5) | ID-only read query with validated limit; confirmer principal assertion; fixed-vocabulary refusal and usage exits; code-held PR-E3 gate stops before enumeration, RPC reads or confirmation writes; no scheduler or concurrent worker. |
+| 3 | **PR-E2 — current branch** | Bounded submitted-ID enumeration and manual, **dormant** worker CLI (§5) | ID-only read query with validated limit; confirmer principal assertion; fixed-vocabulary refusal and usage exits; code-held PR-E3 gate stops before enumeration, RPC reads or confirmation writes; no scheduler or concurrent worker. Index-plan evidence is explicitly deferred to pre-activation review (§5.3). |
 | 4 | **PR-E3** | Independent manifest review, then trusted-reader activation and success-path coverage | Do not activate until the committed Sepolia manifest is independently reviewed; preserve no-input resolver contract; eliminate P8 success-path skips with executed passing coverage; manifest parity green; no env/flag bypass. The missing-manifest prerequisite is satisfied; independent review and safe activation remain open |
 | 5 | **PR-E4** | Reconciliation + reorganisation handling (wire §4.2 vocabulary; decide post-confirm monitoring) | `confirmed` unreachable via reconcile (tested); budgets/windows/observed-hash enforced; policy documented |
 | 6 | **PR-E5** | Separately authorised operational enablement | Separate approval; URL provisioning; production privilege inspection (P12); scheduling; still Arbitrum Sepolia only; no claim of live funds |
@@ -704,8 +712,9 @@ required for PR-E2.
 needed. PR-E2's operational pass remains code-gated off. PR-E3 must not
 activate trusted confirmation until the committed Sepolia manifest receives
 independent review and the trusted-authorization success paths have executed
-passing coverage. P6 remains a hard gate before any concurrent worker or
-scheduling. No stage may weaken a fail-closed condition listed in §2.2.
+passing coverage. The submitted-row query's access plan must also be reviewed
+on disposable PostgreSQL 16/18 fixtures before any operational enumeration.
+P6 remains a hard gate before any concurrent worker or scheduling. No stage may weaken a fail-closed condition listed in §2.2.
 
 ---
 
