@@ -119,7 +119,7 @@ jobs:
         run: |
           npm ci --prefix contracts
           npm run build --prefix contracts
-      # Phase 2D.1.1: record the exact server version this leg runs against,
+      # Phase 2D.1.1: record the exact server version this leg runs against, so
       # the matrix evidence is unambiguous in the run logs.
       - name: Print PostgreSQL server version
         run: |

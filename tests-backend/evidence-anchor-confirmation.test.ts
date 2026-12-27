@@ -322,6 +322,45 @@ async function stateOf(outboxId: string) {
   };
 }
 
+let confirmerBootstrap: ReturnType<typeof safePool> | null = null;
+let confirmerStore: AnchorConfirmationStore | null = null;
+let confirmerPassword: string | null = null;
+const CONFIRMATION_SETUP_UNAVAILABLE = process.env.PONTE_BOOTSTRAP_DATABASE_URL
+  ? false
+  : "PONTE_BOOTSTRAP_DATABASE_URL is required for the isolated confirmer success-path fixture";
+
+function connectionUrlAs(base: string, role: string, password: string): string {
+  const url = new URL(base);
+  url.username = role;
+  url.password = password;
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
+function confirmationStore(): AnchorConfirmationStore {
+  if (!confirmerStore)
+    throw new Error("isolated confirmer store was not initialized by the test setup");
+  return confirmerStore;
+}
+
+before(async () => {
+  const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+  if (!bootstrapUrl) return;
+
+  confirmerBootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  confirmerPassword = randomUUID();
+  await confirmerBootstrap.query(
+    `ALTER ROLE ${ANCHOR_CONFIRMER_ROLE} PASSWORD '${confirmerPassword}'`,
+  );
+  confirmerStore = createAnchorConfirmationStore(
+    connectionUrlAs(bootstrapUrl, ANCHOR_CONFIRMER_ROLE, confirmerPassword),
+    { environment: process.env },
+  );
+  await confirmerStore.assertIdentity();
+});
+
+
 after(async () => {
   await confirmerStore?.close().catch(() => {});
   if (confirmerBootstrap) {
@@ -400,50 +439,6 @@ function unreachableStore(): AnchorConfirmationStore {
     async close() {},
   };
 }
-
-/**
- * The real confirmer store, used only by the skipped success-path tests:
- * it resolves `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL` at call time (the
- * future confirmation worker's configuration) and is never constructed by
- * an executed test here.
- */
-let confirmerBootstrap: ReturnType<typeof safePool> | null = null;
-let confirmerStore: AnchorConfirmationStore | null = null;
-let confirmerPassword: string | null = null;
-const CONFIRMATION_SETUP_UNAVAILABLE = process.env.PONTE_BOOTSTRAP_DATABASE_URL
-  ? false
-  : "PONTE_BOOTSTRAP_DATABASE_URL is required for the isolated confirmer success-path fixture";
-
-function connectionUrlAs(base: string, role: string, password: string): string {
-  const url = new URL(base);
-  url.username = role;
-  url.password = password;
-  url.search = "";
-  url.hash = "";
-  return url.toString();
-}
-
-function confirmationStore(): AnchorConfirmationStore {
-  if (!confirmerStore)
-    throw new Error("isolated confirmer store was not initialized by the test setup");
-  return confirmerStore;
-}
-
-before(async () => {
-  const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
-  if (!bootstrapUrl) return;
-
-  confirmerBootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
-  confirmerPassword = randomUUID();
-  await confirmerBootstrap.query(
-    `ALTER ROLE ${ANCHOR_CONFIRMER_ROLE} PASSWORD '${confirmerPassword}'`,
-  );
-  confirmerStore = createAnchorConfirmationStore(
-    connectionUrlAs(bootstrapUrl, ANCHOR_CONFIRMER_ROLE, confirmerPassword),
-    { environment: process.env },
-  );
-  await confirmerStore.assertIdentity();
-});
 
 /**
  * These success-path integration cases use a test-only confirmer credential on the
