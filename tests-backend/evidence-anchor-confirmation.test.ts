@@ -399,11 +399,12 @@ function confirmationStore(): AnchorConfirmationStore {
 /**
  * Why some tests are skipped.
  *
- * Review pass 3 removed test-only operator issuance from production, so no reader the
- * suite can build is operator-scoped, and `runTrustedVerification` refuses all of them
- * with `READER_NOT_TRUSTED`. Any test whose subject is a *genuinely trusted result* —
- * the sealed object, its binding, and the SQL write that a confirmed result performs —
- * therefore cannot run until a real reviewed deployment manifest exists.
+ * Review pass 3 removed test-only operator issuance from production, so readers
+ * constructed by this test suite remain test-scoped and `runTrustedVerification`
+ * refuses them with `READER_NOT_TRUSTED`. The Sepolia deployment manifest is now
+ * committed and the production reader can be constructed, but independent manifest
+ * review and an approved way to exercise the operator-pinned success path in tests
+ * remain outstanding.
  *
  * They are skipped with this reason rather than deleted or faked (minting a fake
  * production authorizing result is precisely the vulnerability this pass closes).

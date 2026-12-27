@@ -8,7 +8,7 @@
 > No runtime enumeration, RPC read, confirmation write, scheduling or
 > production activation is enabled by this stage.
 >
-> **Current reality at the original PR-D review baseline:** the Registry was not deployed, no manifest existed, no production reader was active, and no confirmation worker existed. **Deployment update (23 December 2026):** the Registry is now deployed on Arbitrum Sepolia and the canonical manifest/build identity are committed; the trusted-reader configuration resolver and reader construction path now resolve from those records. This does not activate an application reader, operator, worker or confirmation flow. No application evidence has been anchored and no real confirmation is operational. The historical audit and roadmap below must be read with this dated correction; Arbitrum One/mainnet remain out of scope.
+> **Current reality at the original PR-D review baseline:** the Registry was not deployed and no manifest existed. **Deployment update (23 December 2026):** the Registry is now deployed on Arbitrum Sepolia; the canonical manifest/build identity are committed and the no-input trusted-reader resolver can construct a read-only reader from them. PR-E2 adds a manual CLI shell, but its code-held PR-E3 gate prevents row enumeration, RPC observations and confirmation writes. Independent manifest review remains outstanding; no application evidence has been anchored or confirmed. Arbitrum One/mainnet remain out of scope.
 
 **Label convention** used throughout: **[V]** verified against current source
 at `c76bf16baac951bd475c65f321e5e42b84347762` (PR-D base, post-merge CI run
@@ -507,9 +507,9 @@ database superuser.
 **[V]/[R]** This is the load-bearing correction to earlier shorthand. Any
 future audit design must keep these four categories apart:
 
-| # | Category | Captured by a row-level `BEFORE/AFTER UPDATE` trigger? | Why |
+| # | Category | Captured by the row-level trigger in migration 019? | Why |
 | --- | --- | --- | --- |
-| 1 | **Successful row mutations** — any `UPDATE` that passes permission checks and matches rows (direct writes by an over-privileged identity, writes made inside `SECURITY DEFINER` lifecycle functions, owner/admin writes) | **Yes** | PostgreSQL fires row triggers only after permission checks succeed and only for rows actually visited |
+| 1 | **Successful row mutations** — `INSERT`, `UPDATE` or `DELETE` operations that pass permission checks and affect rows | **Yes** | PostgreSQL fires row triggers only after permission checks succeed and only for rows actually visited |
 | 2 | **Statements PostgreSQL rejects before triggers execute** — e.g. `42501` permission denied (the provisioned application identity has **no** `UPDATE` on `evidence_outbox` at all, `docs/PHASE2C2B_PRIVILEGE_MODEL.md:43–44,86–99`), parse/planner errors, and **zero-row `UPDATE`s** (statement succeeds, no row visited → no row trigger) | **No** | Row triggers never run. **Do not claim otherwise.** If such attempts must be captured, that requires a *separate* database audit/logging mechanism (statement- or connection-level audit, e.g. an audit extension or log pipeline) — a distinct requirement, not a property of Mechanism 2 |
 | 3 | **Changes made through `SECURITY DEFINER` lifecycle functions** (`ponte_record_anchor_signed`, `ponte_mark_anchor_submitted`, reconcile functions, `ponte_anchor_confirm`) | **Yes** — but with the *effective* identity | The `UPDATE` is issued as the function owner; the trigger observes `current_user` = owner role, `session_user` = the invoking login (§6.3) |
 | 4 | **Changes made directly by the application identity** | Only if the identity holds `UPDATE` — under the provisioned privilege matrix it does **not**, so the attempt is category 2 (`42501`, no trigger). In an over-privileged environment (as measured pre-2C.4, `PHASE2C2A:640–646`) the mutation succeeds and is category 1 with `session_user = current_user =` app login | Environment-dependent; the audit must be able to represent both outcomes honestly |
@@ -548,20 +548,14 @@ as `ponte_migrator` and executes `SET LOCAL ROLE ponte_owner`
 (`tests-backend/helpers/admin-database.ts`), so those writes show
 `session_user = ponte_migrator`, `current_user = ponte_owner`.
 
-**[R] — normative requirement for the audit table:** it must record **both**
-columns on every captured transition. `session_user` alone cannot
-distinguish "the operator invoked a lifecycle function" from "the definer
-role acted"; `current_user` alone cannot say which login is accountable.
-Because NOLOGIN roles can never be a `session_user`, an audit row whose
-`session_user` is a NOLOGIN role is itself an anomaly worth asserting
-against in tests.
-
-**[R] — how the audit can observe these identities:** the requirement
-above is only satisfiable by a **SECURITY INVOKER** audit trigger function
-(§6.3.1). The expected identities in the table are a **requirement, not a
-guaranteed property of this document** — they become guaranteed only when
-the execution-identity design below is implemented and tested in PR-E1
-(blocking decision D1, §6.7).
+**[V] — implemented identity capture.** Migration 019's SECURITY INVOKER
+capture trigger records both `session_user` and `current_user` for each
+captured row mutation. This preserves the authenticated login and effective
+writer identity established by the lifecycle function or direct writer.
+The privilege and audit suites exercise the approved identity paths and the
+untrusted alternative-trigger boundary on PostgreSQL 16 and 18. A NOLOGIN
+role appearing as `session_user` would be anomalous and is covered by the
+identity/privilege assertions.
 
 ### 6.3.1 Implemented trigger-function execution identity
 
@@ -749,12 +743,9 @@ scheduling. No stage may weaken a fail-closed condition listed in §2.2.
 
 From `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:725–751` and this audit:
 
-- The Registry is deployed on Arbitrum Sepolia, but no application reader/worker invokes it and no application evidence is anchored. No live application anchoring claim is possible. Independent manifest review remains outstanding.
+- The Registry is deployed on Arbitrum Sepolia and the read-only reader can be constructed from its committed manifest. The PR-E2 CLI stops at its code-held gate; no operational chain observation or application confirmation is active. Independent manifest review remains outstanding.
 - Endpoint trust; no reorg monitoring after confirmation (:727–729).
-- Database provenance gap open until Mechanism 2: a direct writer *with
-  table privileges* can still forge `confirmed`; the provisioned app login
-  cannot (§6.2), but owner/superuser/over-privileged identities can
-  (:730–731).
+- Mechanism 2 is implemented by migration 019. It audits committed outbox row mutations and blocks untrusted direct/alternative-path audit inserts; it is not tamper-proof against the trusted owner or database superuser (§6.4–6.5). Hosted-role parity remains unknown (P12).
 - Manifest validation is a deliberate second implementation kept honest by
   the parity matrix, not by import (:733–735; §2.1).
 - Module privacy is not a process boundary (:736–737).
@@ -766,10 +757,12 @@ From `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:725–751` and this audit:
 
 ### 8.4 Explicit non-claims
 
-**[V]** This document: does not deploy or interact with any Registry; makes
-no RPC call; changes no configuration, role or privilege; does not implement
-a worker or Mechanism 2; does not claim PONTE is on-chain integrated; and
-does not permit merging or starting any PR-E stage as part of PR-D.
+**[V]** PR-E2 adds a dormant single-shot worker CLI and bounded ID-only
+enumeration, but does not invoke enumeration, make an RPC call, or perform a
+confirmation write. It adds no migration, role/privilege expansion, scheduler,
+or KMS activation. Mechanism 2 is implemented by migration 019. This PR does
+not activate application anchoring, claim live settlement, or place funds on
+Arbitrum One/mainnet.
 
 ---
 
@@ -792,11 +785,11 @@ does not permit merging or starting any PR-E stage as part of PR-D.
 | reconcile vocabulary, windows, budgets; never `confirmed` | `migrations/017_anchor_submission_recovery.sql:1245–1500` |
 | app outbox projection: no `UPDATE`, no `submission_state` INSERT | `docs/PHASE2C2B_PRIVILEGE_MODEL.md:43–44,86–99` |
 | fixture-reset lock-order precondition for a worker | `docs/BACKEND_ARCHITECTURE.md:114` |
-| Mechanism 2 not implemented | `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:692–695` |
+| Mechanism 2 implemented in migration 019; capture/guard/digest/privilege evidence | `migrations/019_evidence_outbox_audit.sql`; `tests-backend/evidence-outbox-audit-*.test.ts`; `tests-backend/fixture-reset-audit-lock-order.test.ts` |
 | audit-identity expectations (`session_user`/`current_user`) | `scripts/migrate.ts:104`; `scripts/database-operation-runner.ts:116`; `migrations/018_anchor_confirmation_boundary.sql:371–372`; `src/server/evidence/confirmation-store.ts:37–40` |
 | trigger-function hardening precedent (`REVOKE EXECUTE … FROM PUBLIC`) | `docs/PHASE2C2B_PRIVILEGE_MODEL.md:104–117` |
 | drift repair: explicit `REVOKE` then exact re-grant | `docs/PHASE2C2B_PRIVILEGE_MODEL.md:119–124` |
 | domain-tagged, length-prefixed digest convention | `migrations/017_anchor_submission_recovery.sql:36,237`; `src/server/evidence/anchor-verification.ts:176` |
 | no fixed operation-code mechanism in anchor/evidence code | verified absent at `c76bf16` (`SET LOCAL` / `set_config` absent from `src/server/anchor` and `src/server/evidence`) |
-| trigger objects carry no independent owner (`pg_trigger` has no owner column) | PostgreSQL object model — confirm catalog details on PG 16/18 during PR-E1 (D2) |
-| `pg_trigger_depth()` reports the current nesting level only — not which trigger started the chain; depth alone is not provenance proof | PostgreSQL built-in semantics — alternative-chain reachability must be demonstrated by the D1/D3 inventory and negative tests |
+| audit table/function ownership and outbox-trigger dependency | migration 019 and provisioning catalogue checks; PR-E1 PostgreSQL 16/18 tests |
+| depth-only audit guard is insufficient; migration 019 combines trigger depth with a fixed writer-identity whitelist | `migrations/019_evidence_outbox_audit.sql`; `tests-backend/evidence-outbox-audit-guard.test.ts` |

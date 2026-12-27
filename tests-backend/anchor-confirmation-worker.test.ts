@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 
 const SCRIPT = [
   "--import",
-  "./scripts/test-server-only-stub.mjs",
+  "./scripts/server-only-cli-stub.mjs",
   "--import",
   "tsx",
   "scripts/anchor-confirmation-worker.ts",

@@ -131,11 +131,11 @@ function readerFor(w: Record<string, unknown>) {
  * removed from production source, so every reader the suite can construct is
  * test-scoped, and the provenance gate refuses it before any observation is read.
  *
- * The tests that attack seal and binding properties therefore require a result that
- * only a genuinely operator-pinned reader can produce, which requires a real reviewed
- * deployment manifest that does not exist yet. They are marked `skip` with this reason
- * rather than deleted (losing the intent) or faked (which is exactly the vulnerability
- * this phase is closing).
+ * The tests that attack seal and binding properties require a result produced by a
+ * genuinely operator-pinned reader. The Sepolia deployment manifest is now committed
+ * and the production reader can be constructed, but independent manifest review is not
+ * yet recorded and this suite has no approved production-authority test setup. They
+ * remain skipped rather than deleted or authorised with a fabricated test capability.
  *
  * Keeping the source is **not** coverage: a skipped callback never runs, so these tests
  * are not evidence that seal issuance, trusted-result issuance or the successful rebind
@@ -175,7 +175,7 @@ async function genuine(): Promise<Awaited<ReturnType<typeof runTrustedVerificati
  * typechecked", which understated the static checking that does still happen.
  */
 const SEAL_BLOCKED =
-  "requires a genuinely operator-pinned reader (no deployment manifest exists)";
+  "requires independent review of the committed manifest and an approved operator-pinned success-path test setup";
 
 // ---------------------------------------------------------------- forgery
 
