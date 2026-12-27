@@ -12,15 +12,19 @@
  */
 
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { keccak256 } from "ethers";
-import registryDeploymentManifest from "../../../contracts/ponte-registry-deployment-manifest.json";
 import { resolveEvidenceChainReader } from "../../../src/server/evidence/chain-reader-runtime";
 import { ARBITRUM_SEPOLIA_RPC_URL } from "../../../src/server/evidence/trusted-reader-config";
 import type { TrustedEvidenceChainReader } from "../../../src/server/evidence/trusted-reader";
 import type { MockRpcServer } from "./mock-rpc-server";
 
-const manifest = registryDeploymentManifest as {
+const manifest = JSON.parse(
+  readFileSync(
+    resolve(process.cwd(), "contracts/ponte-registry-deployment-manifest.json"),
+    "utf8",
+  ),
+) as {
   chainId: string;
   deployment: { registryAddress: string; runtimeBytecodeHash: string };
   roles: { administrator: string; initialAttestor: string };
@@ -34,11 +38,9 @@ export const REGISTRY_FIXTURE = Object.freeze({
   initialAttestor: manifest.roles.initialAttestor,
 });
 
-const ARTIFACT_PATH = fileURLToPath(
-  new URL(
-    "../../../contracts/out/PonteRouteDecisionEvidenceRegistry.sol/PonteRouteDecisionEvidenceRegistry.json",
-    import.meta.url,
-  ),
+const ARTIFACT_PATH = resolve(
+  process.cwd(),
+  "contracts/out/PonteRouteDecisionEvidenceRegistry.sol/PonteRouteDecisionEvidenceRegistry.json",
 );
 
 let cachedRuntimeCode: string | null = null;
