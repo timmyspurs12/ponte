@@ -1,17 +1,19 @@
 # PR-D — Trusted Confirmation Architecture and Security Design
 
-> **Status: staged implementation tracker, updated after PR-E1 and during PR-E2.**
+> **Status: staged implementation tracker, updated after PR-E3 test work (PR #79).**
 > PR-E1 is complete in PR #61: migration 019, audit capture/guard, privilege
 > verification, PostgreSQL 16/18 coverage and fixture-reset integration are
 > merged. PR-E2 adds bounded submitted-row enumeration and a single-shot
-> confirmation-worker CLI that remains dormant behind a code-held PR-E3 gate.
-> No runtime enumeration, RPC read, confirmation write, scheduling or
-> production activation is enabled by this stage.
+> confirmation-worker CLI. PR #79 adds executed trusted-authorization and backend
+> confirmation success-path coverage using a synthetic loopback RPC fixture and
+> disposable database. The operational confirmation pass remains code-gated off:
+> no production enumeration, live RPC observation, confirmation write, schedule,
+> or production activation is enabled.
 >
 > **Current reality at the original PR-D review baseline:** the Registry was not deployed and no manifest existed. **Deployment update (23 December 2026):** the Registry is now deployed on Arbitrum Sepolia; the canonical manifest/build identity are committed and the no-input trusted-reader resolver can construct a read-only reader from them. PR-E2 adds a manual CLI shell, but its code-held PR-E3 gate prevents row enumeration, RPC observations and confirmation writes. Independent manifest review remains outstanding; no application evidence has been anchored or confirmed. Arbitrum One/mainnet remain out of scope.
 
 **Label convention** used throughout: **[V]** verified against the cited
-implementation, migration or test evidence at the PR-E2 branch head · **[R]**
+implementation, migration or test evidence at the repository revision under review · **[R]**
 recommendation, not yet implemented · **[O]** open decision requiring review.
 
 **PR-E2 scope:** bounded read-only submitted-row enumeration, a read-only
@@ -700,7 +702,7 @@ required for PR-E2.
 | P5 | Confirmable-row enumeration query | **functional query implemented in PR-E2**; bounded ID-only result; actual index plan not yet verified; worker does not call it | `anchor-confirmation.ts:listSubmittedOutboxIds`; §5.3 |
 | P6 | Fixture-reset synchronization before concurrent worker | documented blocker; no concurrent worker or scheduling enabled | `docs/BACKEND_ARCHITECTURE.md:114` |
 | P7 | Mechanism 2 write-audit | **implemented in PR #61 / migration 019** | `migrations/019_evidence_outbox_audit.sql`; PR #61 tests |
-| P8 | Executed success-path coverage (8 `SEAL_BLOCKED` + 8 `NEEDS_OPERATOR_READER` skips) | blocked on independent manifest review and an approved genuinely operator-pinned success-path test setup | `tests/evidence/trusted-authorization.test.ts`; `tests-backend/evidence-anchor-confirmation.test.ts` |
+| P8 | Executed trusted-authorization and backend confirmation success-path coverage | **implemented and passing in PR #79**: eight trusted-authorization tests and eight backend confirmation tests execute against a synthetic loopback RPC fixture and disposable database; this does not replace P1 or prove live-chain state | `tests/evidence/trusted-authorization.test.ts`; `tests-backend/evidence-anchor-confirmation.test.ts`; PR #79 |
 | P9 | Reconcile/reorg client wiring | DB-ready, client-unwired | §1.5 |
 | P10 | Post-confirmation reorg monitoring | absent (acknowledged residual) | `PHASE2C2A:728–729` |
 | P11 | `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL` provisioning per environment | role exists; URL provisioned nowhere (no production op now) | `confirmation-store.ts:17,60–61` |
@@ -715,7 +717,7 @@ required for PR-E2.
 | 1 | **PR-D** (this document) | Architecture + security design, documentation only | Review-approved; all statements trace to source; fail-closed language preserved; CI green; **not merged without review** |
 | 2 | **PR-E1 — complete (PR #61)** | Migration 019, write-audit table, capture/guard triggers, canonical digest, exact grants, provisioning checks and fixture-reset integration | Merged; required PostgreSQL 16/18 CI coverage green; D1–D5 resolved and implemented (§6.7). |
 | 3 | **PR-E2 — current branch** | Bounded submitted-ID enumeration and manual, **dormant** worker CLI (§5) | ID-only read query with validated limit; confirmer principal assertion; fixed-vocabulary refusal and usage exits; code-held PR-E3 gate stops before enumeration, RPC reads or confirmation writes; no scheduler or concurrent worker. Index-plan evidence is explicitly deferred to pre-activation review (§5.3). |
-| 4 | **PR-E3** | Independent manifest review, then trusted-reader activation and success-path coverage | Do not activate until the committed Sepolia manifest is independently reviewed; preserve no-input resolver contract; eliminate P8 success-path skips with executed passing coverage; manifest parity green; no env/flag bypass. The missing-manifest prerequisite is satisfied; independent review and safe activation remain open |
+| 4 | **PR-E3 — test coverage merged; operational gate open** | Independent manifest review and trusted-reader success-path coverage | PR #79 executes and passes the trusted-authorization and backend confirmation success-path tests using synthetic fixtures. Preserve the no-input resolver; do not permit operational confirmation until P1 is independently approved, the P5 access plan is verified, and remaining operational gates are closed. No env/flag bypass. |
 | 5 | **PR-E4** | Reconciliation + reorganisation handling (wire §4.2 vocabulary; decide post-confirm monitoring) | `confirmed` unreachable via reconcile (tested); budgets/windows/observed-hash enforced; policy documented |
 | 6 | **PR-E5** | Separately authorised operational enablement | Separate approval; URL provisioning; production privilege inspection (P12); scheduling; still Arbitrum Sepolia only; no claim of live funds |
 
@@ -770,19 +772,24 @@ From `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:725–751` and this audit:
   the parity matrix, not by import (:733–735; §2.1).
 - Module privacy is not a process boundary (:736–737).
 - No key rotation story for a pinned bytecode hash (:743–744).
-- The authorization **success path is untested** — 8 + 8 skips (P8);
-  passing tests do not demonstrate it works (:745–751).
+- The authorization **success path has executed test coverage** since PR #79:
+  eight trusted-authorization tests and eight backend confirmation tests pass
+  against synthetic RPC responses and a disposable database. This exercises
+  production code paths but does not establish live-chain correctness, replace
+  independent manifest review (P1), or authorize operational use.
 - Production privilege model unknown (P12); local embedded Postgres
   measurements do not describe production (:697–702).
 
 ### 8.4 Explicit non-claims
 
 **[V]** PR-E2 adds a dormant single-shot worker CLI and bounded ID-only
-enumeration, but does not invoke enumeration, make an RPC call, or perform a
-confirmation write. It adds no migration, role/privilege expansion, scheduler,
-or KMS activation. Mechanism 2 is implemented by migration 019. This PR does
-not activate application anchoring, claim live settlement, or place funds on
-Arbitrum One/mainnet.
+enumeration. PR #79 adds passing test coverage using a synthetic loopback RPC
+fixture and a disposable database; those tests do not perform a live RPC read,
+submit a transaction, or activate the worker. The operational pass remains
+code-gated off: no production enumeration, confirmation write, scheduler,
+role/privilege expansion, or KMS activation is enabled. Mechanism 2 is
+implemented by migration 019. This does not activate application anchoring,
+claim live settlement, or place funds on Arbitrum One/mainnet.
 
 ---
 
