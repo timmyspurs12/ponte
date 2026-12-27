@@ -1,11 +1,12 @@
 # PONTE Phase 2D.2.1 — Fail-closed production KMS composition root
 
 **Status:** composition seam only. This phase does **not** activate
-production KMS, does not create cloud resources, and does not deliver
-evidence. It establishes the narrowest service-level dependency-selection
-point that selects the already-implemented `GcpKmsDekProvider` in
-production, and fails closed whenever required server-controlled
-configuration is missing, malformed, or unsupported.
+production KMS, create cloud resources, or deliver evidence. It establishes
+the narrow service-level dependency-selection point for the existing
+`GcpKmsDekProvider`, and fails closed when server-controlled configuration
+is missing, malformed, or unsupported.
+
+**Deployment update (23 December 2026):** the Arbitrum Sepolia registry manifest/build identity now exists and the trusted-reader configuration resolver can load it. Therefore the original missing-manifest reason below is historical and no longer the current blocker. Production evidence preparation still fails closed because an approved `PONTE_KMS_CRYPTO_KEY_VERSION` is not configured. No real Google Cloud KMS operation, ADC credential lookup, cloud resource creation, or production evidence preparation has occurred. The registry deployment does not activate KMS or anchor application evidence.
 
 ## What is wired
 
@@ -108,19 +109,11 @@ also require a process restart. No credential contents are fingerprinted
 and no secrets are exposed. No cloud call occurs until a prepared
 evidence candidate actually needs a DEK (the provider's `createAndWrapDek`).
 
-**No real KMS operation has occurred.** The GCP adapter is exercised only
-through injected mocked clients, and the Registry deployment manifest is
-still absent, so production resolution currently fails closed.
+**No real KMS operation has occurred.** The GCP adapter is exercised only through injected mocked clients. The Registry deployment manifest is now present, but production resolution still fails closed when the approved KMS key-version configuration is absent.
 
 ## What remains blocked (preserved limitations)
 
-- **No Registry deployment manifest exists.** `resolveTrustedReaderConfig()`
-  reports `CONFIG_MISSING`, so `resolveProductionRoutingEvidencePreparationDependencies()`
-  fails closed in production **today** — even with a valid pinned
-  `CryptoKeyVersion`. Safe production composition requires a reviewed,
-  operator-pinned deployment manifest (address, runtime bytecode hash, build
-  identity, RPC endpoint). That is a prerequisite not present in the
-  repository; it is deliberately not bypassed to make a test pass.
+- **Approved production KMS configuration is absent.** The Registry manifest/build identity now exists and the trusted-reader resolver can load it, but production evidence preparation still fails closed until an approved immutable `PONTE_KMS_CRYPTO_KEY_VERSION` is supplied through the production secret/configuration path. Independent review of the manifest remains outstanding; no placeholder or environment-variable Registry override is accepted.
 - **No real KMS calls in CI.** The GCP adapter is exercised only through
   injected mocked clients.
 - **No key rotation or DEK rewrapping.** `unwrapDek()` requires the stored

@@ -7,12 +7,7 @@
 > Mechanism 2 migration (PR-E1) or confirmation worker (PR-E2+) is
 > implemented. It changes no code, no SQL, no roles and no configuration.
 >
-> **Current reality, stated once and relied on throughout:** the Registry is
-> **not deployed**, no production manifest exists, no production reader is
-> active, no confirmation worker exists, and **no real confirmation is
-> operational**. Nothing in this document changes that, and nothing in it
-> should be read as activation. Every address, bytecode hash, attestor and
-> credential named as "future" is deliberately absent today.
+> **Current reality at the original PR-D review baseline:** the Registry was not deployed, no manifest existed, no production reader was active, and no confirmation worker existed. **Deployment update (23 December 2026):** the Registry is now deployed on Arbitrum Sepolia and the canonical manifest/build identity are committed; the trusted-reader configuration resolver and reader construction path now resolve from those records. This does not activate an application reader, operator, worker or confirmation flow. No application evidence has been anchored and no real confirmation is operational. The historical audit and roadmap below must be read with this dated correction; Arbitrum One/mainnet remain out of scope.
 
 **Label convention** used throughout: **[V]** verified against current source
 at `c76bf16baac951bd475c65f321e5e42b84347762` (PR-D base, post-merge CI run
@@ -794,9 +789,9 @@ decisions below are resolved in review and reflected in this document:
 
 | # | Prerequisite | Status | Source |
 | --- | --- | --- | --- |
-| P1 | Independently reviewed Registry deployment manifest | absent — both resolvers hard-fail | `trusted-reader-config.ts:44–48,566–568`; `operator-config.ts:54–55` |
-| P2 | Internal manifest loader keeping the no-input contract | not written | `chain-reader-runtime.ts:29–33` |
-| P3 | Production reader construction site | none; returns `null` | `chain-reader-runtime.ts:41–57` |
+| P1 | Independent review of the committed Registry deployment manifest | **outstanding**; manifest exists and operator RPC verification passed, but independent review is not recorded | `contracts/ponte-registry-deployment-manifest.json`; `trusted-reader-config.ts` |
+| P2 | Internal manifest loader keeping the no-input contract | **implemented**; resolver validates committed manifest/build identity without caller-supplied address/config | `trusted-reader-config.ts`; `chain-reader-runtime.ts` |
+| P3 | Production reader construction site | **runtime construction available** from pinned configuration; no application route/worker invokes it | `chain-reader-runtime.ts`; call-path audit |
 | P4 | Confirmation worker process | does not exist | `docs/BACKEND_ARCHITECTURE.md:114`; `docs/RENDER_STAGE_A_DEPLOYMENT_RUNBOOK.md:410` |
 | P5 | Confirmable-row enumeration query | missing (index support exists) | `anchor-confirmation.ts:98`; `migrations/003_route_decision_evidence.sql:135–137` |
 | P6 | Fixture-reset synchronization revisited before any concurrent worker | documented blocker, not done | `docs/BACKEND_ARCHITECTURE.md:114` |
@@ -816,7 +811,7 @@ decisions below are resolved in review and reflected in this document:
 | 1 | **PR-D** (this document) | Architecture + security design, documentation only | Review-approved; all statements trace to source; fail-closed language preserved; CI green; **not merged without review** |
 | 2 | **PR-E1** | Mechanism 2 migration + audit tests (§6 contract), **only after §6.7 decisions D1–D5 are resolved** | SECURITY INVOKER audit path captures both §6.3 identities for every committed transition (executed tests, PG 16 + 18); trigger provenance proven per the D1/D3 executed-evidence list (INSERT-grant inventory, role-assumption + `CREATE`/`TRIGGER`/temp capability verification, alternative nested-path negative test, no-forge proof); digests detect non-null→non-null metadata changes; no raw SQL text stored; permission-denied attempts **not** claimed as captured (documented as out of row-trigger scope); append-only enforced by grants + triggers with no runtime `UPDATE`/`DELETE`/`TRUNCATE`; fixture reset + lock-order test extended; provisioning catalogue updated; pg16+18 green; no new skips |
 | 3 | **PR-E2** | Confirmable-row enumeration + **dormant** worker skeleton (§5 gates, exit codes, log discipline) | Refuses before any work when any gate fails; enumeration is read-only and index-backed; `CONFIG_MISSING`/`null`-reader/missing-URL all yield refusal; unit + integration green; concurrency with fixture reset still not enabled (P6) |
-| 4 | **PR-E3** | Manifest loader + trusted reader activation — **strictly gated on an independently reviewed, real manifest** | Loader keeps the no-input contract; P8 success-path skips eliminated and passing; manifest-parity green; no env/flag bypass; `CONFIG_MISSING` still unconditional while no manifest exists |
+| 4 | **PR-E3** | Independent manifest review, then trusted-reader activation and success-path coverage | Do not activate until the committed Sepolia manifest is independently reviewed; preserve no-input resolver contract; eliminate P8 success-path skips with executed passing coverage; manifest parity green; no env/flag bypass. The missing-manifest prerequisite is satisfied; independent review and safe activation remain open |
 | 5 | **PR-E4** | Reconciliation + reorganisation handling (wire §4.2 vocabulary; decide post-confirm monitoring) | `confirmed` unreachable via reconcile (tested); budgets/windows/observed-hash enforced; policy documented |
 | 6 | **PR-E5** | Separately authorised operational enablement | Separate approval; URL provisioning; production privilege inspection (P12); scheduling; still Arbitrum Sepolia only; no claim of live funds |
 
@@ -864,8 +859,7 @@ a fail-closed condition listed in §2.2.
 
 From `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:725–751` and this audit:
 
-- The Registry is **not deployed**; no production reader; **no live
-  anchoring claim is possible** (:4, :740).
+- The Registry is deployed on Arbitrum Sepolia, but no application reader/worker invokes it and no application evidence is anchored. No live application anchoring claim is possible. Independent manifest review remains outstanding.
 - Endpoint trust; no reorg monitoring after confirmation (:727–729).
 - Database provenance gap open until Mechanism 2: a direct writer *with
   table privileges* can still forge `confirmed`; the provisioned app login
@@ -898,7 +892,7 @@ does not permit merging or starting any PR-E stage as part of PR-D.
 | only sanctioned `confirmed` write is `ponte_anchor_confirm` | `migrations/018_anchor_confirmation_boundary.sql:23–30`; `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:673–679` |
 | operator EXECUTE on exactly six functions | `src/server/database-provisioning.ts:184–194,2468,3240–3246` |
 | confirmer: EXECUTE only, leaf, no table privileges | `migrations/018_anchor_confirmation_boundary.sql:408–565` |
-| `CONFIG_MISSING` unconditional (reader) | `src/server/evidence/trusted-reader-config.ts:566–568` |
+| Trusted reader configuration is loaded from committed deployment records (post-deployment update) | `src/server/evidence/trusted-reader-config.ts`; `contracts/ponte-registry-deployment-manifest.json` |
 | `CONFIG_MISSING` unconditional (operator) | `src/server/anchor/operator-config.ts:54–55` |
 | reader resolver returns `null`, no bypass | `src/server/evidence/chain-reader-runtime.ts:41–57,15–33` |
 | confirmation URL mandatory, principal-pinned, no fallback | `src/server/evidence/confirmation-store.ts:17,22–24,60–61` |

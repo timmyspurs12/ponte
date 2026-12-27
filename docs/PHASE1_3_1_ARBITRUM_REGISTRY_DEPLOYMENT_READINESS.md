@@ -1,6 +1,19 @@
 # Phase 1.3.1 — Reproducible Arbitrum Sepolia Registry Deployment Readiness
 
-> **Tooling only; no deployment approval.** This phase adds reproducible local deployment, manifest, and read-only verification tooling for the existing Solidity registry. It does not create a wallet or key, read a credential, call a public RPC, fund an address, deploy a contract, activate an attestor, or change normal Routing.
+> **Historical pre-deployment readiness baseline.** The tooling and approval-gate descriptions below document the state before the 23 December 2026 Arbitrum Sepolia deployment. The dated post-deployment status immediately below supersedes statements that the manifest, deployment, receipt, or live read-only verification do not exist. It does not imply Routing activation or application evidence anchoring.
+
+## Post-deployment status — 23 December 2026
+
+The registry was deployed on Arbitrum Sepolia (chain ID `421614`):
+
+- address: `0xf35e06d6c1c93be386f130c20b7ee57300a32a4e`;
+- transaction: `0x00e7d71fea2fe5ea8742a8e99cd4efeab527cacaf1e4e1961469c9be453c3c06`;
+- block: `340277748`, timestamp `2026-12-23 14:44:02 UTC`;
+- runtime bytecode Keccak-256: `0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345`.
+
+The canonical deployment manifest and build identity are committed in `contracts/`. The operator's read-only RPC verification passed for chain ID, receipt status and fields, canonical block/hash, runtime bytecode, administrator, initial attestor and interface checks. The manifest records source verification as `verified` with an Arbiscan URL. Independent review of the committed manifest remains open.
+
+No application evidence has been anchored: the zero evidence ID still has an empty head (sequence zero, zero hash). The registry has not been integrated into Routing; no worker, signer, broadcaster, KMS operation or production confirmation flow is enabled. This is an Arbitrum Sepolia testnet deployment, not Arbitrum One/mainnet.
 
 ## 1. Scope and current status
 
@@ -12,7 +25,7 @@ The target remains the existing append-only simulated route-decision registry:
 - ABI version: `1`;
 - frozen product/commitment specification: `docs/PHASE0_1_ROUTE_DECISION_EVIDENCE_REGISTRY.md`.
 
-There is intentionally **no deployment manifest in the repository**. A deployment manifest is evidence of one specific public deployment and may be created only after an authorized transaction has a real address, transaction hash, receipt, and block number. `contracts/ponte-registry-deployment-manifest.schema.json` is a schema, not a deployment record. The Node tests use only in-memory, clearly non-public fixtures.
+The original readiness baseline had no deployment manifest. **That statement is historical and was superseded on 23 December 2026:** `contracts/ponte-registry-deployment-manifest.json` is now the canonical record for the Arbitrum Sepolia deployment. The schema remains `contracts/ponte-registry-deployment-manifest.schema.json`; local tests still use in-memory fixtures unless an operator explicitly runs the read-only verifier.
 
 This phase does not modify the registry ABI, Solidity behavior, commitment format, golden vectors, evidence persistence schema, application service, or Routing activation.
 

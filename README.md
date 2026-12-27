@@ -1,6 +1,6 @@
 # PONTE
 
-**Hackathon prototype — a PostgreSQL-backed, bilingual Pix-to-USDG lifecycle simulation.** Built for Arbitrum Open House São Paulo. The app uses illustrative route candidates and simulated Pix/settlement operations. A separate Rust optimizer and a synthetic Stylus wrapper have offline and reproducible-build evidence, but neither powers the UI. No real funds move: no PSP, live liquidity, wallet signing, custody, deployed contract or Stylus runtime execution is connected.
+**Hackathon prototype — a PostgreSQL-backed, bilingual Pix-to-USDG lifecycle simulation.** Built for Arbitrum Open House São Paulo. The app uses illustrative route candidates and simulated Pix/settlement operations. A separate Rust optimizer and a synthetic Stylus wrapper have offline and reproducible-build evidence, but neither powers the UI. The `PonteRouteDecisionEvidenceRegistry` is deployed on Arbitrum Sepolia as testnet evidence infrastructure; it is not integrated into the application and no application evidence has been anchored. No real funds move: no PSP, live liquidity, wallet signing, custody, production settlement or Stylus runtime execution is connected.
 
 See the [hackathon evidence](docs/HACKATHON_DEMO_EVIDENCE.md) for claim boundaries and CI links, and the [deterministic demo guide](docs/HACKATHON_DEMO_GUIDE.md) for a reproducible two-minute run.
 
@@ -54,6 +54,7 @@ The optional public demo tenant must contain **synthetic data only**. It only gr
 | Web app | Real Next.js API and PostgreSQL persistence; simulated financial lifecycle. |
 | Quote candidates | Three fixed illustrative routes calculated by `src/lib/quotes.ts`; no market data. |
 | Rust optimizer | Separately tested `no_std` route evaluator with a host JSON-lines adapter; not called by the app. |
+| Solidity evidence registry | `PonteRouteDecisionEvidenceRegistry` deployed on Arbitrum Sepolia (chain ID `421614`); no application evidence has been anchored and no app route/worker uses it. |
 | Stylus wrapper | Synthetic caller-supplied ABI evaluator with an unactivated, locally built candidate artifact; not deployed. |
 | Security | RustSec findings are visible and unresolved; `--deny warnings` is unchanged. |
 
@@ -131,6 +132,6 @@ Browser coverage includes Portuguese/English, full backend lifecycle and refresh
 
 ## Boundaries
 
-Only the simulations are implemented. No market/executable quotes, real Pix, actual USDG token precision, wallet, signing, chain transactions, contracts, Stylus, KYB/AML, refunds, queue/reconciliation, OAuth App credentials/resources, PDF or production SLA is claimed. GitHub OAuth code and membership enforcement are implemented, but the operational identity-provider/deployment review remains required. The separate Rust optimizer and Stylus wrapper are offline components, not app features; no contract is deployed or activated and no Stylus runtime executes.
+Only the simulations are implemented in the financial application. No market/executable quotes, real Pix, actual USDG token precision, wallet, signing, payment/settlement chain transactions, Stylus activation, KYB/AML, refunds, queue/reconciliation, OAuth App credentials/resources, PDF or production SLA is claimed. The Solidity evidence registry is deployed on Arbitrum Sepolia, but is not integrated into the application and has no application evidence anchored. GitHub OAuth code and membership enforcement are implemented, but the operational identity-provider/deployment review remains required. The separate Rust optimizer and Stylus wrapper are offline components, not app features; the Stylus wrapper is not deployed or activated and no Stylus runtime executes.
 
 The approved typography, custom responsive CSS, restrained Motion, bilingual interface and SVG visuals are retained. Phase 1 design research, skill sources and limitations remain in [DESIGN.md](DESIGN.md), `skills-lock.json`, [historical QA](docs/QA.md) and `docs/screenshots`. Local skill installations are not runtime dependencies or committed assets.

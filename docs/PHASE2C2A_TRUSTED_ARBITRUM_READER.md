@@ -1,9 +1,10 @@
 # Phase 2C.2A — Trusted Arbitrum Sepolia Reader and Finality Foundation
 
-Status: **read-only implementation, no live anchoring available.**
-The Registry is **not deployed**. No production reader is active. No RPC endpoint is
-contacted by this repository's code or tests. No wallet, key, signature, transaction,
-USDG integration or settlement change exists in this phase.
+Status: **read-only implementation; application anchoring remains unavailable.**
+
+**Deployment update (23 December 2026):** the Registry is deployed on Arbitrum Sepolia (chain ID `421614`), and the canonical deployment manifest/build identity are committed under `contracts/`. The trusted-reader configuration resolver now loads and validates those committed records, and the runtime reader can be constructed from the pinned deployment configuration. This does **not** mean a production reader is active in the application: no application route, worker or operator submission path invokes it, and no application evidence has been anchored. The operator's separate read-only RPC verification passed; this phase's tests remain controlled test fixtures and do not contact a public RPC. No wallet signing, transaction submission, USDG integration or settlement change is enabled.
+
+The original no-manifest / unconditional-`CONFIG_MISSING` descriptions in this historical phase record refer to its pre-deployment implementation baseline and are superseded only as stated above.
 
 This document records what was built, what it genuinely guarantees, and — more
 importantly — what it does not.
@@ -337,14 +338,7 @@ Everything that does not need a sealed result still runs: transport, decoding, f
 ordering, ABI validation, hash binding, every forgery and look-alike rejection, and the
 confirmation boundary's `TRUSTED_PROVENANCE_REQUIRED` path.
 
-**Production reader status.** No operator-scoped configuration can currently be created
-in this repository, by any route: `resolveTrustedReaderConfig()` takes no arguments and
-returns `CONFIG_MISSING` unconditionally, and the only other issuer always produces a
-test-scoped brand that the pipeline refuses. Consequently the **positive trusted
-confirmation path is unavailable and unexercised end to end**. This is a runtime
-property of the issuance boundary, not an observation about which functions happen to
-have callers. Enabling it requires a reviewed deployment manifest loaded inside
-`resolveTrustedReaderConfig()` — a deliberate, code-level change reviewed on its own.
+**Production reader status at the original phase baseline.** At that point no operator-scoped configuration could be created and `resolveTrustedReaderConfig()` returned `CONFIG_MISSING` unconditionally. The deployment update at the top of this document supersedes that configuration statement: the resolver now loads the committed, pinned Sepolia manifest/build identity. The positive trusted-confirmation path nevertheless remains unavailable and unexercised end to end because the reader is not invoked by an application route or worker, and the operator submission capabilities remain disabled. Independent review of the manifest is still outstanding.
 
 ### Authorization success-path coverage boundary
 
@@ -605,10 +599,7 @@ There is no path by which a caller supplies a pinned configuration. An earlier r
 of this section said `resolveTrustedEvidenceReader()` returns `null` "when no pinned
 configuration is supplied", which wrongly implies an argument exists; it does not.
 
-No real Registry deployment manifest exists. Enabling the reader would require
-inventing a Registry address and a runtime bytecode hash — and a reader built from
-placeholders would cheerfully "verify" whatever an operator pointed it at while
-appearing configured. That is strictly worse than being disabled.
+The original phase baseline had no Registry deployment manifest. A canonical Arbitrum Sepolia manifest/build identity now exists and is loaded by the runtime resolver. This removes the specific missing-manifest blocker, but does not authorize production operation: independent review, application/worker wiring and the remaining confirmation gates are still required.
 
 There is **no** environment variable, feature flag or test hook that can enable it.
 The tests assert this directly, including that setting plausible
