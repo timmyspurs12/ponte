@@ -1,0 +1,77 @@
+# Isolated, credential-free GCP KMS emulator job.
+#
+# This workflow is deliberately separate from `frontend.yml`: the ordinary
+# backend suite never depends on a persistent emulator, and genuine GCP KMS
+# tests remain separate. The job starts one ephemeral Blackwell REST emulator
+# container with in-memory key state, runs the live acceptance suite, and
+# asserts the container is gone in `if: always()` cleanup.
+name: GCP KMS emulator (isolated)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: no cloud credentials, no packages, no id-token.
+permissions:
+  contents: read
+
+# Defence in depth: even if a caller-level environment ever carried Google
+# credential material, these explicit empty values keep the emulator job
+# credential-free. The runner also refuses to start if any of them is set.
+env:
+  GOOGLE_APPLICATION_CREDENTIALS: ""
+  GOOGLE_API_KEY: ""
+  GOOGLE_OAUTH_ACCESS_TOKEN: ""
+  GOOGLE_CLOUD_ACCESS_TOKEN: ""
+  GCLOUD_PROJECT: ""
+  GOOGLE_CLOUD_PROJECT: ""
+
+concurrency:
+  group: emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gcp-kms-emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # Actions are pinned to immutable commit SHAs, matching frontend.yml.
+      # actions/checkout v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      # actions/setup-node v5.0.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: "24.22.1"
+          cache: npm
+      - run: npm ci
+      - name: Run isolated emulator acceptance suite
+        run: npm run test:emulator:live
+      - name: Remove and assert emulator container was destroyed
+        # Runs on success and failure. If the runner process was killed before
+        # its own finally block could run, this removes the leftover container
+        # and still fails the job so the leak is visible.
+        if: always()
+        run: |
+          leftovers=$(docker ps -aq --filter 'name=^ponte-gcp-kms-emulator-' || true)
+          if [ -n "$leftovers" ]; then
+            echo "::error::An emulator container leaked; removing it"
+            docker ps -a --filter 'name=^ponte-gcp-kms-emulator-' --format '{{.Names}} {{.Image}} {{.Status}}'
+            while IFS= read -r id; do
+              [ -n "$id" ] && docker rm -f "$id"
+            done <<< "$leftovers"
+            exit 1
+          fi
+          echo "No emulator container remains."
+      - name: Assert no emulator key state was written
+        if: always()
+        run: |
+          # The runner never sets GCP_KMS_DATA_DIR, so no plaintext state file
+          # can exist. Fail if any candidate state file appeared in the job.
+          found=$(find . -path ./node_modules -prune -o \( -name 'state.json' -o -name 'gcp-kms-emulator*.json' \) -print)
+          if [ -n "$found" ]; then
+            echo "::error::Emulator key state file found in the workspace"
+            exit 1
+          fi
+          echo "No emulator key state file exists."
