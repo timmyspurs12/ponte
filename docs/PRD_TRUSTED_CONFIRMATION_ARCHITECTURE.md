@@ -491,8 +491,8 @@ enumeration index-backed until that evidence exists.
 
 | Condition | Required behaviour |
 | --- | --- |
-| No approved manifest / `resolveTrustedReaderConfig()` = `CONFIG_MISSING` | refuse before reading any work; exit non-zero; log fixed text only |
-| `resolveEvidenceChainReader()` returns `null` | same |
+`resolveTrustedReaderConfig()` rejects malformed/missing committed artefacts | refuse; committed manifest is present and validates; independent review remains P1 |
+`resolveEvidenceChainReader()` cannot construct a reader due invalid/missing pinned config | same |
 | `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL` absent | refuse; **no** `DATABASE_URL` fallback (existing test: `tests-backend/anchor-confirmation-boundary.test.ts:422`) |
 | URL present but principal ≠ `ponte_anchor_confirmer` | refuse (`CONFIRMATION_URL_IDENTITY`) |
 | `current_user` assertion fails on first use | refuse (`IDENTITY_MISMATCH`) |
@@ -797,7 +797,7 @@ Arbitrum One/mainnet.
 | confirmer: EXECUTE only, leaf, no table privileges | `migrations/018_anchor_confirmation_boundary.sql:408–565` |
 | Trusted reader configuration is loaded from committed deployment records (post-deployment update) | `src/server/evidence/trusted-reader-config.ts`; `contracts/ponte-registry-deployment-manifest.json` |
 | `CONFIG_MISSING` unconditional (operator) | `src/server/anchor/operator-config.ts:54–55` |
-| reader resolver returns `null`, no bypass | `src/server/evidence/chain-reader-runtime.ts:41–57,15–33` |
+| reader constructor uses committed config and causes no RPC until observation; PR-E2 CLI is its only consumer | `src/server/evidence/chain-reader-runtime.ts`; `scripts/anchor-confirmation-worker.ts` |
 | confirmation URL mandatory, principal-pinned, no fallback | `src/server/evidence/confirmation-store.ts:17,22–24,60–61` |
 | 9-step acquisition, `finalized`-only, no fallback | `src/server/evidence/trusted-reader.ts:1–31` |
 | receipt success + event uniqueness + six-field match | `src/server/evidence/anchor-verification.ts:379–493` |
