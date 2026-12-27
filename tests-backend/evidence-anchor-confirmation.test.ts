@@ -1,4 +1,4 @@
-import { after, test } from "node:test";
+import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { getAddress, id as keccakId, toBeHex, zeroPadValue } from "ethers";
@@ -17,9 +17,10 @@ import {
   verifyOutboxAgainstChain,
 } from "../src/server/evidence/anchor-confirmation";
 import {
-  resolveAnchorConfirmationStore,
+  createAnchorConfirmationStore,
   type AnchorConfirmationStore,
 } from "../src/server/evidence/confirmation-store";
+import { ANCHOR_CONFIRMER_ROLE } from "../src/server/database-provisioning";
 import {
   isAnchorEvaluationProof,
   evaluateAnchorObservation,
@@ -37,6 +38,11 @@ import {
 } from "./helpers/trusted-verification";
 import { hex32 } from "../tests/evidence/helpers/mock-rpc-server";
 import { fixtures, fixturesRead } from "./helpers/fixtures";
+import { safePool } from "./helpers/safe-pool";
+import {
+  REGISTRY_FIXTURE,
+  loadRegistryRuntimeCode,
+} from "../tests/evidence/helpers/operator-reader-harness";
 
 /**
  * Confirmed-state invariant tests, Phase 2C.2A.
@@ -61,9 +67,9 @@ function asProof(result: AnchorEvaluationResult): AnchorEvaluationProof {
   return result;
 }
 
-const REGISTRY = "0x1111111111111111111111111111111111111111";
-const ATTESTOR = "0x3333333333333333333333333333333333333333";
-const ADMIN = "0x4444444444444444444444444444444444444444";
+const REGISTRY = REGISTRY_FIXTURE.registryAddress;
+const ATTESTOR = REGISTRY_FIXTURE.initialAttestor;
+const ADMIN = REGISTRY_FIXTURE.administrator;
 const TX_HASH = `0x${"cc".repeat(32)}`;
 const BLOCK_HASH = `0x${"dd".repeat(32)}`;
 const BLOCK_NUMBER = 9876543;
@@ -239,7 +245,7 @@ function worldFor(seeded: Seeded): Promise<AnchorWorld> {
     previousPayloadHash: `0x${seeded.previousPayloadHash.toString("hex")}`,
     kind: 1n,
     sequence: 1n,
-    runtimeCode: "0x6080604052348015600f57600080fd5b50",
+    runtimeCode: loadRegistryRuntimeCode(),
   });
 }
 
@@ -317,6 +323,15 @@ async function stateOf(outboxId: string) {
 }
 
 after(async () => {
+  await confirmerStore?.close().catch(() => {});
+  if (confirmerBootstrap) {
+    if (confirmerPassword) {
+      await confirmerBootstrap
+        .query(`ALTER ROLE ${ANCHOR_CONFIRMER_ROLE} PASSWORD NULL`)
+        .catch(() => {});
+    }
+    await confirmerBootstrap.end().catch(() => {});
+  }
   await pool.end();
 });
 
@@ -392,38 +407,49 @@ function unreachableStore(): AnchorConfirmationStore {
  * future confirmation worker's configuration) and is never constructed by
  * an executed test here.
  */
-function confirmationStore(): AnchorConfirmationStore {
-  return resolveAnchorConfirmationStore();
+let confirmerBootstrap: ReturnType<typeof safePool> | null = null;
+let confirmerStore: AnchorConfirmationStore | null = null;
+let confirmerPassword: string | null = null;
+const CONFIRMATION_SETUP_UNAVAILABLE = process.env.PONTE_BOOTSTRAP_DATABASE_URL
+  ? false
+  : "PONTE_BOOTSTRAP_DATABASE_URL is required for the isolated confirmer success-path fixture";
+
+function connectionUrlAs(base: string, role: string, password: string): string {
+  const url = new URL(base);
+  url.username = role;
+  url.password = password;
+  url.search = "";
+  url.hash = "";
+  return url.toString();
 }
 
-/**
- * Why some tests are skipped.
- *
- * Review pass 3 removed test-only operator issuance from production, so readers
- * constructed by this test suite remain test-scoped and `runTrustedVerification`
- * refuses them with `READER_NOT_TRUSTED`. The Sepolia deployment manifest is now
- * committed and the production reader can be constructed, but independent manifest
- * review and an approved way to exercise the operator-pinned success path in tests
- * remain outstanding.
- *
- * They are skipped with this reason rather than deleted or faked (minting a fake
- * production authorizing result is precisely the vulnerability this pass closes).
- *
- * Keeping the callbacks in source is **not** coverage and is not equivalent to it. A
- * skipped callback never executes: its body is not run against the database, and the
- * confirmation-store call in `confirmVerifiedAnchor` is never reached by this file.
- * These tests are therefore not evidence that successful confirmation persistence
- * works. No executed test in this repository exercises the success path of
- * `confirmVerifiedAnchor` (the executed SQL-boundary suite proves the
- * `ponte_anchor_confirm` database function itself under the confirmer identity —
- * a different subject, deliberately).
- *
- * What does still run: the rejection paths that do not need a genuine result, including
- * every forged-look-alike test.
- */
-const NEEDS_OPERATOR_READER =
-  "requires a genuinely operator-pinned reader; independent manifest review and approved success-path setup remain outstanding";
+function confirmationStore(): AnchorConfirmationStore {
+  if (!confirmerStore)
+    throw new Error("isolated confirmer store was not initialized by the test setup");
+  return confirmerStore;
+}
 
+before(async () => {
+  const bootstrapUrl = process.env.PONTE_BOOTSTRAP_DATABASE_URL;
+  if (!bootstrapUrl) return;
+
+  confirmerBootstrap = safePool({ connectionString: bootstrapUrl, max: 1 });
+  confirmerPassword = randomUUID();
+  await confirmerBootstrap.query(
+    `ALTER ROLE ${ANCHOR_CONFIRMER_ROLE} PASSWORD '${confirmerPassword}'`,
+  );
+  confirmerStore = createAnchorConfirmationStore(
+    connectionUrlAs(bootstrapUrl, ANCHOR_CONFIRMER_ROLE, confirmerPassword),
+    { environment: process.env },
+  );
+  await confirmerStore.assertIdentity();
+});
+
+/**
+ * These success-path integration cases use a test-only confirmer credential on the
+ * disposable database. The application URL is never substituted for the confirmer URL;
+ * the principal is explicitly pinned and asserted before the store is used.
+ */
 test("a genuine evaluation proof alone cannot confirm, because provenance is unestablished", async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
@@ -460,7 +486,7 @@ test("a genuine evaluation proof alone cannot confirm, because provenance is une
   assert.equal((await stateOf(seeded.outboxId)).submission_state, "submitted");
 });
 
-test("a trusted verification produced by the real pipeline does confirm", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("a trusted verification produced by the real pipeline does confirm", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -487,7 +513,7 @@ test("a trusted verification produced by the real pipeline does confirm", { skip
   }
 });
 
-test("the confirmation boundary rejects a result whose binding was altered", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("the confirmation boundary rejects a result whose binding was altered", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -520,7 +546,7 @@ test("the confirmation boundary rejects a result whose binding was altered", { s
   }
 });
 
-test("a trusted verification with a forged seal is refused", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("a trusted verification with a forged seal is refused", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -565,7 +591,7 @@ test("a trusted verification with a forged seal is refused", { skip: NEEDS_OPERA
 // Existing invariants, now exercised through the trusted path
 // ---------------------------------------------------------------------------
 
-test("a pending outbox row cannot be confirmed even with a trusted result", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("a pending outbox row cannot be confirmed even with a trusted result", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
   const seeded = await seedOutbox();
   const world = await worldFor(seeded);
   try {
@@ -588,7 +614,7 @@ test("a pending outbox row cannot be confirmed even with a trusted result", { sk
   }
 });
 
-test("confirming a submitted row writes the full metadata exactly once", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("confirming a submitted row writes the full metadata exactly once", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -781,7 +807,7 @@ test("a proof's facts are frozen and a hand-built look-alike confirms nothing", 
   assert.equal((await stateOf(seeded.outboxId)).submission_state, "submitted");
 });
 
-test("the confirmation store commits independently of the application's read transaction", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("the confirmation store commits independently of the application's read transaction", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -874,7 +900,7 @@ test("a forged verified object cannot confirm a submitted row", async () => {
   assert.equal(state.confirmed_at, null);
 });
 
-test("a trusted result for a different evidence record cannot confirm this row", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("a trusted result for a different evidence record cannot confirm this row", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
   const target = await seedOutbox();
   const other = await seedOutbox();
   await markSubmitted(target.outboxId);
@@ -910,7 +936,7 @@ test("a trusted result for a different evidence record cannot confirm this row",
   }
 });
 
-test("commitment gates run in memory; the confirm function re-reads the persisted binding", { skip: NEEDS_OPERATOR_READER }, async () => {
+test("commitment gates run in memory; the confirm function re-reads the persisted binding", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -1066,12 +1092,9 @@ test("a trusted verification for a non-finalized receipt cannot be produced", as
     });
     assert.equal(outcome.ok, false);
     if (outcome.ok) return;
-    // Since review pass 3 the provenance gate refuses this test-scoped reader before
-    // the reader ever reaches finality, so the observed code is `READER_NOT_TRUSTED`.
-    // The property under test — a non-finalized receipt never yields a proof — still
-    // holds, and the reader-level equivalent (asserting the finality code directly)
-    // runs in `tests/evidence/trusted-pipeline.test.ts`.
-    assert.equal(outcome.failure, "READER_NOT_TRUSTED");
+    // This case reaches the production reader with a finalized head below the receipt.
+    // It therefore proves the trusted pipeline refuses non-finalized evidence directly.
+    assert.equal(outcome.failure, "RECEIPT_BLOCK_NOT_FINALIZED");
 
     const confirmed = await confirmVerifiedAnchor(unreachableStore(),
       row,
