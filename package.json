@@ -22,6 +22,8 @@
     "anchor:operator": "node --env-file-if-exists=.env.local --import tsx scripts/anchor-operator.ts",
     "db:seed": "node --env-file-if-exists=.env.local --import tsx scripts/database.ts --seed",
     "db:fixtures": "node --env-file-if-exists=.env.local --import ./scripts/test-server-only-stub.mjs --import tsx scripts/seed-fixtures.ts",
+    "test:emulator": "node scripts/run-emulator-tests.mjs",
+    "test:emulator:live": "node scripts/emulator/run-gcp-kms-emulator-container-tests.mjs",
     "test:backend": "node scripts/run-backend-tests.mjs",
     "db:reset": "node --env-file-if-exists=.env.local --import tsx scripts/reset-database.ts",
     "test:migrations": "node --env-file-if-exists=.env.local --import tsx scripts/test-migrations.ts",
