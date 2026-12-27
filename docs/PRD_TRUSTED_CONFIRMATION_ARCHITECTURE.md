@@ -716,18 +716,20 @@ required for PR-E2.
 | --- | --- | --- | --- |
 | 1 | **PR-D** (this document) | Architecture + security design, documentation only | Review-approved; all statements trace to source; fail-closed language preserved; CI green; **not merged without review** |
 | 2 | **PR-E1 — complete (PR #61)** | Migration 019, write-audit table, capture/guard triggers, canonical digest, exact grants, provisioning checks and fixture-reset integration | Merged; required PostgreSQL 16/18 CI coverage green; D1–D5 resolved and implemented (§6.7). |
-| 3 | **PR-E2 — current branch** | Bounded submitted-ID enumeration and manual, **dormant** worker CLI (§5) | ID-only read query with validated limit; confirmer principal assertion; fixed-vocabulary refusal and usage exits; code-held PR-E3 gate stops before enumeration, RPC reads or confirmation writes; no scheduler or concurrent worker. Index-plan evidence is explicitly deferred to pre-activation review (§5.3). |
+| 3 | **PR-E2 — complete (PR #78)** | Bounded submitted-ID enumeration and manual, **dormant** worker CLI (§5) | Merged; ID-only read query with validated limit; confirmer principal assertion; fixed-vocabulary refusal and usage exits; code-held PR-E3 gate stops before enumeration, RPC reads or confirmation writes; no scheduler or concurrent worker. Index-plan evidence remains deferred to pre-activation review (§5.3). |
 | 4 | **PR-E3 — test coverage merged; operational gate open** | Independent manifest review and trusted-reader success-path coverage | PR #79 executes and passes the trusted-authorization and backend confirmation success-path tests using synthetic fixtures. Preserve the no-input resolver; do not permit operational confirmation until P1 is independently approved, the P5 access plan is verified, and remaining operational gates are closed. No env/flag bypass. |
 | 5 | **PR-E4** | Reconciliation + reorganisation handling (wire §4.2 vocabulary; decide post-confirm monitoring) | `confirmed` unreachable via reconcile (tested); budgets/windows/observed-hash enforced; policy documented |
 | 6 | **PR-E5** | Separately authorised operational enablement | Separate approval; URL provisioning; production privilege inspection (P12); scheduling; still Arbitrum Sepolia only; no claim of live funds |
 
-**Hard gates [V/R]:** PR-E1 is complete; no duplicate audit migration is
-needed. PR-E2's operational pass remains code-gated off. PR-E3 must not
-activate trusted confirmation until the committed Sepolia manifest receives
-independent review and the trusted-authorization success paths have executed
-passing coverage. The submitted-row query's access plan must also be reviewed
-on disposable PostgreSQL 16/18 fixtures before any operational enumeration.
-P6 remains a hard gate before any concurrent worker or scheduling. No stage may weaken a fail-closed condition listed in §2.2.
+**Hard gates [V/R]:** PR-E1, PR-E2 and the PR #79 success-path test
+coverage are complete. The confirmation worker's operational pass remains
+code-gated off. **P1 remains outstanding:** do not activate trusted confirmation
+until the committed Sepolia manifest has been independently reviewed and
+approved. P5's submitted-row query plan must be verified on disposable
+PostgreSQL 16/18 fixtures before operational enumeration. P6 remains a hard
+gate before any concurrent worker or scheduling; P12 must be inspected in the
+actual hosted environment before hosted operation. No stage may weaken a
+fail-closed condition listed in §2.2.
 
 ---
 
