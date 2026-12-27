@@ -416,10 +416,12 @@ test('stage=pre against the post-019 database: ledger/stage/orphan conflicts onl
     }
     assert.equal(
       rowOf(rows, 'LEDGER-02').actual,
-      'unexpected: 019_evidence_outbox_audit',
+      'unexpected: 019_evidence_outbox_audit, 020_evidence_outbox_submitted_index',
     );
     assert.equal(rowOf(rows, 'MIG-01').actual, 'present');
     assert.match(rowOf(rows, 'MIG-02').actual, /^evidence_outbox_audit/);
+    assert.equal(rowOf(rows, 'IDX-02').status, 'MISMATCH');
+    assert.equal(rowOf(rows, 'IDX-02').actual, 'evidence_outbox_submitted_id_idx on id (partial submitted, btree, valid)');
     assert.equal(rowOf(rows, 'ABS-01').actual, 'present');
     assert.ok(rowOf(rows, 'ABS-02').actual.includes('ponte_evidence_outbox_digest'));
     assert.ok(rowOf(rows, 'ABS-03').actual.includes('evidence_outbox.audit_outbox_row'));
@@ -439,7 +441,7 @@ test('stage=pre against the post-019 database: ledger/stage/orphan conflicts onl
     );
     assert.equal(
       rows.filter((r) => r.status === 'OK' && r.check_id !== 'SUMMARY').length,
-      33,
+      32,
     );
 
     assert.equal(rowOf(rows, 'LEDGER-01').status, 'INFO');
@@ -534,7 +536,7 @@ test('an unexpected later migration blocks: unfamiliar entries are reported exac
   if (!(await fixturesCapable())) return;
   await withTemplateCopy('ponte_inv_later', async (client) => {
     await client.query(
-      "INSERT INTO schema_migrations(name) VALUES ('020_future_thing')",
+      "INSERT INTO schema_migrations(name) VALUES ('021_future_thing')",
     );
     const rows = await runInventory(client, 'post');
     assertWellFormed(rows);
@@ -542,7 +544,7 @@ test('an unexpected later migration blocks: unfamiliar entries are reported exac
     const ledger2 = rowOf(rows, 'LEDGER-02');
     assert.equal(ledger2.status, 'MISMATCH');
     assert.equal(ledger2.blocking, 'BLOCKS');
-    assert.equal(ledger2.actual, 'unexpected: 020_future_thing');
+    assert.equal(ledger2.actual, 'unexpected: 021_future_thing');
 
     assert.deepEqual(mismatchesOf(rows).map((r) => r.check_id), ['LEDGER-02']);
     const summary = rows[rows.length - 1];
@@ -558,8 +560,9 @@ test('orphaned migration-019 functions, sequence and trigger block in pre-stage'
     // orphaned 019 residue left behind: the three functions, the identity
     // sequence, and the capture trigger still on the outbox.
     await client.query('DROP TABLE evidence_outbox_audit');
+    await client.query('DROP INDEX IF EXISTS evidence_outbox_submitted_id_idx');
     await client.query(
-      "DELETE FROM schema_migrations WHERE name = '019_evidence_outbox_audit'",
+      "DELETE FROM schema_migrations WHERE name IN ('019_evidence_outbox_audit', '020_evidence_outbox_submitted_index')",
     );
     await client.query('CREATE SEQUENCE evidence_outbox_audit_id_seq');
 
@@ -608,11 +611,12 @@ test('genuine healthy pre-019 profile on an isolated disposable database', async
     // on audit_outbox_row(), so drop the trigger before the functions.
     await client.query('DROP TRIGGER IF EXISTS audit_outbox_row ON evidence_outbox');
     await client.query('DROP TABLE evidence_outbox_audit');
+    await client.query('DROP INDEX IF EXISTS evidence_outbox_submitted_id_idx');
     await client.query('DROP FUNCTION IF EXISTS ponte_evidence_outbox_digest(jsonb)');
     await client.query('DROP FUNCTION IF EXISTS audit_outbox_row()');
     await client.query('DROP FUNCTION IF EXISTS enforce_evidence_outbox_audit_insert()');
     await client.query(
-      "DELETE FROM schema_migrations WHERE name = '019_evidence_outbox_audit'",
+      "DELETE FROM schema_migrations WHERE name IN ('019_evidence_outbox_audit', '020_evidence_outbox_submitted_index')",
     );
 
     const rows = await runInventory(client, 'pre');
