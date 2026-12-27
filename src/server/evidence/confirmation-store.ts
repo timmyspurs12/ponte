@@ -11,11 +11,12 @@ import {
  *
  * This module is the ONLY code that connects as `ponte_anchor_confirmer`
  * — the EXECUTE-only leaf identity whose entire privilege surface is
- * `EXECUTE` on `ponte_anchor_confirm(...)`. It exists for a future
- * dedicated confirmation worker and belongs exclusively to that worker:
- * never the web application, never Render, never the operator CLI. No
- * production call site reads `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL`
- * today, and nothing in this module falls back to `DATABASE_URL`.
+ * `EXECUTE` on `ponte_anchor_confirm(...)`. It belongs exclusively to the
+ * dedicated confirmation worker, never the web application, Render or the
+ * anchor operator CLI. PR-E2 adds a manual, single-shot worker CLI that uses
+ * this store only for a read-only principal assertion before its code-held
+ * refusal gate; there is no scheduled or operational confirmation pass.
+ * Nothing in this module falls back to `DATABASE_URL`.
  *
  * Contract:
  *
@@ -53,9 +54,9 @@ import {
 export const ANCHOR_CONFIRMATION_PRINCIPAL = "ponte_anchor_confirmer";
 
 /**
- * Environment variable the future confirmation worker reads the confirmer
- * connection URL from. It is never aliased to, defaulted to, or fallback
- * resolved through `DATABASE_URL`.
+ * Environment variable the dedicated confirmation worker reads the
+ * confirmer connection URL from. It is never aliased to, defaulted to, or
+ * fallback-resolved through `DATABASE_URL`.
  */
 export const ANCHOR_CONFIRMATION_DATABASE_URL_VARIABLE =
   "PONTE_ANCHOR_CONFIRMATION_DATABASE_URL";
