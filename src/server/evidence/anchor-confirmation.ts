@@ -94,6 +94,46 @@ export interface ConfirmableOutboxRow {
   readonly previousPayloadHash: string;
 }
 
+/**
+ * Maximum rows a single confirmation pass may enumerate. Concurrency remains
+ * separately gated by P6; this limit does not authorize parallel workers.
+ */
+export const DEFAULT_CONFIRMATION_ENUMERATION_LIMIT = 25;
+export const MAX_CONFIRMATION_ENUMERATION_LIMIT = 100;
+
+type ConfirmationEnumerationClient = Pick<PoolClient, "query">;
+
+/**
+ * Lists submitted outbox identifiers only. It uses the application's existing
+ * (id, submission_state) read projection, deterministic primary-key ordering,
+ * a parameterised LIMIT, and no row locks or writes. Confirmation metadata
+ * remains inaccessible to the application identity.
+ */
+export async function listSubmittedOutboxIds(
+  db: ConfirmationEnumerationClient,
+  limit = DEFAULT_CONFIRMATION_ENUMERATION_LIMIT,
+): Promise<string[]> {
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_CONFIRMATION_ENUMERATION_LIMIT
+  ) {
+    throw new RangeError(
+      `confirmation enumeration limit must be an integer from 1 to ${MAX_CONFIRMATION_ENUMERATION_LIMIT}`,
+    );
+  }
+
+  const result = await db.query<{ id: string }>(
+    `SELECT id
+       FROM evidence_outbox
+      WHERE submission_state = 'submitted'
+      ORDER BY id ASC
+      LIMIT $1`,
+    [limit],
+  );
+  return result.rows.map((row) => row.id);
+}
+
 /** Reads the persisted outbox row plus its evidence commitment, without locking. */
 export async function readConfirmableOutboxRow(
   db: PoolClient,

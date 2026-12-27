@@ -11,6 +11,8 @@ import {
 } from "../src/server/evidence/kms";
 import {
   confirmVerifiedAnchor,
+  listSubmittedOutboxIds,
+  MAX_CONFIRMATION_ENUMERATION_LIMIT,
   readConfirmableOutboxRow,
   verifyOutboxAgainstChain,
 } from "../src/server/evidence/anchor-confirmation";
@@ -318,6 +320,50 @@ after(async () => {
   await pool.end();
 });
 
+test("submitted-row enumeration is read-only, ordered, and bounded", async () => {
+  const first = await seedOutbox();
+  const second = await seedOutbox();
+  const pending = await seedOutbox();
+  await markSubmitted(first.outboxId);
+  await markSubmitted(second.outboxId);
+
+  const expected = await pool.query<{ id: string }>(
+    `SELECT id
+       FROM evidence_outbox
+      WHERE submission_state = 'submitted'
+      ORDER BY id ASC
+      LIMIT $1`,
+    [MAX_CONFIRMATION_ENUMERATION_LIMIT],
+  );
+  const ids = await listSubmittedOutboxIds(
+    pool as never,
+    MAX_CONFIRMATION_ENUMERATION_LIMIT,
+  );
+  assert.deepEqual(ids, expected.rows.map((row) => row.id));
+  assert.ok(ids.includes(first.outboxId));
+  assert.ok(ids.includes(second.outboxId));
+  assert.ok(!ids.includes(pending.outboxId));
+  assert.deepEqual(
+    await listSubmittedOutboxIds(pool as never, 1),
+    expected.rows.slice(0, 1).map((row) => row.id),
+  );
+});
+
+test("submitted-row enumeration rejects unsafe limits before querying", async () => {
+  for (const limit of [
+    0,
+    -1,
+    1.5,
+    Number.MAX_SAFE_INTEGER + 1,
+    MAX_CONFIRMATION_ENUMERATION_LIMIT + 1,
+  ]) {
+    await assert.rejects(
+      () => listSubmittedOutboxIds(pool as never, limit),
+      /confirmation enumeration limit/,
+    );
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The new Phase 2C.2A gate
 // ---------------------------------------------------------------------------
@@ -330,6 +376,7 @@ after(async () => {
  */
 function unreachableStore(): AnchorConfirmationStore {
   return {
+    async assertIdentity() {},
     async confirm() {
       throw new Error(
         "confirmation store must not be reached: an application gate should have refused first",
@@ -352,11 +399,12 @@ function confirmationStore(): AnchorConfirmationStore {
 /**
  * Why some tests are skipped.
  *
- * Review pass 3 removed test-only operator issuance from production, so no reader the
- * suite can build is operator-scoped, and `runTrustedVerification` refuses all of them
- * with `READER_NOT_TRUSTED`. Any test whose subject is a *genuinely trusted result* —
- * the sealed object, its binding, and the SQL write that a confirmed result performs —
- * therefore cannot run until a real reviewed deployment manifest exists.
+ * Review pass 3 removed test-only operator issuance from production, so readers
+ * constructed by this test suite remain test-scoped and `runTrustedVerification`
+ * refuses them with `READER_NOT_TRUSTED`. The Sepolia deployment manifest is now
+ * committed and the production reader can be constructed, but independent manifest
+ * review and an approved way to exercise the operator-pinned success path in tests
+ * remain outstanding.
  *
  * They are skipped with this reason rather than deleted or faked (minting a fake
  * production authorizing result is precisely the vulnerability this pass closes).
@@ -374,7 +422,7 @@ function confirmationStore(): AnchorConfirmationStore {
  * every forged-look-alike test.
  */
 const NEEDS_OPERATOR_READER =
-  "requires a genuinely operator-pinned reader; no deployment manifest exists";
+  "requires a genuinely operator-pinned reader; independent manifest review and approved success-path setup remain outstanding";
 
 test("a genuine evaluation proof alone cannot confirm, because provenance is unestablished", async () => {
   const seeded = await seedOutbox();

@@ -9,8 +9,10 @@
  *
  * Fail-closed order, before any claim of live work:
  *
- * 1. `resolveAnchorOperatorConfig()` — with no approved deployment
- *    manifest this reports `CONFIG_MISSING` and the CLI refuses to run;
+ * 1. `resolveAnchorOperatorConfig()` — the Registry deployment manifest is
+ *    committed, but the operator-specific review/approval and resolver
+ *    activation remain outstanding; it reports `CONFIG_MISSING` and the
+ *    CLI refuses to run;
  * 2. approved signer / broadcaster / read-only lookup capabilities — none
  *    exists for production yet, so they are wired as `null` and the CLI
  *    refuses to run;
@@ -23,10 +25,10 @@
  *
  * Usage: `npm run anchor:operator` (no arguments).
  *
- * (No `server-only` shim is needed: this entry point never imports the
- * read-only transport — the lookup is a null capability until the
- * deployment manifest exists. When a lookup is wired in, load it the way
- * `seed-fixtures.ts` does, with the inert marker shim.)
+ * (No `server-only` shim is needed for the current entry point: the
+ * read-only lookup is still wired as a null capability because no approved
+ * production lookup/signing capability is available. This is independent of
+ * the now-committed Registry deployment manifest.)
  */
 
 import {

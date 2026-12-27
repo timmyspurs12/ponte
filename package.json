@@ -20,6 +20,7 @@
     "db:provision": "node --env-file-if-exists=.env.local --import tsx scripts/provision-roles.ts",
     "db:rewrap-worker": "node --env-file-if-exists=.env.local --import tsx scripts/rewrap-worker.ts",
     "anchor:operator": "node --env-file-if-exists=.env.local --import tsx scripts/anchor-operator.ts",
+    "anchor:confirm": "node --env-file-if-exists=.env.local --import ./scripts/server-only-cli-stub.mjs --import tsx scripts/anchor-confirmation-worker.ts",
     "db:seed": "node --env-file-if-exists=.env.local --import tsx scripts/database.ts --seed",
     "db:fixtures": "node --env-file-if-exists=.env.local --import ./scripts/test-server-only-stub.mjs --import tsx scripts/seed-fixtures.ts",
     "test:emulator": "node scripts/run-emulator-tests.mjs",

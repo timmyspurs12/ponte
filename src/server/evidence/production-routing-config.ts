@@ -28,11 +28,13 @@
 //
 // The Registry address is required from the single server-controlled
 // deployment configuration source, `resolveTrustedReaderConfig()`. That
-// function takes no input and reports `CONFIG_MISSING` until a genuinely
-// reviewed deployment manifest exists. No Registry address is invented, no
-// placeholder manifest is accepted, and no environment variable is treated
-// as proof of a deployment. Until the manifest exists, production
-// resolution fails closed — that limitation is preserved explicitly.
+// no-input resolver now loads and validates the committed Arbitrum Sepolia
+// manifest/build identity; no Registry address is invented, no placeholder
+// manifest is accepted, and no environment variable is treated as proof of
+// a deployment. Independent manifest review is still outstanding (P1), and
+// the operator-specific submission resolver remains CONFIG_MISSING pending
+// its own review/approval. Production evidence preparation also remains
+// fail-closed until the separate KMS key-version configuration is approved.
 //
 // ## Test-only boundary
 //
