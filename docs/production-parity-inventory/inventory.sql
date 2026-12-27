@@ -84,12 +84,12 @@ WITH checks AS (
                      || ': ponte.inventory_stage must be ''pre'' or ''post''')::int)::text
               WHEN to_regclass('schema_migrations') IS NULL
               THEN 'stage=' || current_setting('ponte.inventory_stage')
-                   || ', applied=<ledger missing>, latest=<ledger missing>,019=<ledger missing>'
+                   || ', applied=<ledger missing>, latest=<ledger missing>,019=<ledger missing>,020=<ledger missing>'
               ELSE 'stage=' || current_setting('ponte.inventory_stage') || ', '
                    || COALESCE((xpath('/table/row/facts/text()',
-                        query_to_xml('SELECT ''applied='' || count(*)::text || '', latest='' || COALESCE((SELECT name FROM schema_migrations ORDER BY applied_at DESC, name DESC LIMIT 1), ''<none>'') || '',019='' || CASE WHEN EXISTS (SELECT 1 FROM schema_migrations WHERE name = ''019_evidence_outbox_audit'') THEN ''applied'' ELSE ''absent'' END AS facts FROM schema_migrations',
+                        query_to_xml('SELECT ''applied='' || count(*)::text || '', latest='' || COALESCE((SELECT name FROM schema_migrations ORDER BY applied_at DESC, name DESC LIMIT 1), ''<none>'') || '',019='' || CASE WHEN EXISTS (SELECT 1 FROM schema_migrations WHERE name = ''019_evidence_outbox_audit'') THEN ''applied'' ELSE ''absent'' END || '',020='' || CASE WHEN EXISTS (SELECT 1 FROM schema_migrations WHERE name = ''020_evidence_outbox_submitted_index'') THEN ''applied'' ELSE ''absent'' END AS facts FROM schema_migrations',
                                      true, false, '')))[1]::text,
-                      'applied=<ledger missing>, latest=<ledger missing>,019=<ledger missing>')
+                      'applied=<ledger missing>, latest=<ledger missing>,019=<ledger missing>,020=<ledger missing>')
          END AS actual,
          'An unset stage aborts the run; an invalid stage aborts with the allowed values in the error; MIG-01/MIG-02 block on any stage/ledger disagreement' AS detail
     FROM (SELECT 1) skip
@@ -97,7 +97,7 @@ WITH checks AS (
   UNION ALL
   -- LEDGER-02 makes the ledger authoritative: the applied set must equal the
   -- repository's expected migration sequence for the selected stage (pre =
-  -- 001-018, post = 001-019). Expected list mirrors migrations/*.sql sorted
+  -- 001-018, post = 001-020). Expected list mirrors migrations/*.sql sorted
   -- by filename (scripts/migrate.ts applies them in that order and records
   -- name = filename minus .sql; name is PRIMARY KEY, so duplicates are a
   -- defence-in-depth condition). An unfamiliar later migration is
@@ -106,7 +106,7 @@ WITH checks AS (
   SELECT 0 AS seq, 'LEDGER-02' AS check_id, 'ledger' AS category,
          CASE WHEN t.actual LIKE 'complete%' THEN 'OK' ELSE 'MISMATCH' END AS status,
          'BLOCKS' AS blocking,
-         'schema_migrations contains exactly the expected migration sequence for the selected stage: pre = 001_foundation … 018_anchor_confirmation_boundary (019 absent), post = 001_foundation … 019_evidence_outbox_audit — no missing, duplicate, unexpected or later entries' AS expected,
+         'schema_migrations contains exactly the expected migration sequence for the selected stage: pre = 001_foundation … 018_anchor_confirmation_boundary (019/020 absent), post = 001_foundation … 020_evidence_outbox_submitted_index — no missing, duplicate, unexpected or later entries' AS expected,
          t.actual,
          'The ledger cannot establish the selected stage (missing ledger, missing row, sequence gap, duplicate, unknown or later migration) — such a ledger BLOCKS: resolve it, or update this script''s expected list when the repository itself gains a migration, before trusting any other row' AS detail
     FROM (SELECT CASE WHEN to_regclass('schema_migrations') IS NULL THEN '<ledger missing>'
@@ -129,8 +129,8 @@ WITH checks AS (
                                                     string_to_array(COALESCE((xpath('/table/row/names/text()', doc))[1]::text, ''), ',') AS actual_names,
                                                     doc
                                                FROM (SELECT CASE WHEN current_setting('ponte.inventory_stage') = 'pre'
-                                                         THEN array_remove(string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary,019_evidence_outbox_audit', ','), '019_evidence_outbox_audit')
-                                                         ELSE string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary,019_evidence_outbox_audit', ',') END AS expected_arr,
+                                                         THEN array_remove(string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary,019_evidence_outbox_audit,020_evidence_outbox_submitted_index', ','), '019_evidence_outbox_audit', '020_evidence_outbox_submitted_index')
+                                                         ELSE string_to_array('001_foundation,002_audit_metadata,003_route_decision_evidence,004_kms_envelope_metadata,005_local_test_provider_provenance,006_github_external_identities,007_evidence_outbox_pending_default,008_routing_lock_functions,009_dek_wrapping_revisions,010_payment_provider_sandbox,011_intent_creation_lifecycle,012_deferred_webhook_outcome,013_adjustment_observation_identity,014_planned_intent_expiry,015_webhook_provider_payment_id,016_adjustment_observation_ordering,017_anchor_submission_recovery,018_anchor_confirmation_boundary,019_evidence_outbox_audit,020_evidence_outbox_submitted_index', ',') END AS expected_arr,
                                                             query_to_xml('SELECT COALESCE(string_agg(name, '','' ORDER BY name), '''') AS names, COALESCE((SELECT string_agg(name || '' (x'' || c || '')'', '', '') FROM (SELECT name, count(*) AS c FROM schema_migrations GROUP BY name HAVING count(*) > 1) d), '''') AS dups FROM schema_migrations', true, false, '') AS doc) base) p)) END AS actual) t
 
   UNION ALL
@@ -1443,6 +1443,59 @@ WITH checks AS (
                           WHERE c.oid = to_regclass('evidence_outbox_audit_evidence_id_idx')) AS idx_method
                   ) k
           ) t
+
+  UNION ALL
+  SELECT 40, 'IDX-02', 'migration',
+         CASE
+           WHEN current_setting('ponte.inventory_stage') = 'pre'
+             AND t.actual = '<index missing>' THEN 'OK'
+           WHEN current_setting('ponte.inventory_stage') = 'post'
+             AND t.actual = 'evidence_outbox_submitted_id_idx on id (partial submitted, btree, valid)'
+             THEN 'OK'
+           ELSE 'MISMATCH'
+         END,
+         'BLOCKS',
+         'stage=pre: evidence_outbox_submitted_id_idx must be absent; stage=post: exact valid, ready, live, non-unique, one-key/one-column B-tree on evidence_outbox(id), partial predicate submission_state = submitted, same owner as table',
+         t.actual,
+         'The submitted-ID enumeration path requires a covering ordered partial index; a missing, invalid, misaligned, extra-column, expression, wrong-predicate, wrong-owner or non-B-tree index leaves the bounded enumeration without the reviewed ordered access path'
+    FROM (
+      SELECT CASE
+               WHEN to_regclass('evidence_outbox_submitted_id_idx') IS NULL
+                 THEN '<index missing>'
+               WHEN idx.indrelid <> to_regclass('evidence_outbox')
+                 THEN 'index belongs to wrong table'
+               WHEN NOT idx.indisvalid OR NOT idx.indisready OR NOT idx.indislive
+                 THEN 'evidence_outbox_submitted_id_idx (invalid)'
+               WHEN idx.indisunique
+                 THEN 'evidence_outbox_submitted_id_idx is unique'
+               WHEN idx.indnkeyatts <> 1 OR idx.indnatts <> 1
+                 THEN 'evidence_outbox_submitted_id_idx has '
+                      || idx.indnkeyatts::text || ' key / '
+                      || idx.indnatts::text || ' total columns'
+               WHEN idx.indkey[0] IS DISTINCT FROM (
+                    SELECT attnum FROM pg_attribute
+                     WHERE attrelid = to_regclass('evidence_outbox')
+                       AND attname = 'id' AND NOT attisdropped)
+                 THEN 'evidence_outbox_submitted_id_idx key is not id'
+               WHEN idx.indexprs IS NOT NULL
+                 THEN 'evidence_outbox_submitted_id_idx is expression-based'
+               WHEN pg_get_expr(idx.indpred, idx.indrelid) IS DISTINCT FROM
+                    '(submission_state = ''submitted''::text)'
+                 THEN 'evidence_outbox_submitted_id_idx has wrong predicate: '
+                      || COALESCE(pg_get_expr(idx.indpred, idx.indrelid), '<none>')
+               WHEN am.amname IS DISTINCT FROM 'btree'
+                 THEN 'evidence_outbox_submitted_id_idx uses '
+                      || COALESCE(am.amname, '<unknown>')
+               WHEN idxclass.relowner IS DISTINCT FROM tableclass.relowner
+                 THEN 'evidence_outbox_submitted_id_idx owner differs from evidence_outbox'
+               ELSE 'evidence_outbox_submitted_id_idx on id (partial submitted, btree, valid)'
+             END AS actual
+        FROM (SELECT to_regclass('evidence_outbox_submitted_id_idx') AS index_oid) found
+        LEFT JOIN pg_index idx ON idx.indexrelid = found.index_oid
+        LEFT JOIN pg_class idxclass ON idxclass.oid = found.index_oid
+        LEFT JOIN pg_am am ON am.oid = idxclass.relam
+        LEFT JOIN pg_class tableclass ON tableclass.oid = to_regclass('evidence_outbox')
+    ) t
 
   UNION ALL
   SELECT 41, 'DIR-01', 'direct-surface',
