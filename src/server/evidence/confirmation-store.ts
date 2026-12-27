@@ -123,6 +123,8 @@ export type AnchorConfirmationStoreInput = {
 };
 
 export type AnchorConfirmationStore = {
+  /** Asserts current_user = ponte_anchor_confirmer without writing. */
+  assertIdentity(): Promise<void>;
   /**
    * Invokes `ponte_anchor_confirm(...)` on a connection authenticated as
    * the confirmer. Resolves on success; throws
@@ -254,6 +256,10 @@ export function createAnchorConfirmationStore(
   };
 
   return {
+    async assertIdentity(): Promise<void> {
+      await assertIdentity();
+    },
+
     async confirm(input: AnchorConfirmationStoreInput): Promise<void> {
       await assertIdentity();
       try {
