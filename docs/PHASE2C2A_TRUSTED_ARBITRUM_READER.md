@@ -2,7 +2,7 @@
 
 Status: **read-only implementation; application anchoring remains unavailable.**
 
-**Deployment update (23 December 2026):** the Registry is deployed on Arbitrum Sepolia (chain ID `421614`), and the canonical deployment manifest/build identity are committed under `contracts/`. The trusted-reader configuration resolver now loads and validates those committed records, and the runtime reader can be constructed from the pinned deployment configuration. This does **not** mean a production reader is active in the application: no application route, worker or operator submission path invokes it, and no application evidence has been anchored. The operator's separate read-only RPC verification passed; this phase's tests remain controlled test fixtures and do not contact a public RPC. No wallet signing, transaction submission, USDG integration or settlement change is enabled.
+**Deployment update (23 December 2026):** the Registry is deployed on Arbitrum Sepolia (chain ID `421614`), and the canonical deployment manifest/build identity are committed under `contracts/`. The trusted-reader configuration resolver now loads and validates those committed records, and the runtime reader can be constructed from the pinned deployment configuration. PR-E2 adds a dormant CLI shell, but no application route or operational worker invokes the reader for a chain observation or confirmation, and no application evidence has been anchored. The operator's separate read-only RPC verification passed; this phase's tests remain controlled test fixtures and do not contact a public RPC. No wallet signing, transaction submission, USDG integration or settlement change is enabled.
 
 The original no-manifest / unconditional-`CONFIG_MISSING` descriptions in this historical phase record refer to its pre-deployment implementation baseline and are superseded only as stated above.
 
@@ -680,10 +680,15 @@ confirmation path by:
   with the confirmer principal pinned in the URL, and the ordinary path performs no
   confirmation at all.
 
-**Mechanism 2 (write-audit table) was not implemented** and remains a possible
-follow-up; the function's fixed classification vocabulary plus the catalogue
-verification in Phase 2 provisioning make divergent confirmation attempts fail closed,
-but there is still no audit trail of *attempted* writes by other identities.
+**Deployment update — PR #61 / migration 019:** Mechanism 2 is now implemented.
+Every committed INSERT, UPDATE and DELETE of `evidence_outbox` is captured in
+`evidence_outbox_audit` by a SECURITY INVOKER trigger. It records
+`session_user`, `current_user`, operation, row states and canonical digests;
+direct inserts are blocked by the depth-plus-identity guard; privilege and
+provisioning checks and PostgreSQL 16/18 CI coverage are present. This is a
+row-mutation audit, not a statement-attempt log: permission-denied statements,
+zero-row updates and TRUNCATE are not captured. A trusted owner or database
+superuser remains outside the tamper-protection guarantee.
 
 **The measurements above were taken in this phase against the local development
 database.** The production privilege model was **unknown** then and is not changed by
@@ -718,9 +723,11 @@ identity — that residual remains §11.3.
 1. **The endpoint is trusted.** Not a light client; no inclusion or commitment proofs.
 2. **No reorg monitoring after confirmation.** A deep finalized reorganisation would
    invalidate a confirmation silently.
-3. **The database provenance gap is open** (§9). A direct writer with table
-   privileges can still forge `confirmed` outside the confirmation function; Phase
-   2C.4 binds and constrains the trusted write path but does not stop such a writer.
+3. **The audit trail is not tamper-proof** (§9). Migration 019 records committed
+   outbox mutations and blocks untrusted direct/alternative-path audit insertion,
+   but a trusted owner or database superuser can alter or bypass database-local
+   protections. Permission-denied statements and TRUNCATE are not row-trigger-
+   captured. Hosted-role parity still requires an authorised production inventory.
 4. **The runtime re-implements manifest assertions** rather than importing the canonical
    validator (§4), kept honest by a 25-case cross-check matrix but still a second
    implementation that must be maintained in step.
@@ -728,7 +735,11 @@ identity — that residual remains §11.3.
    It prevents any _module_ in this codebase from minting authority, which is what the
    review asked for. It does not defend against arbitrary code execution inside the
    server process — a compromised dependency could still reach module internals.
-6. **No production reader.** Nothing can produce a live anchoring claim.
+6. **No operational confirmation reader/worker.** The trusted reader can now be
+   constructed from the committed Sepolia manifest, but no application route or
+   worker performs chain reads or confirmation. PR-E2 adds a dormant CLI that
+   stops at the code-held PR-E3 gate; independent manifest review remains
+   outstanding.
 7. **`registryIdentity` is derived by the reader**, but the reader itself is only as
    trustworthy as its endpoint and its pinned manifest.
 8. **No key rotation story** for a future manifest update: rotating the pinned bytecode
