@@ -29,11 +29,14 @@ class of source as the Registry deployment manifest used by
 caller-supplied value, or client-controlled value is configuration
 authority. No key resource is invented and no version is fabricated.
 
-**No reviewed KMS deployment configuration exists today**, so
+**No reviewed KMS key-version deployment configuration exists today**, so
 `resolveApprovedKmsKeyVersions()` fails closed with the stable
-`CONFIG_MISSING` result — exactly like the Registry deployment manifest.
-Wiring a real reviewed configuration (and provisioning the production key)
-is a deployment prerequisite, not a code task.
+`CONFIG_MISSING` result. This is now separate from the Registry deployment:
+the Arbitrum Sepolia Registry manifest/build identity are committed and the
+trusted-reader resolver validates them, while the approved GCP KMS key-version
+configuration and production key provisioning remain outstanding. Wiring that
+reviewed KMS configuration is an independent deployment prerequisite, not a
+Registry-manifest task or a reason to alter the reader's pinned configuration.
 
 ## Current write version vs approved historical decrypt versions
 
