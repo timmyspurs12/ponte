@@ -16,19 +16,21 @@ must never reach production. The production adapter is unchanged.
 ## Pinned emulator
 
 - Image: `ghcr.io/blackwell-systems/gcp-kms-emulator-rest@sha256:699c5931862b5b4f27d46e7b4cea71a832479c409f171589b0fca8c61b2369f0`
-  (upstream release `v0.12.0`). The runner pulls by this digest, not by the
-  mutable `0.12.0` tag.
+  (upstream release `v0.12.0`, platform `linux/amd64`). The runner pulls by this
+  digest, not by the mutable `0.12.0` tag.
+- Entrypoint `/app/server`, runtime user `kmsmock` (non-root).
 - Identity rules live in `scripts/emulator/image-identity.mjs`. The runner
   fails closed unless the pulled image:
   - carries the pinned digest in its RepoDigests;
   - matches the Docker daemon's `linux/<arch>`;
-  - has entrypoint `["/app/server"]` and user `kmsmock` (non-root);
+  - has entrypoint `["/app/server"]` and user `kmsmock`;
   - does not set `GCP_KMS_DATA_DIR`;
   - prints `GCP KMS Emulator v0.12.0 (REST API)` at startup.
 - The container is started with `--pull never`, so it runs only the image that
   was verified.
 - In-memory state only. `GCP_KMS_DATA_DIR` is never set, because that option
-  writes plaintext key material to `state.json`.
+  writes plaintext key material to `state.json`. The CI job asserts that no
+  `state.json` or `gcp-kms-emulator*.json` file exists in the workspace.
 - Known differences from genuine Cloud KMS: Encrypt uses the parent's primary
   version, not an exact version. The test transport therefore refuses any
   non-primary version (`VERSION_NOT_PRIMARY`) and the provider pins it to the
@@ -58,33 +60,49 @@ separate and are not run here.
   redacted helpers, since Node's `deepEqual` prints both buffers on failure.
 - No emulator artifacts are uploaded.
 
-## CI evidence (GitHub Actions, reported, not independently re-checked)
+## CI evidence (GitHub Actions)
 
-- Run `52075100002` on head `2433e71`: `completed / success`, every step green,
-  including the live acceptance step and both cleanup assertions.
-- The reported result for that run is 12 of 12 live acceptance tests, against the
-  pinned digest above.
-- The job log could not be downloaded from the authoring sandbox (the log blob
-  host is unreachable). The digest value and the 12/12 count therefore rest on
-  the CI status, not on a log this document has read.
-- The follow-up commit (digest pinning, fail-closed image identity, and this
-  document) changes the workflow's input. Its CI result is PENDING until that
-  run completes. Record the new run ID here once it does.
+Authoritative run for the current implementation:
+
+- Run [`52077481353`](https://github.com/timmyspurs12/ponte/actions/runs/52077481353),
+  tested commit `cb101cd1ac1f4838454224d0195abced8bb6ffb2`, job `gcp-kms-emulator`.
+- Job and every step `success`, including the live acceptance step, the
+  container cleanup assertion, and the no-key-state assertion. The run metadata
+  was read directly from GitHub.
+- Live acceptance against the pinned digest on `linux/amd64`: **12 passed, 0 failed**.
+- Container cleanup confirmed. No `state.json` or emulator key-state file was created.
+- BuildKit provenance metadata was generated for the published image.
+
+Limits of this evidence:
+
+- The 12/12 count, the digest, the platform, the cleanup result, and the
+  provenance metadata were reported from the run's logs by the maintainer. The
+  job log could not be downloaded from the authoring sandbox (the log blob host
+  is unreachable), so these specific details were not re-read in this review.
+  The job-level `success` and the cleanup and key-state steps were read from
+  the run metadata.
+- Earlier run `52075100002` on head `2433e71` also completed with `success`. It
+  predates the digest pin and fail-closed identity checks in `cb101cd`, and it is
+  not the authoritative result.
 
 ## Local evidence
+
+Local Docker testing of the published image was not performed in the authoring
+sandbox. The sandbox has no Docker daemon and cannot reach `ghcr.io`.
 
 | Check                                                                                | Result                                                                      |
 | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
 | Deterministic fixture suite, Node v24.22.1                                           | 17 pass, 0 fail                                                             |
 | Pinned-identity unit tests (`tests/emulator/image-identity.test.mjs`)                | 13 pass, 0 fail                                                             |
 | Live suite against a v0.12.0 REST server built from the release tag, Node v24.22.1   | 12 pass, 0 fail (locally built binary, not the published image)             |
-| Live suite against the published digest, run locally with a real Docker daemon       | NOT VERIFIED: no Docker daemon in the sandbox, `ghcr.io` unreachable        |
+| Local `docker pull` and live run of the published digest                             | NOT PERFORMED: no Docker daemon in the authoring sandbox                    |
 | Container lifecycle (success, health failure, cleanup failure, test failure, SIGINT) | Verified with a Docker CLI shim, not real Docker                            |
 | Digest-pinned runner, shim success path (`--pull never`, logs check, cleanup)        | 12 of 12 pass, container removed, no server left running (shim, not Docker) |
 | Digest-pinned runner, shim refusals (wrong digest, wrong arch, pull failure)         | Exit 1 each, `docker run` never invoked, no removal needed                  |
 
-The local build used Go 1.27.5 and a source checkout of the `v0.12.0` tag. It is
-evidence for the emulator contract only, not for the published image.
+The locally built binary is evidence for the emulator contract only, not for the
+published image. The shim results show the runner's lifecycle and refusal logic,
+not Docker behaviour.
 
 ### Emulator contract findings
 
@@ -112,13 +130,17 @@ evidence for the emulator contract only, not for the published image.
 
 ### Supply-chain status of the image
 
-- BuildKit default provenance only. The upstream release workflow sets no
-  explicit provenance option and has no cosign or other signing step.
-- The upstream tag `v0.12.0` is annotated and unsigned.
-- The Dockerfile's builder and base images are tag-pinned (`golang:1.27-alpine`,
-  `alpine:latest`), not digest-pinned.
-- No publisher signature or provenance attestation for the pinned digest was
-  retrieved or verified. Digest pinning protects against tag drift only.
+- BuildKit provenance metadata was generated for the published image. This is
+  BuildKit's default provenance. The upstream release workflow sets no explicit
+  provenance option.
+- The trusted publisher identity and the provenance attestation have **not** been
+  independently cryptographically verified in this review.
+- The upstream tag `v0.12.0` is annotated and **unsigned**. The release workflow
+  has no cosign or other signing step.
+- The upstream Dockerfile's builder and base images are **tag-pinned**
+  (`golang:1.27-alpine`, `alpine:latest`), not digest-pinned. Digest pinning in
+  this repository protects the emulator image from tag drift only. It does not
+  verify the upstream build chain.
 
 ### Workflow validation
 
@@ -133,28 +155,33 @@ evidence for the emulator contract only, not for the published image.
 
 ## Phase 1.2 verdict
 
-| Requirement                                                    | Status       | Basis                                                  |
-| -------------------------------------------------------------- | ------------ | ------------------------------------------------------ |
-| Published image pulled and digest recorded locally             | NOT VERIFIED | No Docker daemon; `ghcr.io` unreachable                |
-| Published image architecture, entrypoint, version line checked | NOT VERIFIED | Enforced by the runner; not run locally                |
-| Publisher signature / provenance attestation                   | NOT VERIFIED | None retrieved                                         |
-| Live acceptance suite against the published image              | CI-REPORTED  | Run 52075100002 success; log not retrieved             |
-| Live acceptance suite against a locally built v0.12.0 binary   | PASS 12/12   | Local, not the published image                         |
-| Deterministic fixture suite                                    | PASS 17/17   | Local                                                  |
-| Go module hashes                                               | PASS         | 20 of 20 reproduce; the 7 earlier diffs were packaging |
-| Container runner lifecycle                                     | PASS (shim)  | Docker CLI shim, not real Docker                       |
+| Requirement                                                              | Status                       | Basis                                                                           |
+| ------------------------------------------------------------------------ | ---------------------------- | ------------------------------------------------------------------------------- |
+| Published, digest-pinned image passes live acceptance on `linux/amd64`   | PASS (GitHub Actions)        | Run `52077481353` on `cb101cd`, job `success`; 12/12 reported from the run logs |
+| Container cleanup and no persistent key-state file                       | PASS (GitHub Actions)        | Cleanup and key-state steps `success` in run metadata                           |
+| Local Docker pull of the published digest                                | NOT PERFORMED                | No Docker daemon in the authoring sandbox                                       |
+| Publisher identity and provenance attestation cryptographically verified | NOT VERIFIED                 | BuildKit provenance was generated; not independently verified                   |
+| Upstream `v0.12.0` tag signature                                         | NOT SIGNED                   | Annotated tag, unsigned                                                         |
+| Deterministic fixture suite                                              | PASS 17/17                   | Local                                                                           |
+| Pinned-identity unit tests                                               | PASS 13/13                   | Local                                                                           |
+| Go module hashes                                                         | PASS                         | 20 of 20 reproduce; the 7 earlier diffs were packaging                          |
+| actionlint                                                               | PASS (upstream source build) | Release checksum not checked                                                    |
+| Container runner lifecycle                                               | PASS (shim)                  | Docker CLI shim, not real Docker                                                |
 
-Phase 1.2 is therefore NOT complete in the sense of the published-image gate.
-The CI run reports the published-image live suite passing, but this sandbox
-cannot independently confirm it.
+Phase 1.2's published-image acceptance gate is met by the GitHub Actions run on
+`linux/amd64`. That is the authoritative environment for the published image.
+Local Docker verification was not performed, and the supply-chain caveats above
+still apply.
 
 ## Not covered
 
-- The published image was not pulled, run, or checked by signature in this
-  sandbox. The digest value is recorded from the CI report and was not re-pulled.
+- The published image was not pulled or run locally in the authoring sandbox.
+  Its acceptance result rests on the GitHub Actions run above.
+- The trusted publisher identity and the provenance attestation were not
+  cryptographically verified. The `v0.12.0` tag is unsigned.
 - Response-side CRC32C fault injection runs only against the in-process fixture.
   The real server is healthy and cannot be told to corrupt responses.
 - The `ghcr.io` package visibility (public or private) decides whether CI can
-  pull without credentials. The CI run is the only evidence that it can.
+  pull without credentials. The CI run is the evidence that it can.
 - Production KMS composition, rotation operations, and rewrap worker migration
   are out of scope for Phase 1.
