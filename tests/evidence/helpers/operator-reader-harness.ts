@@ -61,14 +61,16 @@ export function loadRegistryRuntimeCode(): string {
   const raw = artifact.deployedBytecode?.object;
   if (
     typeof raw !== "string" ||
-    raw.length === 0 ||
-    raw.length % 2 !== 0 ||
-    !/^[0-9a-f]+$/i.test(raw)
+    !/^0x[0-9a-f]+$/i.test(raw) ||
+    raw.length <= 2 ||
+    (raw.length - 2) % 2 !== 0
   ) {
     throw new Error("Registry artifact does not contain concrete deployed bytecode");
   }
 
-  const code = "0x" + raw;
+  // Foundry's artifact stores deployedBytecode.object as a 0x-prefixed string.
+  // Match contracts/tools/registry-build-identity.mjs: hash the bytes as-is.
+  const code = raw;
   const actualHash = keccak256(code).toLowerCase();
   if (actualHash !== REGISTRY_FIXTURE.runtimeBytecodeHash.toLowerCase()) {
     throw new Error(
