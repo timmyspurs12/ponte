@@ -23,6 +23,10 @@ type PlanNode = {
   "Actual Rows"?: number;
   "Actual Loops"?: number;
   "Plan Rows"?: number;
+  "Local Hit Blocks"?: number;
+  "Local Read Blocks"?: number;
+  "Shared Hit Blocks"?: number;
+  "Shared Read Blocks"?: number;
   Plans?: PlanNode[];
 };
 
