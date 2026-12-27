@@ -476,11 +476,9 @@ function validate(
 /**
  * Test-scoped configuration issuance.
  *
- * **Review pass 3 removed operator issuance from production entirely.** Earlier
- * revisions exposed `__issueConfigForHarness(input, operatorScope)`, which could mint a
- * configuration that the trusted pipeline accepted. That function is gone: no code in
- * `src/` can produce an operator-scoped brand, because the only issuer here always sets
- * `testOnly: true`.
+ * The test helper cannot request operator scope. The production resolver above is
+ * the only production issuer and always derives its values from the committed manifest,
+ * build identity and fixed HTTPS endpoint.
  *
  * A test-scoped brand is refused by `runTrustedVerification` before any work is done, so
  * it cannot authorize a confirmation however it is constructed. That makes this
@@ -511,7 +509,8 @@ export function __issueTestConfigForHarness(
  * rejected, and IPv4-mapped IPv6 is *not* normalized into acceptance.
  *
  * This function does not authorize anything by itself; it narrows where a test-scoped
- * reader may connect. Operator scope no longer exists in this module.
+ * reader may connect. Operator scope is issued only by the no-input production resolver
+ * above, never by this loopback test issuer.
  */
 export function isNumericLoopbackHttpUrl(raw: string): boolean {
   let parsed: URL;
