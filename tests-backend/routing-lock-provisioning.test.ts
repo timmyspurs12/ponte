@@ -209,6 +209,7 @@ describe("routing lock migration and provisioning", {
           "017_anchor_submission_recovery",
           "018_anchor_confirmation_boundary",
           "019_evidence_outbox_audit",
+          "020_evidence_outbox_submitted_index",
         ]);
 
         // Both lock functions exist with the approved security properties.
