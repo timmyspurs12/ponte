@@ -25,11 +25,13 @@ import { adminRead, adminWrite, type AdminPool } from "./admin-database";
  * identity rows must survive. `external_identities` is optional because it only
  * exists after migration 006.
  *
- * Lock order — `route_decision_evidence` before `evidence_outbox` — matches
- * the application's evidence read (`findInvoiceEvidenceStatus`,
- * `src/server/repository.ts`), which opens `route_decision_evidence` first.
- * The inverted order deadlocks (PostgreSQL SQLSTATE 40P01) when an in-flight
- * evidence read overlaps this reset (observed in CI run 48273677250).
+ * Lock order — `idempotency`, `invoices`, then the evidence tables. The
+ * invoice-detail endpoint reads `invoices` before `findInvoiceEvidenceStatus`
+ * reads `route_decision_evidence` joined to `evidence_outbox`. Taking the evidence tables first lets an
+ * in-flight detail read wait for the reset while the reset waits for the
+ * read's invoice lock, producing PostgreSQL SQLSTATE 40P01. Keep `invoices`
+ * ahead of both evidence tables, and keep `route_decision_evidence` before
+ * `evidence_outbox` and its audit table.
  *
  * No-overlap invariant: this is **not** a universal deadlock fix — it
  * addresses the demonstrated lock inversion under a verified no-overlap
@@ -46,6 +48,8 @@ import { adminRead, adminWrite, type AdminPool } from "./admin-database";
  */
 export const FIXTURE_TABLES = [
   "idempotency",
+  // Match the detail endpoint's invoices -> evidence read order.
+  "invoices",
   "payment_events",
   // `anchor_artifact_clearance` (migration 017) references `evidence_outbox`,
   // so it must be truncated together with it — a single TRUNCATE statement
@@ -68,7 +72,6 @@ export const FIXTURE_TABLES = [
   "payment_adjustments",
   "payment_intents",
   "provider_webhook_events",
-  "invoices",
   "rate_limits",
   "dek_wrapping_revision",
 ] as const;
