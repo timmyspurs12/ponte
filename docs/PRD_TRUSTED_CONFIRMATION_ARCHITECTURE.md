@@ -147,7 +147,7 @@ anchor-operator CLI (one shot)
 caller) [V]:**
 
 ```
-[worker does not exist yet — §6]
+[the PR-E2 worker CLI shell exists — §5; its operational pass is code-gated off]
   → readConfirmableOutboxRow(db, outboxId)          anchor-confirmation.ts:98
       (application read identity; no lock; needs a known outbox id — no
        enumeration query exists, see §8 P5)
@@ -166,13 +166,15 @@ caller) [V]:**
   → public.ponte_anchor_confirm(...)  →  submitted → confirmed
 ```
 
-**[V]** Verified absences that the design relies on: no raw
-`UPDATE … SET submission_state = 'confirmed'` anywhere in `src/`; no
-production call site reads `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL`
-(`confirmation-store.ts:17`); `resolveEvidenceChainReader()` has no callers
-and returns `null` by construction (`chain-reader-runtime.ts:41–57`);
-`confirmVerifiedAnchor` and `runTrustedVerification` have no production
-callers.
+**[V]** Verified production boundaries that the design relies on: no raw
+`UPDATE … SET submission_state = 'confirmed'` exists in `src/`. The only
+`resolveEvidenceChainReader()` call site is the manual PR-E2 confirmation CLI;
+it constructs the manifest-backed read-only reader but stops before any
+`readAnchorObservation()` call. The CLI resolves
+`PONTE_ANCHOR_CONFIRMATION_DATABASE_URL` through the dedicated confirmation
+store and performs only its read-only principal assertion before the
+code-held refusal gate. `confirmVerifiedAnchor` and
+`runTrustedVerification` still have no operational production callers.
 
 ### 1.5 Reconciliation machinery — provisioned, unwired
 
@@ -212,19 +214,23 @@ the runtime's re-implementation and the canonical validator is kept honest by
 `tests/evidence/manifest-parity.test.ts` (25-case matrix,
 `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:411–461`).
 
-**[V]** **No manifest artifact exists in the repository**, and the Registry
-is not deployed (`docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:4`).
+**[V]** The canonical Arbitrum Sepolia manifest and matching build identity
+are committed under `contracts/`; the Registry is deployed at the pinned
+address recorded in those artefacts. The runtime's no-input resolver loads
+and validates them. Independent review of the committed manifest remains
+outstanding (P1), so committed configuration must not be confused with
+independent approval for operational confirmation.
 
 ### 2.2 Fail-closed configuration model (must be preserved unchanged)
 
-**[V]** Every production resolution path fails closed today:
+**[V]** Production paths remain fail-closed at their respective boundaries:
 
-| Resolver | Behaviour | Source |
+| Resolver | Current behaviour | Source |
 | --- | --- | --- |
-| `resolveTrustedReaderConfig()` | takes **no input**; returns `{ ok: false, failure: "CONFIG_MISSING" }` unconditionally | `trusted-reader-config.ts:566–568` |
-| `resolveEvidenceChainReader()` / `resolveTrustedEvidenceReader()` | returns `null` while no pinned deployment exists; no parameter, env var, flag or request field can supply configuration | `chain-reader-runtime.ts:41–57,15–33` |
-| `resolveAnchorOperatorConfig()` | returns `CONFIG_MISSING` unconditionally; CLI refuses before claiming | `operator-config.ts:54–55`; `scripts/anchor-operator.ts:11–15` |
-| `resolveAnchorConfirmationStore()` | throws `CONFIRMATION_URL_MISSING` unless `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL` is present — **never** falls back to `DATABASE_URL` | `confirmation-store.ts:22–24,60–61,290–301` |
+| `resolveTrustedReaderConfig()` | takes **no input**; loads and validates the committed manifest/build identity against the fixed HTTPS RPC endpoint; independent manifest review remains outstanding | `trusted-reader-config.ts`; committed files under `contracts/` |
+| `resolveEvidenceChainReader()` / `resolveTrustedEvidenceReader()` | constructs a read-only reader from that committed configuration; construction does not issue an RPC request. No caller can supply or override the pinned values | `chain-reader-runtime.ts`; PR-E2 CLI |
+| `resolveAnchorOperatorConfig()` | returns `CONFIG_MISSING` unconditionally pending operator-specific review/approval and resolver activation; submission CLI refuses before claiming | `operator-config.ts`; `scripts/anchor-operator.ts` |
+| `resolveAnchorConfirmationStore()` | requires `PONTE_ANCHOR_CONFIRMATION_DATABASE_URL`, pins `ponte_anchor_confirmer`, checks TLS and never falls back to `DATABASE_URL`; PR-E2 uses it for a read-only identity preflight only | `confirmation-store.ts`; `scripts/anchor-confirmation-worker.ts` |
 
 **[V]** Authority cannot be manufactured:
 
@@ -246,20 +252,25 @@ is not deployed (`docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md:4`).
 
 **Fail-closed requirements for all future PRs (normative) [V/R]:**
 
-1. `resolveTrustedReaderConfig()` remains `CONFIG_MISSING` until a real,
-   independently reviewed manifest exists — loaded **internally** from an
-   approved server-controlled artifact, never from an argument, environment
-   variable, CLI flag or request field (`chain-reader-runtime.ts:29–33`).
-2. `resolveEvidenceChainReader()` remains unavailable (`null`) until that
-   approved configuration exists.
-3. The confirmation URL remains mandatory and principal-pinned; no fallback.
+1. `resolveTrustedReaderConfig()` must continue loading only the committed,
+   server-controlled manifest/build identity; it accepts no argument,
+   environment variable, CLI flag or request field. The separate independent
+   review prerequisite (P1) must be recorded before operational confirmation.
+2. `resolveEvidenceChainReader()` may construct the read-only reader from
+   those pinned records, but construction must remain distinct from invoking
+   `readAnchorObservation()`; no caller input may override the endpoint or
+   Registry identity.
+3. The confirmation URL remains mandatory and principal-pinned; no fallback
+   to `DATABASE_URL`. PR-E2's manual CLI performs a read-only identity
+   assertion, then refuses at its code-held gate.
 4. No caller input, environment variable, CLI argument or test fixture may
    manufacture production reader authority.
 5. No raw application `UPDATE` may become an alternative confirmed-state
    write path; `ponte_anchor_confirm(...)` remains the only sanctioned
    writer of `confirmed`.
-6. Nothing in this document enables live signing, broadcasting,
-   confirmation or reader activation.
+6. No document or code change may activate row enumeration, chain reads,
+   signing, broadcasting or confirmation before the manifest-review,
+   success-path, access-plan and concurrency gates are closed.
 
 ---
 
