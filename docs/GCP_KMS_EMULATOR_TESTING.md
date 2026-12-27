@@ -62,28 +62,34 @@ separate and are not run here.
 
 ## CI evidence (GitHub Actions)
 
-Authoritative run for the current implementation:
+Latest directly reviewed run for the current documentation head:
 
-- Run [`52077481353`](https://github.com/timmyspurs12/ponte/actions/runs/52077481353),
-  tested commit `cb101cd1ac1f4838454224d0195abced8bb6ffb2`, job `gcp-kms-emulator`.
-- Job and every step `success`, including the live acceptance step, the
-  container cleanup assertion, and the no-key-state assertion. The run metadata
-  was read directly from GitHub.
-- Live acceptance against the pinned digest on `linux/amd64`: **12 passed, 0 failed**.
-- Container cleanup confirmed. No `state.json` or emulator key-state file was created.
-- BuildKit provenance metadata was generated for the published image.
+- Run [`52078954456`](https://github.com/timmyspurs12/ponte/actions/runs/52078954456),
+  head commit `38a91e774749d81f6995e19e25bae59421ca29fa`, job `gcp-kms-emulator`.
+- The job log was directly retrieved and reviewed. It confirms:
+  - Pinned image `ghcr.io/blackwell-systems/gcp-kms-emulator-rest@sha256:699c5931862b5b4f27d46e7b4cea71a832479c409f171589b0fca8c61b2369f0`.
+  - Digest verification succeeded.
+  - Emulator `v0.12.0`, platform `linux/amd64`, entrypoint `/app/server`, runtime user `kmsmock`.
+  - Live acceptance: **12 passed, 0 failed**.
+  - Container successfully destroyed.
+  - No emulator key-state file exists.
+  - All GitHub Actions steps succeeded.
+- The run metadata agrees: job and every step `success`.
 
-Limits of this evidence:
+Earlier evidence, superseded by the run above:
 
-- The 12/12 count, the digest, the platform, the cleanup result, and the
-  provenance metadata were reported from the run's logs by the maintainer. The
-  job log could not be downloaded from the authoring sandbox (the log blob host
-  is unreachable), so these specific details were not re-read in this review.
-  The job-level `success` and the cleanup and key-state steps were read from
-  the run metadata.
-- Earlier run `52075100002` on head `2433e71` also completed with `success`. It
-  predates the digest pin and fail-closed identity checks in `cb101cd`, and it is
-  not the authoritative result.
+- Run [`52077481353`](https://github.com/timmyspurs12/ponte/actions/runs/52077481353)
+  on commit `cb101cd1ac1f4838454224d0195abced8bb6ffb2` also completed with
+  `success`. The code it tested is the same as `38a91e7`, which changed only this
+  documentation file.
+- Run [`52075100002`](https://github.com/timmyspurs12/ponte/actions/runs/52075100002)
+  on `2433e71` completed with `success`. It predates the digest pin and the
+  fail-closed identity checks, so it is not the authoritative result.
+
+Note on this sandbox: the authoring sandbox could read the run metadata but
+could not download the job log, and it has no Docker daemon. The log review
+above was performed outside the sandbox. This document records that review; it
+does not claim that the sandbox re-read the log.
 
 ## Local evidence
 
@@ -134,7 +140,7 @@ not Docker behaviour.
   BuildKit's default provenance. The upstream release workflow sets no explicit
   provenance option.
 - The trusted publisher identity and the provenance attestation have **not** been
-  independently cryptographically verified in this review.
+  independently cryptographically verified.
 - The upstream tag `v0.12.0` is annotated and **unsigned**. The release workflow
   has no cosign or other signing step.
 - The upstream Dockerfile's builder and base images are **tag-pinned**
@@ -155,23 +161,23 @@ not Docker behaviour.
 
 ## Phase 1.2 verdict
 
-| Requirement                                                              | Status                       | Basis                                                                           |
-| ------------------------------------------------------------------------ | ---------------------------- | ------------------------------------------------------------------------------- |
-| Published, digest-pinned image passes live acceptance on `linux/amd64`   | PASS (GitHub Actions)        | Run `52077481353` on `cb101cd`, job `success`; 12/12 reported from the run logs |
-| Container cleanup and no persistent key-state file                       | PASS (GitHub Actions)        | Cleanup and key-state steps `success` in run metadata                           |
-| Local Docker pull of the published digest                                | NOT PERFORMED                | No Docker daemon in the authoring sandbox                                       |
-| Publisher identity and provenance attestation cryptographically verified | NOT VERIFIED                 | BuildKit provenance was generated; not independently verified                   |
-| Upstream `v0.12.0` tag signature                                         | NOT SIGNED                   | Annotated tag, unsigned                                                         |
-| Deterministic fixture suite                                              | PASS 17/17                   | Local                                                                           |
-| Pinned-identity unit tests                                               | PASS 13/13                   | Local                                                                           |
-| Go module hashes                                                         | PASS                         | 20 of 20 reproduce; the 7 earlier diffs were packaging                          |
-| actionlint                                                               | PASS (upstream source build) | Release checksum not checked                                                    |
-| Container runner lifecycle                                               | PASS (shim)                  | Docker CLI shim, not real Docker                                                |
+| Requirement                                                              | Status                       | Basis                                                                          |
+| ------------------------------------------------------------------------ | ---------------------------- | ------------------------------------------------------------------------------ |
+| Published, digest-pinned image passes live acceptance on `linux/amd64`   | PASS (GitHub Actions)        | Run `52078954456` on `38a91e7`: job log directly reviewed, 12 passed, 0 failed |
+| Digest verification, entrypoint `/app/server`, user `kmsmock`            | PASS (GitHub Actions)        | Same run, job log directly reviewed                                            |
+| Container cleanup and no persistent key-state file                       | PASS (GitHub Actions)        | Same run: container destroyed, no key-state file; cleanup steps `success`      |
+| Local Docker pull of the published digest                                | NOT PERFORMED                | No Docker daemon in the authoring sandbox                                      |
+| Publisher identity and provenance attestation cryptographically verified | NOT VERIFIED                 | BuildKit provenance metadata was generated; not independently verified         |
+| Upstream `v0.12.0` tag signature                                         | NOT SIGNED                   | Annotated tag, unsigned                                                        |
+| Deterministic fixture suite                                              | PASS 17/17                   | Local                                                                          |
+| Pinned-identity unit tests                                               | PASS 13/13                   | Local                                                                          |
+| Go module hashes                                                         | PASS                         | 20 of 20 reproduce; the 7 earlier diffs were packaging                         |
+| actionlint                                                               | PASS (upstream source build) | Release checksum not checked                                                   |
+| Container runner lifecycle                                               | PASS (shim)                  | Docker CLI shim, not real Docker                                               |
 
-Phase 1.2's published-image acceptance gate is met by the GitHub Actions run on
-`linux/amd64`. That is the authoritative environment for the published image.
-Local Docker verification was not performed, and the supply-chain caveats above
-still apply.
+Phase 1.2's published-image acceptance gate is met by GitHub Actions run
+`52078954456` on commit `38a91e7`. The job log was directly reviewed. The
+supply-chain caveats above still apply.
 
 ## Not covered
 
