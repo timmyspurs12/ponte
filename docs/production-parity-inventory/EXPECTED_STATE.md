@@ -5,8 +5,8 @@ is asserted by `inventory.sql`; check ids map1:1 to the report rows. Tick
 each line only when the corresponding report row is `OK` (or `INFO` reviewed).
 
 **Stage selection (mandatory, never inferred).** Set
-`ponte.inventory_stage` to `pre` (migrations 001–018 applied, not 019) or
-`post` (019 applied) before running; an unset or invalid stage aborts the
+`ponte.inventory_stage` to `pre` (migrations 001–018 applied, neither 019 nor 020) or
+`post` (migrations 019 and 020 applied) before running; an unset or invalid stage aborts the
 run. `LEDGER-01` (first row) records the stage plus `schema_migrations`
 facts; `MIG-01`/`MIG-02` block on any stage/ledger disagreement.
 
@@ -17,41 +17,40 @@ objects: `AUD-01`–`AUD-10`, `IDX-01`, `PK-01`, `SEQ-01`, `SEQ-02`,
 only in the `post` stage (in `pre` they are exempt, not satisfied). Every
 other check is strict in both stages.
 
-Reference counts (**74 rows = 73 checks + `SUMMARY`**), pinned by executions
+Reference counts (**75 rows = 74 checks + `SUMMARY`**), pinned by executions
 against the local reference database and its disposable copies:
 
-- **stage `post`, healthy**: `0 blocking / 0 total mismatches of 73 checks
-  (62 OK, 11 INFO, 0 N/A)` → `SUMMARY OK`; or `61 OK, 12 INFO` when the
+- **stage `post`, healthy**: `0 blocking / 0 total mismatches of 74 checks
+  (63 OK, 11 INFO, 0 N/A)` → `SUMMARY OK`; or `61 OK, 12 INFO` when the
   documented Aiven control-plane row makes `MEM-05` report `INFO`.
-- **stage `pre` against a post-019 database** (validation-test conflict
+- **stage `pre` against the post-020 database** (validation-test conflict
   path): mismatches exactly `{LEDGER-02, MIG-01, MIG-02, ABS-01, ABS-02,
   ABS-03, TRG-05}` → `7 blocking / 7 total mismatches of 73 checks
   (33 OK, 10 INFO, 23 N/A)` → `SUMMARY MISMATCH` — expected; the23 audit
   checks are `N/A`, not mismatches, while the ledger/orphan checks block.
-- **stage `pre` against a genuine pre-019 database** (executed on an
+- **stage `pre` against a genuine pre-019/pre-020 database** (executed on an
   isolated disposable copy with 019's objects reverted): `0 blocking / 0
-  total mismatches of 73 checks (40 OK, 10 INFO, 23 N/A)` → `SUMMARY OK`.
+  total mismatches of 74 checks (41 OK, 10 INFO, 23 N/A)` → `SUMMARY OK`.
 
 Either way: **0 blocking mismatches in the stage the target is actually in.**
 
 ## A. Server & migration ledger
 
 - [ ] `LEDGER-01` *(INFO)* — selected stage reported with `applied` count,
-      `latest` migration name, and `019=applied|absent` (reviewed against
+      `latest` migration name, and `019=applied|absent` and `020=applied|absent` (reviewed against
       the intended target).
 - [ ] `PG-01` — `server_version_num >= 160000` (PostgreSQL 16+; Phase 1
       refuses15 with `PostgreSQL 16+ required`; CI tests 16 and 18).
-- [ ] `MIG-01` — stage-aware: `pre` → no `019_evidence_outbox_audit` row in
-      `schema_migrations` (`absent`); `post` → exactly one such row
-      (`present`).
+- [ ] `MIG-01` — stage-aware: `pre` → neither migration 019 nor 020 in `schema_migrations`;
+      `post` → exactly one row for each migration.
 - [ ] `MIG-02` — stage-aware: `pre` → relation `evidence_outbox_audit`
       absent; `post` → exists, owner shown.
 - [ ] `LEDGER-02` — stage-aware ledger completeness (always blocking when
       not `OK`): the applied set equals the expected sequence pinned from
       `migrations/*.sql` — `pre` = `001_foundation … 018_anchor_confirmation_boundary`,
-      `post` = `… 019_evidence_outbox_audit` — with no missing row, gap,
+      `post` = `… 020_evidence_outbox_submitted_index` — with no missing row, gap,
       duplicate, or unexpected/later entry; `<ledger missing>` blocks too.
-      An unfamiliar future migration (`unexpected: 020_…`) blocks until this
+      An unfamiliar future migration (`unexpected: 021_…`) blocks until this
       script's expected list is updated alongside the new migration file.
 - [ ] `ABS-01` — stage-aware: `pre` → identity sequence
       `evidence_outbox_audit_id_seq` **absent**; `post` → present.
@@ -215,6 +214,7 @@ tick only in `post`.*
 - [ ] `IDX-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_evidence_id_idx`
       exists, is valid, keys exactly `evidence_id`, `indnatts=1` (no
       INCLUDE), `indpred IS NULL`, `indexprs IS NULL`, method `btree`.
+- [ ] `IDX-02` — stage-aware: `pre` → `evidence_outbox_submitted_id_idx` absent; `post` → exact valid, ready, live, non-unique, one-key/one-column B-tree on `evidence_outbox(id)`, predicate `submission_state = 'submitted'`, same owner as the table.
 - [ ] `PK-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_pkey` on `(id)`:
       constraint and backing index exist, index valid, key exactly `id`.
 - [ ] `SEQ-01` *(pre-stage: `N/A`)* — `evidence_outbox_audit_id_seq` exists,
