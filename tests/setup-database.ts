@@ -244,13 +244,14 @@ export async function primeRoutedState(): Promise<void> {
 /**
  * Browser-suite fixture tables, in the order `resetFixtures` truncates them.
  *
- * Lock order — `route_decision_evidence` before `evidence_outbox` — matches
- * the application's evidence read (`findInvoiceEvidenceStatus`,
- * `src/server/repository.ts`), which opens `route_decision_evidence` first.
- * The inverted order deadlocks (PostgreSQL SQLSTATE 40P01) when the evidence
- * read fired by the preceding browser test is still in flight while this
- * reset runs (observed in CI run 48273677250:
- * `tests/payments-mode.spec.ts:61`).
+ * Lock order — `idempotency`, `invoices`, then the evidence tables. The
+ * invoice-detail endpoint reads `invoices` before `findInvoiceEvidenceStatus`
+ * reads `route_decision_evidence` joined to `evidence_outbox`. If the reset takes
+ * the evidence tables before `invoices`, an in-flight detail read can wait for
+ * the reset's evidence lock while the reset waits for the read's invoice lock,
+ * producing PostgreSQL SQLSTATE 40P01. Keep `invoices` ahead of both evidence
+ * tables, and keep `route_decision_evidence` before `evidence_outbox` and its
+ * audit table.
  *
  * No-overlap invariant: this is **not** a universal deadlock fix — it
  * addresses the demonstrated lock inversion under a verified no-overlap
@@ -267,6 +268,9 @@ export async function primeRoutedState(): Promise<void> {
  */
 export const BROWSER_FIXTURE_TABLES = [
   "idempotency",
+  // The detail endpoint reads invoices before its evidence join. Taking this
+  // lock before the evidence tables prevents the inverse wait cycle.
+  "invoices",
   "anchor_artifact_clearance",
   "payment_events",
   // Lock order: `route_decision_evidence` before `evidence_outbox` — see the
@@ -284,7 +288,6 @@ export const BROWSER_FIXTURE_TABLES = [
   "payment_adjustments",
   "payment_intents",
   "provider_webhook_events",
-  "invoices",
   "rate_limits",
   "dek_wrapping_revision",
 ] as const;
