@@ -47,4 +47,14 @@ const result = spawnSync(
   ],
   { stdio: "inherit", env },
 );
-process.exit(result.status ?? 1);
+if (result.status !== 0) {
+  process.exit(result.status ?? 1);
+}
+
+// Pinned-image identity rules are pure functions. They need no Docker daemon.
+const identity = spawnSync(
+  process.execPath,
+  ["--test", "tests/emulator/image-identity.test.mjs"],
+  { stdio: "inherit", env },
+);
+process.exit(identity.status ?? 1);

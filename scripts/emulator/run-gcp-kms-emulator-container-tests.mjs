@@ -13,10 +13,19 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import process from "node:process";
+import {
+  GCP_KMS_EMULATOR_IMAGE_REF,
+  ImageIdentityError,
+  parseHostPlatform,
+  validateImageInspect,
+  validateStartupLog,
+} from "./image-identity.mjs";
 
-/** Exact pinned artifact reference. CI pulls by this tag; see docs for digest status. */
-export const GCP_KMS_EMULATOR_REST_IMAGE =
-  "ghcr.io/blackwell-systems/gcp-kms-emulator-rest:0.12.0";
+/**
+ * Exact pinned artifact reference: the immutable digest of the published
+ * v0.12.0 image. See image-identity.mjs for the pin's provenance and limits.
+ */
+export const GCP_KMS_EMULATOR_REST_IMAGE = GCP_KMS_EMULATOR_IMAGE_REF;
 
 const DOCKER = process.env.PONTE_EMULATOR_DOCKER_BIN || "docker";
 const CONTAINER_NAME = `ponte-gcp-kms-emulator-${process.pid}`;
@@ -83,6 +92,70 @@ function assertDockerAvailable() {
   }
 }
 
+/**
+ * Pulls the pinned digest and verifies the local image before any container
+ * starts. Every failure throws, so the container is never started.
+ */
+function verifyPinnedImage() {
+  const pull = spawnSync(DOCKER, ["pull", GCP_KMS_EMULATOR_REST_IMAGE], {
+    encoding: "utf8",
+  });
+  if (pull.error || pull.status !== 0) {
+    throw new EmulatorRunnerError(
+      `Failed to pull the pinned emulator image ${GCP_KMS_EMULATOR_REST_IMAGE}. Refusing to start.`,
+    );
+  }
+
+  const platform = spawnSync(
+    DOCKER,
+    ["version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"],
+    { encoding: "utf8" },
+  );
+  if (platform.error || platform.status !== 0) {
+    throw new EmulatorRunnerError(
+      "Cannot read the Docker daemon platform. Refusing to start.",
+    );
+  }
+
+  const inspect = spawnSync(
+    DOCKER,
+    ["image", "inspect", GCP_KMS_EMULATOR_REST_IMAGE],
+    { encoding: "utf8" },
+  );
+  if (inspect.error || inspect.status !== 0) {
+    throw new EmulatorRunnerError(
+      "Cannot inspect the pinned emulator image. Refusing to start.",
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(inspect.stdout);
+  } catch {
+    throw new EmulatorRunnerError(
+      "Image inspection returned unreadable output. Refusing to start.",
+    );
+  }
+
+  try {
+    const identity = validateImageInspect(
+      parsed,
+      parseHostPlatform(platform.stdout),
+    );
+    console.log(`Emulator image: ${identity.reference}`);
+    console.log(`Emulator image digest (verified): ${identity.digest}`);
+    console.log(
+      `Emulator image: ${identity.release}, ${identity.os}/${identity.architecture}, entrypoint ${JSON.stringify(identity.entrypoint)}, user ${identity.user}`,
+    );
+    return identity;
+  } catch (error) {
+    if (error instanceof ImageIdentityError) {
+      throw new EmulatorRunnerError(error.message);
+    }
+    throw error;
+  }
+}
+
 /** Starts the container detached from the test process; output is kept for diagnostics. */
 function startContainer(logChunks) {
   containerStarted = true;
@@ -91,6 +164,8 @@ function startContainer(logChunks) {
     [
       "run",
       "--rm",
+      "--pull",
+      "never",
       "--name",
       CONTAINER_NAME,
       // Loopback-only, ephemeral host port; container port is the REST default.
@@ -149,22 +224,24 @@ async function waitForHealthy(container, baseUrl) {
   );
 }
 
-function reportImageIdentity() {
-  const digest = spawnSync(
-    DOCKER,
-    [
-      "image",
-      "inspect",
-      GCP_KMS_EMULATOR_REST_IMAGE,
-      "--format",
-      "{{index .RepoDigests 0}}",
-    ],
-    { encoding: "utf8" },
-  );
-  console.log(`Emulator image: ${GCP_KMS_EMULATOR_REST_IMAGE}`);
-  console.log(
-    `Emulator image digest: ${(digest.stdout ?? "").trim() || "unavailable (not pinned by digest)"}`,
-  );
+/** Confirms the running container printed the pinned release line. */
+function verifyRunningRelease() {
+  const logs = spawnSync(DOCKER, ["logs", CONTAINER_NAME], {
+    encoding: "utf8",
+  });
+  if (logs.error || logs.status !== 0) {
+    throw new EmulatorRunnerError(
+      "Cannot read the emulator container logs to confirm its release. Refusing to continue.",
+    );
+  }
+  try {
+    validateStartupLog(`${logs.stdout ?? ""}${logs.stderr ?? ""}`);
+  } catch (error) {
+    if (error instanceof ImageIdentityError) {
+      throw new EmulatorRunnerError(error.message);
+    }
+    throw error;
+  }
 }
 
 async function runLiveSuite(baseUrl) {
@@ -211,12 +288,13 @@ async function main() {
   try {
     assertNoGoogleCredentials();
     assertDockerAvailable();
+    verifyPinnedImage();
     const logChunks = [];
     container = startContainer(logChunks);
     const port = await waitForPublishedPort(container);
     const baseUrl = `http://127.0.0.1:${port}`;
     await waitForHealthy(container, baseUrl);
-    reportImageIdentity();
+    verifyRunningRelease();
     console.log(`Emulator REST endpoint: ${baseUrl}`);
     console.log(
       "Emulator key state: in-memory only (GCP_KMS_DATA_DIR is unset).",
