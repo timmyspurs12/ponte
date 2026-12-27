@@ -14,7 +14,11 @@ import {
   rebindTrustedResult,
   runTrustedVerification,
 } from "../../src/server/evidence/trusted-authorization";
-import { createTestReader } from "./helpers/test-reader-factory";
+import {
+  REGISTRY_FIXTURE,
+  loadRegistryRuntimeCode,
+  withOperatorPinnedReader,
+} from "./helpers/operator-reader-harness";
 import {
   hex32,
   keccakOf,
@@ -33,11 +37,11 @@ import {
  * and did not cross-check proof and seal.
  */
 
-const CHAIN_ID = 421614;
-const REGISTRY = `0x${"11".repeat(20)}`;
-const ADMIN = `0x${"22".repeat(20)}`;
-const ATTESTOR = `0x${"33".repeat(20)}`;
-const RUNTIME_CODE = "0x6080604052348015600f57600080fd5b50";
+const CHAIN_ID = Number(REGISTRY_FIXTURE.chainId);
+const REGISTRY = REGISTRY_FIXTURE.registryAddress;
+const ADMIN = REGISTRY_FIXTURE.administrator;
+const ATTESTOR = REGISTRY_FIXTURE.initialAttestor;
+const RUNTIME_CODE = loadRegistryRuntimeCode();
 const RUNTIME_HASH = keccakOf(RUNTIME_CODE);
 const TX_HASH = hex32("adv-transaction");
 const OTHER_TX = hex32("adv-other-transaction");
@@ -108,7 +112,13 @@ after(async () => {
   await server.close();
 });
 
-function readerFor(w: Record<string, unknown>) {
+
+/**
+ * Configures the deterministic mock response and runs the production reader resolver.
+ * Only the fixed Arbitrum Sepolia URL is redirected to the loopback mock; every other
+ * URL is blocked by the test harness before network access.
+ */
+function configureWorld(w: Record<string, unknown>) {
   server.setHandler((call: RpcCall) => {
     const entry = w[call.method];
     if (entry === undefined) throw new Error(`method not stubbed: ${call.method}`);
@@ -116,66 +126,14 @@ function readerFor(w: Record<string, unknown>) {
     return entry;
   });
   server.setRawResponder(null);
-  return createTestReader({
-    rpcUrl: server.url,
-    registryAddress: REGISTRY,
-    runtimeBytecodeHash: RUNTIME_HASH,
-    administrator: ADMIN,
-  });
 }
 
-/**
- * A genuine, fully authorized result from the real pipeline.
- *
- * **Review pass 3: this can no longer be produced in tests.** Operator issuance was
- * removed from production source, so every reader the suite can construct is
- * test-scoped, and the provenance gate refuses it before any observation is read.
- *
- * The tests that attack seal and binding properties require a result produced by a
- * genuinely operator-pinned reader. The Sepolia deployment manifest is now committed
- * and the production reader can be constructed, but independent manifest review is not
- * yet recorded and this suite has no approved production-authority test setup. They
- * remain skipped rather than deleted or authorised with a fabricated test capability.
- *
- * Keeping the source is **not** coverage: a skipped callback never runs, so these tests
- * are not evidence that seal issuance, trusted-result issuance or the successful rebind
- * path work. No executed test in this repository reaches `issueSeal()`,
- * `issueTrustedVerification()` or a successful `runTrustedVerification()` /
- * `rebindTrustedResult()`.
- *
- * What *is* executed below: every rejection and forgery path that does not need a
- * sealed result, plus the post-issuance forgery tests in `tests-backend/`, which use
- * hand-built look-alikes.
- */
 async function genuine(): Promise<Awaited<ReturnType<typeof runTrustedVerification>>> {
-  return runTrustedVerification(readerFor(world()), EXPECTED, TX_HASH);
+  configureWorld(world());
+  return withOperatorPinnedReader(server, (reader) =>
+    runTrustedVerification(reader, EXPECTED, TX_HASH),
+  );
 }
-
-/**
- * Why a seal-dependent test cannot run yet.
- *
- * This string is only a `skip` reason. It is **not** separately asserted anywhere.
- *
- * Skipped callback bodies are still ordinary TypeScript: `tsconfig.json` includes all
- * TypeScript sources including this file, so `tsc --noEmit` typechecks the bodies of
- * these skipped tests exactly as it typechecks everything else. A compile-time error — a
- * changed signature, a removed export, a type mismatch — is still caught here even
- * though the test never runs. (Verified by injecting a type error into a skipped
- * callback: `tsc` reported it while the runtime suite still reported 8 skipped, 0
- * failed.)
- *
- * Their **runtime assertions never execute**. So unlike a passing test, a skipped test
- * cannot detect a behavioural regression: if seal issuance, trusted-result issuance or
- * the rebind path started returning the wrong values, every test in this file would
- * still pass. Compile-time breakage is caught; behavioural breakage in the successful
- * authorization path is not.
- *
- * An earlier revision of this comment claimed the constant was "asserted, so it cannot
- * rot silently", which was untrue; a later revision said the bodies were "not even
- * typechecked", which understated the static checking that does still happen.
- */
-const SEAL_BLOCKED =
-  "requires independent review of the committed manifest and an approved operator-pinned success-path test setup";
 
 // ---------------------------------------------------------------- forgery
 
@@ -196,7 +154,7 @@ test("a plain object cannot pass the trusted-verification check", () => {
   assert.equal(isTrustedAnchorVerification("verified"), false);
 });
 
-test("a genuine result survives a spread copy but the copy does not", { skip: SEAL_BLOCKED }, async () => {
+test("a genuine result survives a spread copy but the copy does not", async () => {
   const outcome = await genuine();
   assert.equal(outcome.ok, true);
   if (!outcome.ok) return;
@@ -211,7 +169,7 @@ test("a genuine result survives a spread copy but the copy does not", { skip: SE
   );
 });
 
-test("a seal cannot be paired with an evaluation proof for another transaction", { skip: SEAL_BLOCKED }, async () => {
+test("a seal cannot be paired with an evaluation proof for another transaction", async () => {
   const outcome = await genuine();
   assert.equal(outcome.ok, true);
   if (!outcome.ok) return;
@@ -244,7 +202,7 @@ test("a seal cannot be paired with an evaluation proof for another transaction",
   assert.equal(rebindTrustedResult(spliced as never), null);
 });
 
-test("swapping the seal for a different genuine seal is rejected", { skip: SEAL_BLOCKED }, async () => {
+test("swapping the seal for a different genuine seal is rejected", async () => {
   const a = await genuine();
   const b = await genuine();
   assert.equal(a.ok && b.ok, true);
@@ -256,7 +214,7 @@ test("swapping the seal for a different genuine seal is rejected", { skip: SEAL_
   assert.equal(rebindTrustedResult(spliced as never), null);
 });
 
-test("nested observation data cannot be mutated after issuance", { skip: SEAL_BLOCKED }, async () => {
+test("nested observation data cannot be mutated after issuance", async () => {
   const outcome = await genuine();
   assert.equal(outcome.ok, true);
   if (!outcome.ok) return;
@@ -286,7 +244,7 @@ test("nested observation data cannot be mutated after issuance", { skip: SEAL_BL
   assert.equal(seal.observation.transactionHash, TX_HASH);
 });
 
-test("the binding is deeply frozen and deeply copied", { skip: SEAL_BLOCKED }, async () => {
+test("the binding is deeply frozen and deeply copied", async () => {
   const outcome = await genuine();
   assert.equal(outcome.ok, true);
   if (!outcome.ok) return;
@@ -307,7 +265,7 @@ test("the binding is deeply frozen and deeply copied", { skip: SEAL_BLOCKED }, a
   assert.equal(Object.isFrozen(binding), true);
 });
 
-test("rebindTrustedResult re-derives rather than trusting the stored binding", { skip: SEAL_BLOCKED }, async () => {
+test("rebindTrustedResult re-derives rather than trusting the stored binding", async () => {
   const outcome = await genuine();
   assert.equal(outcome.ok, true);
   if (!outcome.ok) return;
@@ -318,7 +276,7 @@ test("rebindTrustedResult re-derives rather than trusting the stored binding", {
   }
 });
 
-test("a result with a tampered binding is refused by rebindTrustedResult", { skip: SEAL_BLOCKED }, async () => {
+test("a result with a tampered binding is refused by rebindTrustedResult", async () => {
   const outcome = await genuine();
   assert.equal(outcome.ok, true);
   if (!outcome.ok) return;
@@ -331,7 +289,7 @@ test("a result with a tampered binding is refused by rebindTrustedResult", { ski
   assert.equal(rebindTrustedResult({ ...outcome.result } as never), null);
 });
 
-test("a genuine pipeline result still succeeds end to end", { skip: SEAL_BLOCKED }, async () => {
+test("a genuine pipeline result still succeeds end to end", async () => {
   const outcome = await genuine();
   assert.equal(outcome.ok, true, JSON.stringify(outcome));
   if (!outcome.ok) return;
@@ -351,20 +309,21 @@ test("a reader whose observation names a different registry cannot authorize", a
       to: `0x${"99".repeat(20)}`,
     },
   });
-  const outcome = await runTrustedVerification(readerFor(bad), EXPECTED, TX_HASH);
+  configureWorld(bad);
+  const outcome = await withOperatorPinnedReader(server, (reader) =>
+    runTrustedVerification(reader, EXPECTED, TX_HASH),
+  );
   assert.equal(outcome.ok, false);
 });
 
 test("an event for a different evidence id cannot authorize", async () => {
-  // The provenance gate runs before any observation is read, so the caller observes
-  // `READER_NOT_TRUSTED` rather than an evaluation failure. The evaluation-level
-  // assertion lives in `trusted-pipeline.test.ts`, where the reader is driven directly.
-  const outcome = await runTrustedVerification(
-    readerFor(world({}, { evidenceId: hex32("different-evidence") })),
-    EXPECTED,
-    TX_HASH,
+  // The production-pinned reader accepts the coherent chain observation, then the
+  // commitment evaluator rejects its event because the evidence ID does not match.
+  configureWorld(world({}, { evidenceId: hex32("different-evidence") }));
+  const outcome = await withOperatorPinnedReader(server, (reader) =>
+    runTrustedVerification(reader, EXPECTED, TX_HASH),
   );
   assert.equal(outcome.ok, false);
   if (outcome.ok) return;
-  assert.equal(outcome.failure, "READER_NOT_TRUSTED");
+  assert.equal(outcome.failure, "EVALUATION_REJECTED");
 });

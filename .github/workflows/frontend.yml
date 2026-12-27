@@ -113,6 +113,12 @@ jobs:
           node-version: '24.22.1'
           cache: npm
       - run: npm ci
+      # Build the exact pinned Registry runtime used by trusted-reader success-path tests.
+      # The test harness checks its Keccak hash against the committed deployment manifest.
+      - name: Build Registry bytecode fixture
+        run: |
+          npm ci --prefix contracts
+          npm run build --prefix contracts
       # Phase 2D.1.1: record the exact server version this leg runs against, so
       # the matrix evidence is unambiguous in the run logs.
       - name: Print PostgreSQL server version
@@ -180,6 +186,7 @@ jobs:
       - run: DATABASE_URL=$PONTE_BOOTSTRAP_DATABASE_URL npm run db:provision -- --phase 2 --test
       - run: DATABASE_URL=$PONTE_BOOTSTRAP_DATABASE_URL npm run test:migrations
       - run: npm run test:backend
+      - run: npm run test:evidence
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run build

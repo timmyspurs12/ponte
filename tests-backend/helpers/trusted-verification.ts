@@ -1,23 +1,14 @@
 /**
- * An in-process mock chain for the backend tests.
+ * An in-process mock chain for backend trusted-confirmation tests.
  *
- * **Review pass 3 removed test-only operator issuance from production.** Earlier
- * revisions built a genuinely trusted result here by pointing an operator-scoped reader
- * at a mock endpoint. That is no longer possible, and deliberately so: a mock server
- * returning fabricated chain data cannot establish operator provenance, and the
- * confirmation boundary must not be satisfiable by one.
+ * The success path uses the production reader composition and committed deployment
+ * manifest. A test-only fetch guard redirects the exact fixed RPC URL to this loopback
+ * JSON-RPC server; every other URL is rejected. The reader validates chain ID, Registry
+ * bytecode hash/admin identity, transaction, receipt, canonical block and finalized
+ * head before the authorization pipeline can issue a seal and trusted result.
  *
- * So this helper now produces only what a test-scoped reader can produce: a *reader
- * result* obtained over a real transport, which is enough to exercise transport,
- * decoding, finality ordering and the confirmation boundary's rejection paths. It
- * cannot produce a `TrustedAnchorVerification`, and `confirmable()` therefore throws if
- * asked for one — loudly, rather than returning something that looks authorized.
- *
- * The positive path through `runTrustedVerification` → `confirmVerifiedAnchor` requires
- * a genuinely operator-pinned reader and a real reviewed deployment manifest. It is
- * recorded as unexercised in `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md`, not faked.
- *
- * No public endpoint is contacted; the socket is loopback-only and ephemeral.
+ * The test-scoped reader remains available through acquire() for transport/parser tests.
+ * No public endpoint is contacted and no transaction is broadcast.
  */
 
 import type { PoolClient } from "pg";
@@ -30,6 +21,7 @@ import { runTrustedVerification } from "../../src/server/evidence/trusted-author
 import { readConfirmableOutboxRow } from "../../src/server/evidence/anchor-confirmation";
 import { TrustedEvidenceChainReader } from "../../src/server/evidence/trusted-reader";
 import { createTestReader } from "../../tests/evidence/helpers/test-reader-factory";
+import { withOperatorPinnedReader } from "../../tests/evidence/helpers/operator-reader-harness";
 import type { TrustedAnchorVerification } from "../../src/server/evidence/trusted-authorization";
 import type { TrustedPipelineOutcome } from "../../src/server/evidence/trusted-authorization";
 import {
@@ -65,10 +57,7 @@ export interface AnchorWorld {
   setOverride(method: string, value: unknown): void;
   /** Run the real pipeline against this world. */
   verify(commitment: ExpectedAnchorCommitment): Promise<TrustedPipelineOutcome>;
-  /**
-   * Historically verified an outbox row and narrowed to a trusted result. Since review
-   * pass 3 no test can mint one, so this always throws with that reason.
-   */
+  /** Reads the application row and obtains a production-pipeline result over loopback. */
   confirmable(
     db: PoolClient,
     outboxId: string,
@@ -84,7 +73,6 @@ export interface AnchorWorld {
   close(): Promise<void>;
 }
 
-const DEFAULT_CODE = "0x6080604052348015600f57600080fd5b50";
 
 function anchorLogFor(options: WorldOptions) {
   return {
@@ -173,37 +161,36 @@ export async function startAnchorWorld(
       overrides.set(method, value);
     },
     verify(commitment) {
-      return runTrustedVerification(
-        reader,
-        commitment,
-        options.transactionHash,
+      return withOperatorPinnedReader(server, (operatorReader) =>
+        runTrustedVerification(
+          operatorReader,
+          commitment,
+          options.transactionHash,
+        ),
       );
     },
-    /**
-     * Historically returned a genuinely trusted result. It cannot: no operator-scoped
-     * reader can be constructed in this codebase since review pass 3. Tests that need a
-     * sealed result are skipped with that reason; calling this throws so the situation
-     * cannot be mistaken for a passing assertion.
-     */
-    async confirmable(db, outboxId): Promise<never> {
+    /** Uses the production-pinned reader against this test's loopback endpoint. */
+    async confirmable(db, outboxId) {
       const row = await readConfirmableOutboxRow(db, outboxId);
       if (!row) throw new Error("outbox row not found");
-      const outcome = await runTrustedVerification(
-        reader,
-        {
-          chainId: row.chainId,
-          registryAddress: row.registryAddress,
-          evidenceId: row.evidenceId,
-          payloadHash: row.payloadHash,
-          evidenceKind: row.evidenceKind,
-          sequence: row.sequence,
-          previousPayloadHash: row.previousPayloadHash,
-        },
-        options.transactionHash,
+      const outcome = await withOperatorPinnedReader(server, (operatorReader) =>
+        runTrustedVerification(
+          operatorReader,
+          {
+            chainId: row.chainId,
+            registryAddress: row.registryAddress,
+            evidenceId: row.evidenceId,
+            payloadHash: row.payloadHash,
+            evidenceKind: row.evidenceKind,
+            sequence: row.sequence,
+            previousPayloadHash: row.previousPayloadHash,
+          },
+          options.transactionHash,
+        ),
       );
-      throw new Error(
-        `no trusted verification can be minted in tests (review pass 3): ${outcome.ok ? "unexpectedly authorized" : outcome.failure}`,
-      );
+      if (!outcome.ok)
+        throw new Error(`trusted verification failed: ${outcome.failure}`);
+      return { row, trusted: outcome.result };
     },
     /** The reader result over the mock chain, for the reachable assertions. */
     acquire(transactionHash: string, registryAddress: string) {
@@ -215,4 +202,3 @@ export async function startAnchorWorld(
   };
 }
 
-export { DEFAULT_CODE as ANCHOR_RUNTIME_CODE };

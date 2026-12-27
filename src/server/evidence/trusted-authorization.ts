@@ -346,9 +346,11 @@ export type TrustedPipelineOutcome =
  * structural imitation — object literal, `Object.create`, Proxy, prototype swap, spread
  * copy or cross-realm clone — misses the map and is refused with `READER_NOT_TRUSTED`.
  *
- * A registered reader is still refused unless it is operator-scoped, and no
- * operator-scoped reader can be constructed in this codebase (review pass 3), so this
- * function currently returns `READER_NOT_TRUSTED` for every caller.
+ * A registered reader is still refused unless it is operator-scoped. Production
+ * composition creates that scope only through the no-input resolver backed by the
+ * committed deployment manifest and fixed HTTPS endpoint. Test success-path coverage
+ * uses that exact composition while a test-only transport guard redirects the fixed
+ * URL to a loopback mock; caller-supplied and test-scoped readers remain refused.
  */
 export async function runTrustedVerification(
   reader: unknown,
