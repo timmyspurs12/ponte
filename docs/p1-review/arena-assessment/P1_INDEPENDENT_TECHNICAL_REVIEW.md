@@ -1,4 +1,4 @@
-# PONTE P1 Registry — Arena AI-Assisted Technical Assessment (Revision 3)
+# PONTE P1 Registry — Arena AI-Assisted Technical Assessment (Revision 3.1)
 
 > **This is an AI-assisted technical assessment. It is not an independent human audit and not approval.**
 > P1 remains `pending`. No reviewer, decision, signature or approval field has been filled.

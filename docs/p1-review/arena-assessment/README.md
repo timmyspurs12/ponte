@@ -1,4 +1,4 @@
-# PONTE P1 Registry — Arena AI-Assisted Technical Assessment (Revision 3)
+# PONTE P1 Registry — Arena AI-Assisted Technical Assessment (Revision 3.1)
 
 > **Status: AI-assisted technical assessment. This is not an independent human audit and is not approval.**
 > The P1 approval record (`contracts/ponte-registry-p1-approval.json`) remains `pending`. This folder does not change that record, the gates, the manifest, the build identity or any Solidity source.
