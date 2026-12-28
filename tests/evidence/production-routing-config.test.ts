@@ -210,15 +210,16 @@ test("production composition never accepts malformed KMS key resources", () => {
   }
 });
 
-test("the committed Registry manifest is accepted while KMS preparation remains fail-closed", () => {
+test("the committed Registry manifest is refused by the P1 approval gate while KMS preparation remains fail-closed", () => {
   withProductionRuntime();
   process.env[PRODUCTION_KMS_CRYPTO_KEY_VERSION_ENV] = KEY_VERSION_A;
   try {
+    // The manifest itself is valid. Operator configuration is still refused because the
+    // committed P1 approval record is pending (review finding M-3).
     const resolved = resolveTrustedReaderConfig();
-    assert.equal(resolved.ok, true);
-    if (!resolved.ok) throw new Error("Committed Registry configuration was rejected");
-    assert.equal(resolved.config.chainId, "421614");
-    assert.equal(resolved.config.testOnly, false);
+    assert.equal(resolved.ok, false);
+    if (resolved.ok) throw new Error("Registry configuration issued without an approval");
+    assert.equal(resolved.failure, "CONFIG_APPROVAL_PENDING");
     assert.throws(
       () => resolveProductionRoutingEvidencePreparationDependencies(),
       isProviderFailure,

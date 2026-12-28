@@ -2,7 +2,9 @@
  * Test-only bridge to the production-pinned Registry reader.
  *
  * The reader is constructed from the same committed manifest/build identity and fixed
- * HTTPS endpoint as production. This harness changes no production configuration and
+ * HTTPS endpoint as production. Production resolution also requires the committed P1
+ * approval record, which is pending, so this bridge currently fails closed with the
+ * refusal above rather than producing operator authority. This harness changes no production configuration and
  * adds no reader constructor hook: it intercepts global fetch in this test process and
  * redirects only the exact fixed HTTPS endpoint to a numeric-loopback mock server. Any
  * other requested URL is rejected before network access.
@@ -119,7 +121,9 @@ export async function withOperatorPinnedReader<T>(
   try {
     const reader = resolveEvidenceChainReader();
     if (!reader)
-      throw new Error("committed Registry manifest/build identity failed validation");
+      throw new Error(
+        "production Registry reader refused: committed configuration or the P1 registry approval gate did not pass",
+      );
     const result = await run(reader);
     if (interceptedCalls === 0)
       throw new Error("trusted-reader callback completed without an RPC observation");

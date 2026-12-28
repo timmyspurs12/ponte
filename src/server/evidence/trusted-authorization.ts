@@ -313,6 +313,195 @@ export function rebindTrustedResult(
 }
 
 // ---------------------------------------------------------------------------
+// Pure policy evaluation: no authority
+// ---------------------------------------------------------------------------
+
+/**
+ * Failures of the pure policy evaluator. A subset of the pipeline failures, plus
+ * `INPUT_MALFORMED` for synthetic input that fails validation.
+ */
+export type PolicyEvaluationFailure =
+  | "INPUT_MALFORMED"
+  | "TRANSACTION_HASH_MALFORMED"
+  | "TRANSACTION_MISMATCH"
+  | "EVALUATION_REJECTED";
+
+/**
+ * A non-authoritative policy evaluation.
+ *
+ * It carries the evaluator's proof and a derived binding so policy can be tested, and
+ * it is deliberately not a `TrustedAnchorVerification`:
+ *
+ * - it is never registered in `TRUSTED_RESULTS`, so `isTrustedAnchorVerification` is
+ *   false for it and `confirmVerifiedAnchor` refuses it with
+ *   `TRUSTED_PROVENANCE_REQUIRED`;
+ * - it has no seal, so `rebindTrustedResult` returns `null`;
+ * - `authority` is the literal `"none"`, a statement of what the value is, not a
+ *   capability. The check that matters is the registration above, which only
+ *   `runTrustedVerification` performs.
+ */
+export type PolicyEvaluation =
+  | {
+      readonly kind: "policy-evaluation";
+      readonly authority: "none";
+      readonly ok: true;
+      readonly proof: AnchorEvaluationProof;
+      readonly binding: TrustedBinding;
+    }
+  | {
+      readonly kind: "policy-evaluation";
+      readonly authority: "none";
+      readonly ok: false;
+      readonly failure: PolicyEvaluationFailure;
+      readonly evaluationFailure?: AnchorNotVerified["failure"];
+    };
+
+/**
+ * Synthetic acquisition data for policy evaluation. It carries no reader, no capability
+ * and no seal, and any caller can construct it. It is what a test uses to exercise
+ * policy against a chain-shaped observation.
+ */
+export interface SyntheticAcquisition {
+  readonly transactionHash: string;
+  readonly registryAddress: string;
+  readonly runtimeBytecodeHash: string;
+  readonly finality: FinalityEvidence;
+  readonly observation: ChainObservation;
+}
+
+const CANONICAL_ADDRESS = /^0x[0-9a-f]{40}$/;
+const CANONICAL_DECIMAL = /^[1-9][0-9]*$/;
+
+function isBytes32(value: unknown): value is string {
+  return typeof value === "string" && canonicalTransactionHash(value) !== null;
+}
+
+/**
+ * Validates synthetic input structurally before any policy runs. Returns the acquisition
+ * in canonical form, or `null`. Validation does not create authority: a valid synthetic
+ * input still yields only a non-authoritative `PolicyEvaluation`.
+ */
+function validateSyntheticAcquisition(input: unknown): Acquisition | null {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return null;
+  const candidate = input as Partial<SyntheticAcquisition>;
+  const transactionHash = canonicalTransactionHash(candidate.transactionHash);
+  if (!transactionHash) return null;
+  if (
+    typeof candidate.registryAddress !== "string" ||
+    !CANONICAL_ADDRESS.test(candidate.registryAddress) ||
+    candidate.registryAddress === `0x${"0".repeat(40)}`
+  )
+    return null;
+  if (!isBytes32(candidate.runtimeBytecodeHash)) return null;
+  const finality = candidate.finality;
+  if (
+    typeof finality !== "object" ||
+    finality === null ||
+    finality.level !== "finalized" ||
+    typeof finality.finalizedBlockNumber !== "string" ||
+    !CANONICAL_DECIMAL.test(finality.finalizedBlockNumber) ||
+    typeof finality.receiptBlockNumber !== "string" ||
+    !CANONICAL_DECIMAL.test(finality.receiptBlockNumber) ||
+    !isBytes32(finality.finalizedBlockHash) ||
+    !isBytes32(finality.receiptBlockHash)
+  )
+    return null;
+  const observation = candidate.observation;
+  if (typeof observation !== "object" || observation === null) return null;
+  return {
+    observation,
+    finality,
+    runtimeBytecodeHash: canonicalTransactionHash(candidate.runtimeBytecodeHash) as string,
+    registryAddress: candidate.registryAddress,
+    transactionHash,
+  };
+}
+
+type CoreOutcome =
+  | { readonly ok: true; readonly proof: AnchorEvaluationProof; readonly binding: TrustedBinding }
+  | {
+      readonly ok: false;
+      readonly failure: "TRANSACTION_MISMATCH" | "EVALUATION_REJECTED";
+      readonly evaluationFailure?: AnchorNotVerified["failure"];
+    };
+
+/**
+ * The policy core shared by the pure evaluator and the production pipeline.
+ *
+ * It checks that the observation names the requested transaction, runs the anchor
+ * evaluator, and derives the binding. It creates no seal and registers no result, so
+ * calling it has no authority-bearing effect. The production pipeline calls it after
+ * acquisition and issues from its output only if it succeeds.
+ */
+function evaluateAcquisition(
+  expected: ExpectedAnchorCommitment,
+  acquisition: Acquisition,
+  requested: string,
+): CoreOutcome {
+  // The reader must answer about the transaction that was requested. This is checked
+  // independently of the reader's own internal checks, because policy must not assume
+  // they exist.
+  const observedHash = canonicalTransactionHash(acquisition.observation.transactionHash);
+  if (!observedHash || observedHash !== requested)
+    return { ok: false, failure: "TRANSACTION_MISMATCH" };
+  // The receipt must name the same transaction, not merely a plausible one.
+  const receiptHash = canonicalTransactionHash(
+    acquisition.observation.receipt?.transactionHash ?? "",
+  );
+  if (!receiptHash || receiptHash !== requested)
+    return { ok: false, failure: "TRANSACTION_MISMATCH" };
+
+  const evaluated = evaluateAnchorObservation(expected, acquisition.observation);
+  if (!isAnchorEvaluationProof(evaluated)) {
+    return {
+      ok: false,
+      failure: "EVALUATION_REJECTED",
+      evaluationFailure: (evaluated as AnchorNotVerified).failure,
+    };
+  }
+
+  const binding = bindProofToAcquisition(evaluated, acquisition);
+  if (!binding) return { ok: false, failure: "EVALUATION_REJECTED" };
+  return { ok: true, proof: evaluated, binding };
+}
+
+/**
+ * Pure policy evaluation over validated synthetic acquisition data.
+ *
+ * This function takes no reader and reads no capability. It returns a
+ * `PolicyEvaluation`, which is never a `TrustedAnchorVerification`, so it cannot
+ * authorize a confirmation whatever its contents. It has no code path that creates a
+ * seal or registers a result. The module-private issuers are reachable only from
+ * `runTrustedVerification`.
+ */
+export function evaluateAnchorPolicy(
+  expected: ExpectedAnchorCommitment,
+  input: SyntheticAcquisition,
+): PolicyEvaluation {
+  const acquisition = validateSyntheticAcquisition(input);
+  if (!acquisition) return deepFreeze({ kind: "policy-evaluation", authority: "none", ok: false, failure: "INPUT_MALFORMED" });
+  const outcome = evaluateAcquisition(expected, acquisition, acquisition.transactionHash);
+  if (!outcome.ok) {
+    return deepFreeze({
+      kind: "policy-evaluation",
+      authority: "none",
+      ok: false,
+      failure: outcome.failure,
+      ...(outcome.evaluationFailure
+        ? { evaluationFailure: outcome.evaluationFailure }
+        : {}),
+    });
+  }
+  return deepFreeze({
+    kind: "policy-evaluation",
+    authority: "none",
+    ok: true,
+    proof: outcome.proof,
+    binding: outcome.binding,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // The pipeline: the only exported issuance entry point
 // ---------------------------------------------------------------------------
 
@@ -339,18 +528,20 @@ export type TrustedPipelineOutcome =
  * Acquires, evaluates, binds and issues.
  *
  * `reader` must be a `TrustedEvidenceChainReader` that this codebase constructed from a
- * branded configuration. The check is **not** a private-field access and not an
- * `instanceof`: it is a capability lookup inside `trusted-reader.ts`, where a
- * module-private `WeakMap` is keyed by the instance. This function never reads a
- * property from `reader` and never receives an authority-bearing object back, so a
- * structural imitation — object literal, `Object.create`, Proxy, prototype swap, spread
- * copy or cross-realm clone — misses the map and is refused with `READER_NOT_TRUSTED`.
+ * branded configuration, and that configuration must have passed the P1 approval gate.
+ * The check is **not** a private-field access and not an `instanceof`: it is a
+ * capability lookup inside `trusted-reader.ts`, where a module-private `WeakMap` is
+ * keyed by the instance. This function never reads a property from `reader` and never
+ * receives an authority-bearing object back, so a structural imitation (object literal,
+ * `Object.create`, Proxy, prototype swap, spread copy or cross-realm clone) misses the
+ * map and is refused with `READER_NOT_TRUSTED`.
  *
- * A registered reader is still refused unless it is operator-scoped. Production
- * composition creates that scope only through the no-input resolver backed by the
- * committed deployment manifest and fixed HTTPS endpoint. Test success-path coverage
- * uses that exact composition while a test-only transport guard redirects the fixed
- * URL to a loopback mock; caller-supplied and test-scoped readers remain refused.
+ * A registered reader is still refused unless it is operator-scoped, and operator scope
+ * is only created by `resolveTrustedReaderConfig()`, which now requires an approved and
+ * authenticated P1 record. While that record is pending no operator-scoped reader can
+ * exist, so this function refuses every reader in production. The success path is not
+ * exercised by any test that runs in this repository: its positive coverage moved to
+ * the pure policy evaluator, as documented in the architecture notes.
  */
 export async function runTrustedVerification(
   reader: unknown,
@@ -359,17 +550,8 @@ export async function runTrustedVerification(
 ): Promise<TrustedPipelineOutcome> {
   // ---- Gate 0: the reader must be one this codebase constructed ----
   //
-  // `reader` is deliberately typed `unknown`, and no property of it is read here.
-  // The security mechanism is a capability lookup inside `trusted-reader.ts`: a
-  // module-private `WeakMap` keyed by the instance. Review pass 2 showed that a plain
-  // object with a plausible shape could drive the whole pipeline, and review pass 3
-  // showed that *returning* the registry entry let a caller mutate its authority. The
-  // entry is now never returned. `acquireForVerification` performs the lookup, checks
-  // scope against the private record, invokes the closure, and hands back a result.
-  //
-  // Nothing here inspects a caller-supplied field or private brand: an imitation —
-  // object literal, `Object.create`, Proxy, prototype swap or spread copy — misses the
-  // map entirely.
+  // `reader` is deliberately typed `unknown`, and no property of it is read here. The
+  // security mechanism is the capability lookup inside `acquireForVerification`.
   const requested = canonicalTransactionHash(transactionHash);
   if (!requested) return { ok: false, failure: "TRANSACTION_HASH_MALFORMED" };
 
@@ -389,21 +571,8 @@ export async function runTrustedVerification(
   // test-scoped reader; the distinction is deliberately not exposed to the caller.
   if (!acquired.ok) return { ok: false, failure: acquired.failure as TrustedReaderFailure };
 
-  // The reader must answer about the transaction that was requested. This is checked
-  // independently of the reader's own internal checks, because the pipeline must not
-  // assume they exist.
-  const observedHash = canonicalTransactionHash(acquired.observation.transactionHash);
-  if (!observedHash || observedHash !== requested)
-    return { ok: false, failure: "TRANSACTION_MISMATCH" };
-  // The receipt must name the same transaction, not merely a plausible one.
-  const receiptHash = canonicalTransactionHash(
-    acquired.observation.receipt?.transactionHash ?? "",
-  );
-  if (!receiptHash || receiptHash !== requested)
-    return { ok: false, failure: "TRANSACTION_MISMATCH" };
-
-  // The seal's registry address is the pinned one the reader used, never a value
-  // taken from the observation it just returned.
+  // The seal's registry address is the pinned one the reader used, never a value taken
+  // from the observation it just returned.
   const acquisition: Acquisition = {
     observation: acquired.observation,
     finality: acquired.finality,
@@ -412,18 +581,18 @@ export async function runTrustedVerification(
     transactionHash: requested,
   };
 
-  const evaluated = evaluateAnchorObservation(expected, acquisition.observation);
-  if (!isAnchorEvaluationProof(evaluated)) {
+  const outcome = evaluateAcquisition(expected, acquisition, requested);
+  if (!outcome.ok) {
     return {
       ok: false,
-      failure: "EVALUATION_REJECTED",
-      evaluationFailure: (evaluated as AnchorNotVerified).failure,
+      failure: outcome.failure,
+      ...(outcome.evaluationFailure
+        ? { evaluationFailure: outcome.evaluationFailure }
+        : {}),
     };
   }
 
-  const binding = bindProofToAcquisition(evaluated, acquisition);
-  if (!binding) return { ok: false, failure: "EVALUATION_REJECTED" };
-
-  const seal = issueSeal(acquisition, binding);
-  return { ok: true, result: issueTrustedVerification(evaluated, seal) };
+  // Issuance happens here and only here, after a complete acquisition and evaluation.
+  const seal = issueSeal(acquisition, outcome.binding);
+  return { ok: true, result: issueTrustedVerification(outcome.proof, seal) };
 }

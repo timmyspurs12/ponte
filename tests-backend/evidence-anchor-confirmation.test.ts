@@ -32,7 +32,10 @@ import type {
   EvidenceChainReader,
 } from "../src/server/evidence/anchor-verification";
 import { isTrustedAnchorVerification } from "../src/server/evidence/trusted-authorization";
+import { resolveTrustedReaderConfig } from "../src/server/evidence/trusted-reader-config";
+import { resolveEvidenceChainReader } from "../src/server/evidence/chain-reader-runtime";
 import {
+  P1_APPROVAL_SKIP,
   startAnchorWorld,
   type AnchorWorld,
 } from "./helpers/trusted-verification";
@@ -481,7 +484,7 @@ test("a genuine evaluation proof alone cannot confirm, because provenance is une
   assert.equal((await stateOf(seeded.outboxId)).submission_state, "submitted");
 });
 
-test("a trusted verification produced by the real pipeline does confirm", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
+test("a trusted verification produced by the real pipeline does confirm", { skip: CONFIRMATION_SETUP_UNAVAILABLE || P1_APPROVAL_SKIP }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -508,7 +511,7 @@ test("a trusted verification produced by the real pipeline does confirm", { skip
   }
 });
 
-test("the confirmation boundary rejects a result whose binding was altered", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
+test("the confirmation boundary rejects a result whose binding was altered", { skip: CONFIRMATION_SETUP_UNAVAILABLE || P1_APPROVAL_SKIP }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -541,7 +544,7 @@ test("the confirmation boundary rejects a result whose binding was altered", { s
   }
 });
 
-test("a trusted verification with a forged seal is refused", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
+test("a trusted verification with a forged seal is refused", { skip: CONFIRMATION_SETUP_UNAVAILABLE || P1_APPROVAL_SKIP }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -586,7 +589,7 @@ test("a trusted verification with a forged seal is refused", { skip: CONFIRMATIO
 // Existing invariants, now exercised through the trusted path
 // ---------------------------------------------------------------------------
 
-test("a pending outbox row cannot be confirmed even with a trusted result", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
+test("a pending outbox row cannot be confirmed even with a trusted result", { skip: CONFIRMATION_SETUP_UNAVAILABLE || P1_APPROVAL_SKIP }, async () => {
   const seeded = await seedOutbox();
   const world = await worldFor(seeded);
   try {
@@ -609,7 +612,7 @@ test("a pending outbox row cannot be confirmed even with a trusted result", { sk
   }
 });
 
-test("confirming a submitted row writes the full metadata exactly once", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
+test("confirming a submitted row writes the full metadata exactly once", { skip: CONFIRMATION_SETUP_UNAVAILABLE || P1_APPROVAL_SKIP }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -802,7 +805,7 @@ test("a proof's facts are frozen and a hand-built look-alike confirms nothing", 
   assert.equal((await stateOf(seeded.outboxId)).submission_state, "submitted");
 });
 
-test("the confirmation store commits independently of the application's read transaction", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
+test("the confirmation store commits independently of the application's read transaction", { skip: CONFIRMATION_SETUP_UNAVAILABLE || P1_APPROVAL_SKIP }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -895,7 +898,7 @@ test("a forged verified object cannot confirm a submitted row", async () => {
   assert.equal(state.confirmed_at, null);
 });
 
-test("a trusted result for a different evidence record cannot confirm this row", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
+test("a trusted result for a different evidence record cannot confirm this row", { skip: CONFIRMATION_SETUP_UNAVAILABLE || P1_APPROVAL_SKIP }, async () => {
   const target = await seedOutbox();
   const other = await seedOutbox();
   await markSubmitted(target.outboxId);
@@ -931,7 +934,7 @@ test("a trusted result for a different evidence record cannot confirm this row",
   }
 });
 
-test("commitment gates run in memory; the confirm function re-reads the persisted binding", { skip: CONFIRMATION_SETUP_UNAVAILABLE }, async () => {
+test("commitment gates run in memory; the confirm function re-reads the persisted binding", { skip: CONFIRMATION_SETUP_UNAVAILABLE || P1_APPROVAL_SKIP }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -1058,7 +1061,7 @@ test("a reader returning a different valid transaction cannot verify the request
   assert.equal((await stateOf(seeded.outboxId)).submission_state, "submitted");
 });
 
-test("a trusted verification for a non-finalized receipt cannot be produced", async () => {
+test("a trusted verification for a non-finalized receipt cannot be produced", { skip: P1_APPROVAL_SKIP }, async () => {
   const seeded = await seedOutbox();
   await markSubmitted(seeded.outboxId);
   const world = await worldFor(seeded);
@@ -1105,3 +1108,22 @@ test("a trusted verification for a non-finalized receipt cannot be produced", as
     await world.close();
   }
 });
+
+/**
+ * Explicit record of the P1 deferral. While the committed approval is pending, every
+ * production success-path case above is skipped by `P1_APPROVAL_SKIP`, and this case
+ * replaces them with a positive assertion that the production authority is refused.
+ * It is not a skip of the refusal itself. When an authenticated approval is committed,
+ * `P1_APPROVAL_SKIP` becomes `false`, this case is skipped, and the success-path cases
+ * run through the unchanged production composition.
+ */
+test(
+  "while the P1 approval is pending, production trusted authority is refused (success-path cases deferred)",
+  { skip: P1_APPROVAL_SKIP === false ? "gate open: the success-path cases run instead" : false },
+  () => {
+    const config = resolveTrustedReaderConfig();
+    assert.equal(config.ok, false);
+    assert.equal(config.ok === false && config.failure, "CONFIG_APPROVAL_PENDING");
+    assert.equal(resolveEvidenceChainReader(), null);
+  },
+);

@@ -344,6 +344,14 @@ confirmation boundary's `TRUSTED_PROVENANCE_REQUIRED` path.
 
 ### Authorization success-path coverage boundary
 
+> **Dated update, post-M-3 remediation.** The "skip inventory" below describes the state
+> before the P1 approval gate. The evidence suite no longer skips the authorization tests:
+> they run through the pure evaluator (see section 4a). The backend confirmation
+> success-path tests are skipped conditionally on the gate (`P1_APPROVAL_SKIP`), with the
+> reason taken from `resolveTrustedReaderConfig()`. The coverage table below still
+> describes the production success paths, which **remain unexecuted** while the gate
+> refuses.
+
 The tests above are skipped, so an explicit statement of what is and is not covered is
 required. **No executed test in this repository reaches any of the following success
 paths:**
@@ -454,6 +462,233 @@ source-verification gaps: they were invisible until a test asserted the canonica
 validator's behaviour alongside the runtime one.
 
 ---
+
+## 4a. P1 registry approval gate and the acquisition/policy split
+
+> **Status at commit `3ee4da9` (historical, before this change).** The committed deployment
+> manifest and build identity were sufficient to produce an operator-scoped reader
+> configuration. No independent review record was part of the configuration path. The
+> independent P1 review recorded this as finding **M-3** (latent: no confirmation pass
+> was enabled).
+>
+> **Status after the M-3 remediation (this section).** Operator configuration is
+> additionally conditional on a committed approval record. While that record is pending,
+> which it is in this repository, production resolution refuses and no operator-scoped
+> reader can exist. The P1 review itself is not recorded as approved anywhere in this
+> repository.
+
+### The boundary, in order
+
+1. `resolveTrustedReaderConfig()` validates the committed manifest and build identity
+   against the fixed endpoint, exactly as before.
+2. It then calls `committedRegistryApprovalGate()` (`src/server/evidence/registry-approval.ts`).
+   Any result other than success returns a refusal, and no branded configuration is
+   created.
+3. Only a branded configuration reaches `new TrustedEvidenceChainReader(config)`, which
+   is the only construction path for a reader that `acquireForVerification` will accept.
+
+The gate is code on the issuance path. It is not a comment, an environment variable, a
+CLI argument, a test flag or a request field, and no such input is read by it. There is
+no test-only operator issuer. `__issueTestConfigForHarness` still mints only test-scoped
+configurations, which `acquireForVerification` refuses.
+
+### Acquisition, evaluation and issuance are separate
+
+`trusted-authorization.ts` is organised in three layers:
+
+| Layer | Function | Authority |
+| ----- | -------- | --------- |
+| Acquisition | `acquireForVerification()` (in `trusted-reader.ts`) | Production only. Refuses test-scoped and unregistered readers. |
+| Evaluation | `evaluateAcquisition()` (private core), exposed to tests and policy as `evaluateAnchorPolicy()` | **None.** Pure. Returns a non-authoritative value. |
+| Issuance | `issueSeal()` and `issueTrustedVerification()` | Private. Reachable only from `runTrustedVerification()` after a complete acquisition and a successful evaluation. |
+
+`evaluateAnchorPolicy(expected, input)` takes validated synthetic acquisition data
+(canonical transaction hash, canonical Registry address, non-zero runtime hash, finalized
+finality evidence, and an observation). It returns a `PolicyEvaluation` with
+`authority: "none"`. That value:
+
+- is never registered in the module-private `TRUSTED_RESULTS` set, so
+  `isTrustedAnchorVerification()` is `false` for it and for every copy of it;
+- has no seal, so `rebindTrustedResult()` returns `null`;
+- is refused by `confirmVerifiedAnchor()` with `TRUSTED_PROVENANCE_REQUIRED` before the
+  confirmation store is touched.
+
+The export surface of the authorization module is pinned by a test to exactly
+`evaluateAnchorPolicy`, `isTrustedAnchorVerification`, `isTrustedObservedAnchor`,
+`rebindTrustedResult` and `runTrustedVerification`. No issuer, seal constructor or
+registration function is exported.
+
+### The approval record
+
+The committed record is `contracts/ponte-registry-p1-approval.json`. Its fields are:
+
+| Field | Meaning |
+| ----- | ------- |
+| `recordVersion` | Must be `1`. |
+| `reviewedCommit` | The exact reviewed repository commit, 40 lowercase hex. For this record, `3ee4da962517f7c6b5f6d8da68bf23fd25317bff`. |
+| `fingerprints.algorithm` | `sha256`. |
+| `fingerprints.canonicalization` | `sorted-keys-json-v1`: object keys sorted recursively, no insignificant whitespace, UTF-8. |
+| `fingerprints.deploymentManifest` | SHA-256 of the canonical JSON of `contracts/ponte-registry-deployment-manifest.json`. |
+| `fingerprints.buildIdentity` | SHA-256 of the canonical JSON of `contracts/ponte-registry-build-identity.json`. |
+| `review.decision` | `pending`, `rejected` or `approved`. |
+| `review.reviewer` | `null` while pending. Otherwise `displayName`, `organisation` and `independenceDeclaration`. **Self-asserted, validated for shape only.** |
+| `review.decidedAt` | UTC timestamp `YYYY-MM-DDTHH:MM:SSZ`. `null` while pending. |
+| `review.approvalReference` | HTTPS link to the human sign-off record, without credentials. **Self-asserted, validated for shape only.** |
+| `review.authentication` | `null`, or `{ method, keyId, signature }`. The only field that could carry authentication. |
+
+Validation is strict. Extra or missing keys are malformed, whatever the decision. A
+pending record must have `null` for every field after `decision`.
+
+The canonical-JSON fingerprint is used because the JSON artefacts are imported as objects
+at build time, so their original bytes are not available at runtime. The rule is named in
+the record so it can be checked independently.
+
+### Evaluation order and refusals
+
+`evaluateRegistryApproval()` returns the first refusal that applies:
+
+1. `CONFIG_APPROVAL_MISSING`: no record.
+2. `CONFIG_APPROVAL_MALFORMED`: the record does not match the documented shape.
+3. `CONFIG_APPROVAL_FINGERPRINT_MISMATCH`: a fingerprint differs from the artefact it names.
+   This is checked before the decision, so a stale approval cannot be read.
+4. `CONFIG_APPROVAL_PENDING`: the decision is `pending`.
+5. `CONFIG_APPROVAL_REJECTED`: the decision is `rejected`.
+6. `CONFIG_APPROVAL_UNAUTHENTICATED`: the decision is `approved` and the approval is not
+   authenticated.
+
+### Approval trust model (required before any approval can succeed)
+
+A reviewer's name, an organisation, a declaration and a link are **not** authentication.
+Anyone who can edit the repository can write them. An approval may pass only when all of
+the following hold, and each must be established by a mechanism outside the record's own
+claims:
+
+- **Independence.** The reviewer is not the author, and the disclosure is checked by a
+  process the author cannot control.
+- **Authentication.** The approval is signed by a key whose public half is pinned
+  somewhere the approval cannot change in the same change, and the signature covers
+  `reviewedCommit`, both fingerprints and the decision. The verifier is part of the
+  codebase and has its own tests.
+- **Binding.** The signed payload names the exact reviewed commit and the artefact
+  fingerprints. The fingerprint check above already enforces the artefact binding at
+  runtime.
+- **Write path.** Changing the approval must require the same independent approval that
+  it records, through branch protection and review rules that the author cannot bypass.
+
+**Current state.** `SUPPORTED_AUTHENTICATION_METHODS` is empty. The validator therefore
+refuses every `approved` record with `CONFIG_APPROVAL_UNAUTHENTICATED`, and a test pins
+that list. This is a permanent refusal for this implementation, not a placeholder.
+Adding a method requires a verifier, tests and an update to this section. It is not a
+configuration change.
+
+### Coverage that moved, and coverage that cannot be preserved
+
+The eleven tests in `tests/evidence/trusted-authorization.test.ts` previously obtained a
+genuine authorization result from the production reader. The gate removes that route. The
+tests were kept, and each assertion was rewritten to run through `evaluateAnchorPolicy()`
+over synthetic observations, or through the gate. The following was **not** preserved,
+because it needs a genuine `TrustedAnchorVerification`, which cannot be produced without
+production authority:
+
+| Former assertion | Current treatment |
+| ---------------- | ----------------- |
+| Spread and structured-clone copies of a genuine result are not genuine | Preserved for policy results and copies. |
+| Splicing a foreign proof into a genuine result is refused | Preserved as a refusal of a spliced policy result, and the foreign-observation mismatch is refused by policy directly. |
+| Swapping one genuine seal for another is refused | **Not preserved.** Seals exist only in production. Replaced by a cross-binding check on two policy bindings. |
+| A genuine result's nested observation is frozen after issuance | **Not preserved for seals.** The policy result and binding are frozen and do not alias input, which is tested. |
+| `rebindTrustedResult()` re-derives a genuine binding | **Not preserved for genuine results.** Replaced by a check that policy results are refused. |
+| End-to-end production success | **Not preserved.** Replaced by end-to-end policy success with `authority: "none"`. |
+| Production refusal of a different-registry observation and an evidence-ID event mismatch | Preserved through the policy evaluator, with the evaluator's reason. |
+
+The backend confirmation success-path tests (`tests-backend/evidence-anchor-confirmation.test.ts`)
+also need a genuine result. They are now conditional on the gate through
+`P1_APPROVAL_SKIP` in `tests-backend/helpers/trusted-verification.ts`. The skip reason is
+derived from `resolveTrustedReaderConfig()`, not hard-coded. When an authenticated
+approval is committed they run again, unchanged, through the production composition.
+The non-finalized production test in `tests-backend/evidence-anchor-confirmation.test.ts`
+is conditional in the same way. Finality ordering is still exercised at the reader level
+through test readers in `tests/evidence/trusted-reader.test.ts` and
+`tests/evidence/trusted-pipeline.test.ts`.
+
+### Database coverage, measured against a disposable PostgreSQL
+
+The confirmation SQL boundary (`ponte_anchor_confirm`, migration 018) is exercised by
+`tests-backend/anchor-confirmation-boundary.test.ts` through the genuine
+`ponte_anchor_confirmer` login. That suite includes a persistence success case: a
+correct `submitted` row becomes `confirmed` with full metadata, cleared failure metadata,
+and untouched artifact and evidence columns. Its inputs are supplied by the test. The
+database cannot verify chain facts, so this case proves the **write boundary only**. It
+does not prove that the facts came from a verified chain observation, and it is not
+production confirmation authority.
+
+The nine production-pipeline cases in `tests-backend/evidence-anchor-confirmation.test.ts`
+(eight success paths and the non-finalized case) need a genuine `TrustedAnchorVerification`.
+They are skipped by `P1_APPROVAL_SKIP` while the approval is pending. Against a
+disposable PostgreSQL provisioned exactly as CI provisions it, they **passed at
+`3ee4da9`** (831 pass, 0 fail, 2 skip) and are skipped on this branch (823 pass, 0 fail,
+11 skipped leaf tests of 834; the companion case described below passes). Two further suite-level
+skips are environmental and unrelated to P1. A companion case, "while the P1 approval is pending, production trusted authority
+is refused", runs in their place and asserts `CONFIG_APPROVAL_PENDING` and a null operator
+reader. The production success path is therefore **not covered end to end** until an
+authenticated approval is committed. This is a stated limitation, not a passing result.
+
+## 4b. Approval authentication design (proposed; not implemented)
+
+This section is design only. No verifier exists, `SUPPORTED_AUTHENTICATION_METHODS`
+remains empty, and the committed record remains `pending`. Nothing in this section opens a
+path to production authority.
+
+**Statement.** The reviewer signs a canonical JSON statement (the same sorted-key
+canonicalization as the fingerprints) containing: `purpose`
+(`ponte-registry-reader-authority`), `chainId` (421614), the registry address and runtime
+hash, `reviewedCommit` (40 hex), `deploymentManifestSha256`, `buildIdentitySha256`,
+`decision`, `reviewerKeyId`, `issuedAt`, `expiresAt` (at most 30 days later) and a unique
+`approvalId`. Unknown fields are refused.
+
+**Signature.** Ed25519, detached, over `"PONTE-P1-APPROVAL-V1\n" || SHA-256(canonical statement)`,
+verified with `node:crypto` and no new dependency. The algorithm is fixed by the method
+name `ed25519-detached-v1`. It is never read from the record, which prevents algorithm
+confusion.
+
+**Trust anchor.** A committed key registry, `contracts/ponte-reviewer-keys.json`, holds public
+keys only: `keyId`, `algorithm`, `publicKey`, `reviewer`, `validFrom`, `validUntil`, `status`
+(`active` or `revoked`) and `revokedAt`. The registry's SHA-256 is pinned in a code constant
+that a separate code owner must review. Reviewer private keys are held offline, on a
+hardware token, and never in the repository, CI or the sandbox.
+
+**Rotation and revocation.** A new key is added with a `validFrom` date, and old keys
+remain for audit with `validUntil`. A key id is never reused. A revoked key refuses every
+approval with `issuedAt >= revokedAt`. A missing or unparseable `revokedAt` refuses.
+
+**Replay and scope.** The signature covers both fingerprints, so an approval cannot be
+moved to a different manifest or build identity. Reuse across commits with identical
+artifacts is intended. Expiry bounds reuse in time. CI keeps an append-only log of
+`approvalId` values and fails if an id is reused with different content. The runtime gate
+cannot read that log, so this check lives in CI.
+
+**Commit binding.** The runtime gate binds artifact hashes and never reads git. CI verifies
+that `reviewedCommit` contains artifacts whose hashes match the record, and that
+`reviewedCommit` is an ancestor of the commit that introduced the approval.
+
+**Fail-closed refusals.** Each of these produces a distinct code: unknown method, unknown
+key, algorithm mismatch, invalid signature, key revoked, key not yet valid or expired, time
+outside `[issuedAt, expiresAt)`, clock unavailable, registry hash mismatch, unexpected
+fields, and any verifier exception.
+
+**Self-asserted fields.** Reviewer name, organisation, independence declaration and
+approval link are display data only. They are never used for authorization.
+
+**Limitations of this design.** A repository administrator who can merge code can change the
+gate itself. The design moves that control behind a separately reviewed constant and a
+separate signing key, but it does not remove the need for branch protection and code
+ownership. GitHub review records are not cryptographic evidence, so they are corroboration
+at most.
+
+**Preconditions before any implementation.** An offline key ceremony. Branch protection
+and code owners configured. Independent completion of the NOT VERIFIED items: explorer source
+verification, block-timestamp check, and live RPC re-verification. Tests for each refusal
+above, including a forged signature, a wrong key, a revoked key, an expired key, a replayed
+approval with altered artifacts, a registry hash mismatch, and unknown fields.
 
 ## 5. Finality
 
@@ -587,6 +822,14 @@ released on every path.
 
 ## 8. Trusted-reader construction and operational activation
 
+> **Dated update, post-M-3 remediation.** The statements below that say
+> `resolveEvidenceChainReader()` can construct the production reader describe the state
+> before the P1 approval gate. With the committed approval record pending, that function
+> returns `null`, `resolveTrustedReaderConfig()` returns `CONFIG_APPROVAL_PENDING`, and no
+> production reader exists. See section 4a. Item 4 below is also superseded: the
+> authorization tests run through the pure evaluator, and the backend success-path tests
+> are conditional on the gate.
+
 The original phase baseline had no Registry deployment manifest. That blocker
 has changed: the committed Arbitrum Sepolia manifest and build identity are now
 loaded and validated by `resolveTrustedReaderConfig()`. The resolver takes no
@@ -612,6 +855,9 @@ That construction capability is not operational activation:
 4. **Trusted-authorization success-path tests remain skipped.** The committed
    manifest does not itself grant test authority; independent review and a
    safe, genuinely operator-pinned success-path test setup remain required.
+   *(Superseded by the M-3 remediation, see section 4a: the evidence-suite
+   authorization tests now run through the pure evaluator, and the backend
+   success-path tests are conditional on the approval gate.)*
 
 There is no environment variable, feature flag, CLI argument or test hook that
 can override the committed configuration or open the PR-E3 gate. Test-scoped

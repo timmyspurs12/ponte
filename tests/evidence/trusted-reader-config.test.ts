@@ -15,7 +15,6 @@ import {
   resolveTrustedEvidenceReader,
 } from "../../src/server/evidence/chain-reader-runtime";
 import { TrustedEvidenceChainReader } from "../../src/server/evidence/trusted-reader";
-import { isTrustedAnchorVerification } from "../../src/server/evidence/trusted-authorization";
 import { hex32, keccakOf } from "./helpers/mock-rpc-server";
 
 /**
@@ -88,48 +87,54 @@ function input(overrides: Record<string, unknown> = {}) {
   };
 }
 
-// ------------------------------------------ production uses committed records
+// ------------------------------------ production is refused while P1 is pending
 
-test("the production reader uses committed deployment records and takes no input", () => {
+test("the production reader refuses while the committed approval is pending", () => {
+  // Review finding M-3: the committed deployment manifest is valid, but operator
+  // authority also requires an approved, authenticated independent review. The committed
+  // record is pending, so production resolution refuses and no reader exists.
   const resolved = resolveTrustedReaderConfig();
-  assert.equal(resolved.ok, true);
-  if (!resolved.ok) throw new Error("Committed Registry configuration was rejected");
-  assert.equal(resolved.config.chainId, "421614");
-  assert.equal(resolved.config.testOnly, false);
-  assert.ok(resolveEvidenceChainReader() instanceof TrustedEvidenceChainReader);
-  assert.ok(resolveTrustedEvidenceReader() instanceof TrustedEvidenceChainReader);
+  assert.equal(resolved.ok, false);
+  if (resolved.ok) throw new Error("Production reader was issued without an approval");
+  assert.equal(resolved.failure, "CONFIG_APPROVAL_PENDING");
+  assert.equal(resolveEvidenceChainReader(), null);
+  assert.equal(resolveTrustedEvidenceReader(), null);
   assert.equal(resolveTrustedReaderConfig.length, 0);
+  assert.match(evidenceChainReaderUnavailableReason(), /approval gate|configuration validation/);
   assert.match(evidenceChainReaderUnavailableReason(), /anchoring is not verified/);
 });
 
-test("environment variables cannot override the committed reader configuration", () => {
+test("environment variables cannot override the production refusal", () => {
   // Scope the assertion to the *trusted reader's* namespace. `.env.local` legitimately
   // sets `PONTE_LOCAL_EVIDENCE_TEST_*` for the unrelated local routing provider, which
   // must not be mistaken for a trusted-reader switch. Neither
   // `trusted-reader-config.ts` nor `trusted-reader.ts` reads `process.env` at all; this
   // test pins that no reader-specific variable exists to be read.
   const before = Object.keys(process.env).filter((k) =>
-    /PONTE.*(TRUSTED_READER|READER_CONFIG|EVIDENCE_RPC|REGISTRY_MANIFEST|DEPLOYMENT_MANIFEST)/i.test(
+    /PONTE.*(TRUSTED_READER|READER_CONFIG|EVIDENCE_RPC|REGISTRY_MANIFEST|DEPLOYMENT_MANIFEST|APPROVAL)/i.test(
       k,
     ),
   );
   assert.deepEqual(before, [], "no trusted-reader env var exists");
   const baseline = resolveTrustedReaderConfig();
-  assert.equal(baseline.ok, true);
-  if (!baseline.ok) throw new Error("Committed Registry configuration was rejected");
+  assert.equal(baseline.ok, false);
+  if (baseline.ok) throw new Error("Production reader was issued without an approval");
   process.env.PONTE_RPC_URL = "https://evil.example";
   process.env.PONTE_REGISTRY_MANIFEST = "/tmp/m.json";
+  process.env.PONTE_REGISTRY_APPROVAL = "approved";
+  process.env.PONTE_P1_APPROVAL_OVERRIDE = "1";
   try {
     const after = resolveTrustedReaderConfig();
-    assert.equal(after.ok, true);
-    if (!after.ok) throw new Error("Environment variables changed reader configuration");
-    assert.equal(after.config.rpcUrl, baseline.config.rpcUrl);
-    assert.equal(after.config.registryAddress, baseline.config.registryAddress);
-    assert.ok(resolveEvidenceChainReader() instanceof TrustedEvidenceChainReader);
-    assert.ok(resolveTrustedEvidenceReader() instanceof TrustedEvidenceChainReader);
+    assert.equal(after.ok, false);
+    if (after.ok) throw new Error("Environment variables issued a reader");
+    assert.equal(after.failure, baseline.failure);
+    assert.equal(resolveEvidenceChainReader(), null);
+    assert.equal(resolveTrustedEvidenceReader(), null);
   } finally {
     delete process.env.PONTE_RPC_URL;
     delete process.env.PONTE_REGISTRY_MANIFEST;
+    delete process.env.PONTE_REGISTRY_APPROVAL;
+    delete process.env.PONTE_P1_APPROVAL_OVERRIDE;
   }
 });
 

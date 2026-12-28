@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
+import { test } from "node:test";
 import { getAddress, toBeHex, zeroPadValue } from "ethers";
 import {
   EVIDENCE_ANCHORED_TOPIC,
@@ -9,40 +9,36 @@ import {
   type ExpectedAnchorCommitment,
 } from "../../src/server/evidence/anchor-verification";
 import {
+  evaluateAnchorPolicy,
   isTrustedAnchorVerification,
   isTrustedObservedAnchor,
   rebindTrustedResult,
   runTrustedVerification,
+  type PolicyEvaluation,
+  type SyntheticAcquisition,
 } from "../../src/server/evidence/trusted-authorization";
-import {
-  REGISTRY_FIXTURE,
-  loadRegistryRuntimeCode,
-  withOperatorPinnedReader,
-} from "./helpers/operator-reader-harness";
-import {
-  hex32,
-  keccakOf,
-  quantity,
-  startMockRpcServer,
-  type MockRpcServer,
-  type RpcCall,
-} from "./helpers/mock-rpc-server";
+import { REGISTRY_FIXTURE } from "./helpers/operator-reader-harness";
+import { hex32 } from "./helpers/mock-rpc-server";
+import { resolveTrustedEvidenceReader } from "../../src/server/evidence/chain-reader-runtime";
+import { createTestReader } from "./helpers/test-reader-factory";
 
 /**
- * Adversarial tests for the trusted-authorization boundary (review pass 1).
+ * Trusted-authorization policy tests (remediation of review finding M-3, Option A).
  *
- * These attack the **runtime** export table and the issued objects, not the TypeScript
- * types. Every test here would have passed incorrectly against the previous revision,
- * where `sealTrustedObservation` and `createTrustedAnchorVerification` were exported
- * and did not cross-check proof and seal.
+ * Before this revision the eleven tests in this file obtained a genuine authorization
+ * result through the production reader. The P1 approval gate now refuses that reader,
+ * so the positive-path checks run through `evaluateAnchorPolicy`, the pure evaluator,
+ * over synthetic chain-shaped observations. Those results are non-authoritative and the
+ * tests assert that. Assertions that need a genuine `TrustedAnchorVerification` are
+ * documented in `docs/PHASE2C2A_TRUSTED_ARBITRUM_READER.md` and are not reproduced here
+ * with any test-only authority.
  */
 
 const CHAIN_ID = Number(REGISTRY_FIXTURE.chainId);
 const REGISTRY = REGISTRY_FIXTURE.registryAddress;
 const ADMIN = REGISTRY_FIXTURE.administrator;
 const ATTESTOR = REGISTRY_FIXTURE.initialAttestor;
-const RUNTIME_CODE = loadRegistryRuntimeCode();
-const RUNTIME_HASH = keccakOf(RUNTIME_CODE);
+const RUNTIME_HASH = REGISTRY_FIXTURE.runtimeBytecodeHash;
 const TX_HASH = hex32("adv-transaction");
 const OTHER_TX = hex32("adv-other-transaction");
 const BLOCK_HASH = hex32("adv-block");
@@ -74,65 +70,50 @@ function anchorLog(overrides: { evidenceId?: string; attestor?: string } = {}) {
   };
 }
 
-function world(
-  overrides: Partial<Record<string, unknown>> = {},
-  logOverrides: { evidenceId?: string } = {},
-) {
+/** A chain-shaped observation for `transactionHash`, with an optional log override. */
+function observationFor(
+  transactionHash: string,
+  logOverrides: { evidenceId?: string; attestor?: string } = {},
+  receiptTo: string = REGISTRY,
+): ChainObservation {
   return {
-    eth_chainId: quantity(CHAIN_ID),
-    eth_getCode: RUNTIME_CODE,
-    eth_call: `0x${zeroPadValue(getAddress(ADMIN), 32).slice(2)}`,
-    eth_getTransactionByHash: { hash: TX_HASH, from: ATTESTOR, to: REGISTRY },
-    eth_getTransactionReceipt: {
-      transactionHash: TX_HASH,
-      status: "0x1",
+    chainId: String(CHAIN_ID),
+    transactionHash,
+    transactionFrom: ATTESTOR,
+    transactionTo: REGISTRY,
+    receipt: {
+      transactionHash,
+      status: "success",
       from: ATTESTOR,
-      to: REGISTRY,
-      blockNumber: quantity(RECEIPT_BLOCK),
+      to: receiptTo,
+      blockNumber: String(RECEIPT_BLOCK),
       blockHash: BLOCK_HASH,
       logs: [anchorLog(logOverrides)],
     },
-    eth_getBlockByNumber: (call: RpcCall) =>
-      call.params[0] === "finalized"
-        ? { number: quantity(RECEIPT_BLOCK + 50), hash: hex32("adv-finalized") }
-        : { number: quantity(RECEIPT_BLOCK), hash: BLOCK_HASH },
+    registryIdentity: "verified",
+  };
+}
+
+/** Validated synthetic acquisition data. Any caller can build this; it has no authority. */
+function synthetic(overrides: Partial<SyntheticAcquisition> = {}): SyntheticAcquisition {
+  return {
+    transactionHash: TX_HASH,
+    registryAddress: REGISTRY,
+    runtimeBytecodeHash: RUNTIME_HASH,
+    finality: {
+      level: "finalized",
+      finalizedBlockNumber: String(RECEIPT_BLOCK + 50),
+      finalizedBlockHash: hex32("adv-finalized"),
+      receiptBlockHash: BLOCK_HASH,
+      receiptBlockNumber: String(RECEIPT_BLOCK),
+    },
+    observation: observationFor(TX_HASH),
     ...overrides,
-  } as Record<string, unknown>;
+  };
 }
 
-let server: MockRpcServer;
-
-before(async () => {
-  server = await startMockRpcServer(() => {
-    throw new Error("not configured");
-  });
-});
-
-after(async () => {
-  await server.close();
-});
-
-
-/**
- * Configures the deterministic mock response and runs the production reader resolver.
- * Only the fixed Arbitrum Sepolia URL is redirected to the loopback mock; every other
- * URL is blocked by the test harness before network access.
- */
-function configureWorld(w: Record<string, unknown>) {
-  server.setHandler((call: RpcCall) => {
-    const entry = w[call.method];
-    if (entry === undefined) throw new Error(`method not stubbed: ${call.method}`);
-    if (typeof entry === "function") return (entry as (c: RpcCall) => unknown)(call);
-    return entry;
-  });
-  server.setRawResponder(null);
-}
-
-async function genuine(): Promise<Awaited<ReturnType<typeof runTrustedVerification>>> {
-  configureWorld(world());
-  return withOperatorPinnedReader(server, (reader) =>
-    runTrustedVerification(reader, EXPECTED, TX_HASH),
-  );
+function evaluate(overrides: Partial<SyntheticAcquisition> = {}): PolicyEvaluation {
+  return evaluateAnchorPolicy(EXPECTED, synthetic(overrides));
 }
 
 // ---------------------------------------------------------------- forgery
@@ -154,13 +135,19 @@ test("a plain object cannot pass the trusted-verification check", () => {
   assert.equal(isTrustedAnchorVerification("verified"), false);
 });
 
-test("a genuine result survives a spread copy but the copy does not", async () => {
-  const outcome = await genuine();
-  assert.equal(outcome.ok, true);
-  if (!outcome.ok) return;
-  // Branding is identity-based, so a copy of a genuine result is not genuine.
-  assert.equal(isTrustedAnchorVerification({ ...outcome.result }), false);
-  assert.equal(isTrustedAnchorVerification(structuredClone(outcome.result)), false);
+test("a policy evaluation and its copies never pass the trusted-verification check", () => {
+  // Positive policy coverage: a fully consistent synthetic observation evaluates.
+  const evaluation = evaluate();
+  assert.equal(evaluation.ok, true);
+  assert.equal(evaluation.authority, "none");
+  if (!evaluation.ok) return;
+  assert.equal(isAnchorEvaluationProof(evaluation.proof), true);
+  assert.equal(evaluation.binding.transactionHash, TX_HASH);
+
+  // Even a valid evaluation is not an authorization result, and copies of it are not.
+  assert.equal(isTrustedAnchorVerification(evaluation), false);
+  assert.equal(isTrustedAnchorVerification({ ...evaluation }), false);
+  assert.equal(isTrustedAnchorVerification(structuredClone(evaluation)), false);
   assert.equal(
     isTrustedAnchorVerification(
       JSON.parse(JSON.stringify({ verified: true, status: "verified" })),
@@ -169,86 +156,73 @@ test("a genuine result survives a spread copy but the copy does not", async () =
   );
 });
 
-test("a seal cannot be paired with an evaluation proof for another transaction", async () => {
-  const outcome = await genuine();
-  assert.equal(outcome.ok, true);
-  if (!outcome.ok) return;
-
-  // An evaluation proof for a *different* observation: same shape, different tx.
-  const otherObservation: ChainObservation = {
-    chainId: String(CHAIN_ID),
+test("a proof for another transaction cannot be bound to this transaction", () => {
+  // The policy requires the observation to name the requested transaction. A coherent
+  // proof for OTHER_TX is refused for TX_HASH, and it is not authorizing even alone.
+  const foreign = evaluate({
     transactionHash: OTHER_TX,
-    transactionFrom: ATTESTOR,
-    transactionTo: REGISTRY,
-    receipt: {
-      transactionHash: OTHER_TX,
-      status: "success",
-      from: ATTESTOR,
-      to: REGISTRY,
-      blockNumber: String(RECEIPT_BLOCK),
-      blockHash: BLOCK_HASH,
-      logs: [anchorLog()],
-    },
-    registryIdentity: "verified",
-  };
-  const foreignProof = evaluateAnchorObservation(EXPECTED, otherObservation);
-  // That evaluation succeeds on its own terms...
-  assert.equal(isAnchorEvaluationProof(foreignProof), true);
+    observation: observationFor(OTHER_TX),
+  });
+  assert.equal(foreign.ok, true, "the foreign observation is coherent on its own terms");
 
-  // ...but substituting it into a genuine result is rejected, because the binding no
-  // longer matches the seal's own observation.
-  const spliced = { ...outcome.result, proof: foreignProof };
+  const mismatched = evaluate({
+    transactionHash: TX_HASH,
+    observation: observationFor(OTHER_TX),
+  });
+  assert.equal(mismatched.ok, false);
+  if (mismatched.ok) return;
+  assert.equal(mismatched.failure, "TRANSACTION_MISMATCH");
+
+  // Splicing the foreign proof into a genuine-looking result is still not authority.
+  if (!foreign.ok) return;
+  const spliced = { ...evaluate(), proof: foreign.proof };
   assert.equal(isTrustedAnchorVerification(spliced), false);
   assert.equal(rebindTrustedResult(spliced as never), null);
 });
 
-test("swapping the seal for a different genuine seal is rejected", async () => {
-  const a = await genuine();
-  const b = await genuine();
+test("two evaluations for different transactions never share a binding", () => {
+  // Replaces the seal-swap test. Seals exist only inside the production pipeline, so
+  // the cross-binding property is checked on the policy bindings instead.
+  const a = evaluate({ transactionHash: TX_HASH, observation: observationFor(TX_HASH) });
+  const b = evaluate({
+    transactionHash: OTHER_TX,
+    observation: observationFor(OTHER_TX),
+  });
   assert.equal(a.ok && b.ok, true);
   if (!a.ok || !b.ok) return;
-  // Both are genuine, but a result carrying A's proof with B's seal was never issued
-  // by the module, so the WeakSet check fails.
-  const spliced = { ...a.result, seal: b.result.seal };
-  assert.equal(isTrustedAnchorVerification(spliced), false);
-  assert.equal(rebindTrustedResult(spliced as never), null);
+  assert.notEqual(a.binding.transactionHash, b.binding.transactionHash);
+  // A result carrying A's proof with B's binding is not a trusted result, whatever the
+  // two individually contain.
+  const mixed = { ...a, binding: b.binding };
+  assert.equal(isTrustedAnchorVerification(mixed), false);
 });
 
-test("nested observation data cannot be mutated after issuance", async () => {
-  const outcome = await genuine();
-  assert.equal(outcome.ok, true);
-  if (!outcome.ok) return;
+test("nested observation data cannot be mutated after evaluation", () => {
+  // Replaces the seal-freeze test. The policy result is frozen, and it does not alias
+  // the caller's observation, so later mutation of the input changes nothing.
+  const input = synthetic();
+  const evaluation = evaluateAnchorPolicy(EXPECTED, input);
+  assert.equal(evaluation.ok, true);
+  if (!evaluation.ok) return;
+  assert.equal(Object.isFrozen(evaluation), true);
+  assert.equal(Object.isFrozen(evaluation.binding), true);
 
-  const seal = outcome.result.seal;
-  assert.equal(Object.isFrozen(seal), true);
-  assert.equal(Object.isFrozen(seal.observation), true);
-  assert.equal(Object.isFrozen(seal.observation.receipt), true);
-  assert.equal(Object.isFrozen(seal.observation.receipt?.logs), true);
-  assert.equal(Object.isFrozen(seal.observation.receipt?.logs[0]), true);
-  assert.equal(Object.isFrozen(seal.observation.receipt?.logs[0].topics), true);
-  assert.equal(Object.isFrozen(seal.finality), true);
-  assert.equal(Object.isFrozen(outcome.result.binding), true);
-
-  // Attempts throw in strict mode rather than silently changing what is represented.
   assert.throws(() => {
-    (seal.observation as { transactionHash: string }).transactionHash = OTHER_TX;
+    (evaluation as { ok: boolean }).ok = false;
   }, /read only|Cannot assign/i);
   assert.throws(() => {
-    (seal.finality as { finalizedBlockNumber: string }).finalizedBlockNumber = "1";
+    (evaluation.binding as { payloadHash: string }).payloadHash = hex32("changed");
   }, /read only|Cannot assign/i);
-  assert.throws(() => {
-    (seal.observation.receipt!.logs as unknown as unknown[]).push({});
-  }, /not extensible|read only|Cannot add/i);
 
-  // And the representation is unchanged.
-  assert.equal(seal.observation.transactionHash, TX_HASH);
+  (input.observation.receipt as { transactionHash: string }).transactionHash = OTHER_TX;
+  assert.equal(evaluation.binding.transactionHash, TX_HASH);
 });
 
-test("the binding is deeply frozen and deeply copied", async () => {
-  const outcome = await genuine();
-  assert.equal(outcome.ok, true);
-  if (!outcome.ok) return;
-  const { binding } = outcome.result;
+test("the binding is deeply frozen and carries the evaluated facts", () => {
+  const evaluation = evaluate();
+  assert.equal(evaluation.ok, true);
+  if (!evaluation.ok) return;
+  const { binding } = evaluation;
   assert.equal(binding.transactionHash, TX_HASH);
   assert.equal(binding.chainId, String(CHAIN_ID));
   assert.equal(binding.registryAddress, REGISTRY);
@@ -265,65 +239,78 @@ test("the binding is deeply frozen and deeply copied", async () => {
   assert.equal(Object.isFrozen(binding), true);
 });
 
-test("rebindTrustedResult re-derives rather than trusting the stored binding", async () => {
-  const outcome = await genuine();
-  assert.equal(outcome.ok, true);
-  if (!outcome.ok) return;
-  const derived = rebindTrustedResult(outcome.result);
-  assert.ok(derived);
-  for (const key of Object.keys(derived) as (keyof typeof derived)[]) {
-    assert.equal(derived[key], outcome.result.binding[key]);
-  }
+test("rebindTrustedResult refuses a policy evaluation, which has no seal to re-derive", () => {
+  // Replaces the rebind-of-a-genuine-result test. Rebinding is a property of issued
+  // results only, and policy evaluations are never issued, so it must return null.
+  const evaluation = evaluate();
+  assert.equal(evaluation.ok, true);
+  assert.equal(rebindTrustedResult(evaluation as never), null);
 });
 
-test("a result with a tampered binding is refused by rebindTrustedResult", async () => {
-  const outcome = await genuine();
-  assert.equal(outcome.ok, true);
-  if (!outcome.ok) return;
-  // The result object is frozen, so a tamper attempt must fail rather than produce a
-  // misleading object; verify both the freeze and that a hand-built variant carrying a
-  // mismatched binding is not accepted.
+test("a tampered policy binding is refused, and its freeze holds", () => {
+  const evaluation = evaluate();
+  assert.equal(evaluation.ok, true);
+  if (!evaluation.ok) return;
   assert.throws(() => {
-    (outcome.result.binding as { payloadHash: string }).payloadHash = hex32("tampered");
+    (evaluation.binding as { payloadHash: string }).payloadHash = hex32("tampered");
   }, /read only|Cannot assign/i);
-  assert.equal(rebindTrustedResult({ ...outcome.result } as never), null);
+  assert.equal(rebindTrustedResult({ ...evaluation } as never), null);
 });
 
-test("a genuine pipeline result still succeeds end to end", async () => {
-  const outcome = await genuine();
-  assert.equal(outcome.ok, true, JSON.stringify(outcome));
-  if (!outcome.ok) return;
-  assert.equal(isTrustedAnchorVerification(outcome.result), true);
-  assert.equal(isTrustedObservedAnchor(outcome.result.seal), true);
-  assert.equal(isAnchorEvaluationProof(outcome.result.proof), true);
-  assert.equal(outcome.result.seal.finality.level, "finalized");
+test("a valid synthetic observation evaluates end to end, without authority", () => {
+  // Replaces the production end-to-end success test. The positive policy path is still
+  // exercised in full, but its output is a non-authoritative evaluation.
+  const evaluation = evaluate();
+  assert.equal(evaluation.ok, true, JSON.stringify(evaluation));
+  if (!evaluation.ok) return;
+  assert.equal(isAnchorEvaluationProof(evaluation.proof), true);
+  assert.equal(evaluation.proof.facts.transactionHash, TX_HASH);
+  assert.equal(isTrustedAnchorVerification(evaluation), false);
+  assert.equal(isTrustedObservedAnchor(evaluation), false);
 });
 
-test("a reader whose observation names a different registry cannot authorize", async () => {
-  // The transaction and receipt point somewhere other than the pinned Registry, so
-  // acquisition fails before any binding is considered.
-  const bad = world({
-    eth_getTransactionByHash: {
-      hash: TX_HASH,
-      from: ATTESTOR,
-      to: `0x${"99".repeat(20)}`,
-    },
+test("an observation naming a different registry cannot authorize", () => {
+  // The transaction and receipt name a foreign contract, so policy refuses before any
+  // binding is considered. This replaces the production-reader version of the test.
+  const foreignRegistry = `0x${"99".repeat(20)}`;
+  const outcome = evaluate({
+    observation: { ...observationFor(TX_HASH, {}, foreignRegistry), transactionTo: foreignRegistry },
   });
-  configureWorld(bad);
-  const outcome = await withOperatorPinnedReader(server, (reader) =>
-    runTrustedVerification(reader, EXPECTED, TX_HASH),
-  );
   assert.equal(outcome.ok, false);
+  assert.equal(isTrustedAnchorVerification(outcome), false);
 });
 
-test("an event for a different evidence id cannot authorize", async () => {
-  // The production-pinned reader accepts the coherent chain observation, then the
-  // commitment evaluator rejects its event because the evidence ID does not match.
-  configureWorld(world({}, { evidenceId: hex32("different-evidence") }));
-  const outcome = await withOperatorPinnedReader(server, (reader) =>
-    runTrustedVerification(reader, EXPECTED, TX_HASH),
-  );
+test("an event for a different evidence id cannot authorize", () => {
+  // The coherent observation is accepted by the reader-level checks, and the commitment
+  // evaluator rejects its event because the evidence ID does not match.
+  const outcome = evaluate({
+    observation: observationFor(TX_HASH, { evidenceId: hex32("different-evidence") }),
+  });
   assert.equal(outcome.ok, false);
   if (outcome.ok) return;
   assert.equal(outcome.failure, "EVALUATION_REJECTED");
+  assert.ok(outcome.evaluationFailure, "the evaluator reports why it refused");
+  assert.equal(isTrustedAnchorVerification(outcome), false);
+});
+
+// ------------------------------------------------ production route is closed
+
+test("the production route refuses every reader while the approval is pending", async () => {
+  // Nothing in production can produce an operator-scoped reader in this revision.
+  assert.equal(resolveTrustedEvidenceReader(), null);
+
+  // A test-scoped reader, the only kind a test can construct, is refused by the pipeline
+  // whatever its configuration, so no test reader becomes production authority.
+  const reader = createTestReader({
+    rpcUrl: "http://127.0.0.1:8545",
+    registryAddress: REGISTRY,
+    runtimeBytecodeHash: RUNTIME_HASH,
+    administrator: ADMIN,
+    initialAttestor: ATTESTOR,
+  });
+  const outcome = await runTrustedVerification(reader, EXPECTED, TX_HASH);
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.failure, "READER_NOT_TRUSTED");
+  assert.equal(isTrustedAnchorVerification(outcome), false);
 });

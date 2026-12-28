@@ -2,8 +2,9 @@
  * An in-process mock chain for backend trusted-confirmation tests.
  *
  * The success path uses the production reader composition and committed deployment
- * manifest. A test-only fetch guard redirects the exact fixed RPC URL to this loopback
- * JSON-RPC server; every other URL is rejected. The reader validates chain ID, Registry
+ * manifest, which the P1 approval gate currently refuses (see `P1_APPROVAL_SKIP`).
+ * A test-only fetch guard redirects the exact fixed RPC URL to this loopback JSON-RPC
+ * server; every other URL is rejected. The reader validates chain ID, Registry
  * bytecode hash/admin identity, transaction, receipt, canonical block and finalized
  * head before the authorization pipeline can issue a seal and trusted result.
  *
@@ -18,6 +19,7 @@ import {
   type ExpectedAnchorCommitment,
 } from "../../src/server/evidence/anchor-verification";
 import { runTrustedVerification } from "../../src/server/evidence/trusted-authorization";
+import { resolveTrustedReaderConfig } from "../../src/server/evidence/trusted-reader-config";
 import { readConfirmableOutboxRow } from "../../src/server/evidence/anchor-confirmation";
 import { TrustedEvidenceChainReader } from "../../src/server/evidence/trusted-reader";
 import { createTestReader } from "../../tests/evidence/helpers/test-reader-factory";
@@ -32,6 +34,19 @@ import {
   type MockRpcServer,
   type RpcCall,
 } from "../../tests/evidence/helpers/mock-rpc-server";
+
+/**
+ * Skip reason for tests that need a production trusted result.
+ *
+ * The P1 registry approval gate (review finding M-3) refuses operator-scoped reader
+ * configuration while the committed approval is pending, so no production trusted result
+ * can exist and these tests cannot pass. The reason is derived from the gate itself, not
+ * hard-coded: once an authenticated approval is committed, `false` is returned and the
+ * tests run again through the unchanged production composition.
+ */
+export const P1_APPROVAL_SKIP: string | false = resolveTrustedReaderConfig().ok
+  ? false
+  : "P1 registry approval gate refuses production reader authority (CONFIG_APPROVAL_*); production trusted results cannot be produced until an authenticated approval is committed";
 
 export interface WorldOptions {
   readonly registry: string;

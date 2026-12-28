@@ -43,5 +43,9 @@ export function resolveTrustedEvidenceReader(): TrustedEvidenceChainReader | nul
  * Never surfaced to an API client as a verification claim.
  */
 export function evidenceChainReaderUnavailableReason(): string {
-  return "the read-only Registry reader is configured from committed Arbitrum Sepolia records; anchoring is not verified until a matching finalized EvidenceAnchored receipt is checked";
+  const resolved = resolveTrustedReaderConfig();
+  const gate = resolved.ok
+    ? "the read-only Registry reader is configured from committed Arbitrum Sepolia records"
+    : `the read-only Registry reader is refused by committed configuration validation (${resolved.failure}), so no reader is available`;
+  return `${gate}; anchoring is not verified until a matching finalized EvidenceAnchored receipt is checked.`;
 }

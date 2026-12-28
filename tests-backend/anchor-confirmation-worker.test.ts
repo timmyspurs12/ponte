@@ -10,7 +10,7 @@ const SCRIPT = [
   "scripts/anchor-confirmation-worker.ts",
 ];
 
-test("confirmation worker refuses without its dedicated confirmer URL", () => {
+test("confirmation worker refuses without its dedicated confirmer URL (the approval gate refuses first)", () => {
   const result = spawnSync(process.execPath, SCRIPT, {
     cwd: process.cwd(),
     env: {
@@ -24,9 +24,13 @@ test("confirmation worker refuses without its dedicated confirmer URL", () => {
   assert.equal(result.error, undefined, result.error?.message);
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stderr, "");
+  // The P1 registry approval gate (review finding M-3) runs before the confirmer store is
+  // resolved, so the worker refuses on the pending approval and never reads the URL. The
+  // missing-URL refusal itself, with no DATABASE_URL fallback, is asserted directly against
+  // the store resolver in anchor-confirmation-boundary.test.ts.
   assert.deepEqual(JSON.parse(result.stdout.trim()), {
     event: "confirmation_worker_refused",
-    reason: "CONFIRMATION_URL_MISSING",
+    reason: "CONFIG_APPROVAL_PENDING",
   });
 });
 
