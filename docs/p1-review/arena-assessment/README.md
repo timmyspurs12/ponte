@@ -22,21 +22,22 @@ The review is pinned to `3ee4da9`. Its Solidity source, deployment manifest, bui
 ## 2. Revision history
 
 - **Revision 1–2** (commit `ab9096a`): initial review, then 27-check and 23-check PoC runs.
-- **Revision 3** (this commit): corrections and a second validation pass. The earlier commit is preserved. Changes are listed in §6.
+- **Revision 3** (`38cef73`): corrections and a second validation pass.
+- **Revision 3.1** (this commit): corrects the F3-4R `acceptAdmin` probe, which tested only the no-pending precondition. Adds fresh-deployment candidate-only authorization checks. Changes are listed in §6.
 
 The main report is `P1_INDEPENDENT_TECHNICAL_REVIEW.md`. Everything else supports it.
 
 ## 3. Files
 
 ```
-P1_INDEPENDENT_TECHNICAL_REVIEW.md   Main report (revision 3): findings, statuses, admin-recovery analysis, conclusions A/B/C
+P1_INDEPENDENT_TECHNICAL_REVIEW.md   Main report (revision 3.1): findings, statuses, admin-recovery analysis, conclusions A/B/C
 README.md                            This file
 SHA256SUMS.txt                       SHA-256 of every other file in this folder
 scripts/
   harness.cjs                        Local-EVM helper, loaded by poc.cjs (revision 1)
   poc.cjs                            27-check local-EVM script (revision 1). Preserved unchanged.
   poc2.cjs                           23-check local-EVM script (revision 2). Preserved unchanged for history. Contains a hard-coded F3-4 (see §5).
-  poc3.cjs                           39-entry local-EVM script (revision 3): 33 executed checks plus 6 NOTE entries
+  poc3.cjs                           46-entry local-EVM script (revision 3.1): 40 executed checks plus 6 NOTE entries
   build.cjs                          Independent solc 0.8.28 recompile of the pinned source; prints creation and runtime keccak
   rebuild-registry.mjs               Operator-packet rebuild script (earlier session; unchanged)
   compare-and-derive.mjs             Operator-packet comparison script (earlier session; unchanged; see §8)
@@ -45,8 +46,8 @@ outputs/
   poc-results.json                   The same 27 results, as written by poc.cjs
   poc2.out                           Console output of poc2.cjs: the 23 checks
   poc2-results.json                  The same 23 results, as written by poc2.cjs (includes the retained F2-6 FAIL)
-  poc3.out                           Console output of poc3.cjs: 39 entries (33 PASS, 6 NOTE)
-  poc3-results.json                  The same 39 entries, as written by poc3.cjs
+  poc3.out                           Console output of poc3.cjs: 46 entries (40 PASS, 6 NOTE)
+  poc3-results.json                  The same 46 entries, as written by poc3.cjs
   build.out                          Output of build.cjs: independent recompile hashes
 inputs/
   abi.json                           ABI from the solc output (read by the PoC scripts)
@@ -111,7 +112,7 @@ To run from this folder, edit those paths to point at `inputs/` and `outputs/`. 
 
 - **`poc.cjs` (27 checks):** constructor deployment and events, role boundaries, sequence and hash continuity, zero-value guards, a second-attestor first claim, pending-admin handover, an ABI check for absent recovery functions, and two constructor guards.
 - **`poc2.cjs` (23 checks):** runtime hash (V-1), exact event topics (V-2, V-8), revocation and re-add (V-4..V-7), SOL-F1 conditions (F1-1..F1-4), SOL-F2 overwrite and cancel attempts (F2-1..F2-6), SOL-F3 admin-loss behaviour (F3-1..F3-5).
-- **`poc3.cjs` (39 entries: 33 checks and 6 NOTE):** on **fresh deployments** for each scenario.
+- **`poc3.cjs` (46 entries: 40 checks and 6 NOTE):** on **fresh deployments** for each scenario. Candidate-only authorization of `acceptAdmin` is tested in `F3-4R-acceptAdmin-candidate-0..6`. The no-pending precondition is tested separately in `F3-4R-acceptAdmin-precondition`.
   - **F1-4R:** exact comparison of `latestSequence` and `latestPayloadHash` (and the full returned bytes) before and after revoking a squatting attestor.
   - **F3A:** administrator lost with no pending candidate.
   - **F3B:** administrator lost after proposing a valid candidate; the candidate accepts with no further admin transaction (computed count).
@@ -141,8 +142,9 @@ The F2-6 FAIL is kept deliberately. It shows that a simulation cannot establish 
 4. **F3-5:** renamed F3-5R. The compound conclusion is marked as source reasoning plus assumption.
 5. **F2-6:** kept the original FAIL. Explained why EVM simulation cannot establish key status. Added F2-6R, which demonstrates that limit.
 6. **Non-executed items** in the new script are NOTE entries, not PASS.
+7. **`acceptAdmin` (revision 3.1):** the earlier probe showed only the no-pending precondition and was labelled as candidate-gated. It is renamed `F3-4R-acceptAdmin-precondition`. Candidate-only authorization is tested separately (`F3-4R-acceptAdmin-candidate-0..6`) with computed assertions.
 
-Items 1–5 are described in the report, §0.
+Items 1–5 are described in the report, §0. Item 7 is described in report §0 (revision 3.1).
 
 ## 7. What Arena could not access
 

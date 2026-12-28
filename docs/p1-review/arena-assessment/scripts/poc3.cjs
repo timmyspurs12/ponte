@@ -172,15 +172,39 @@ const addrOf = (raw) => getAddress('0x' + raw.slice(-40));
     const classify = (name) => {
       const o = outcome[name];
       if (name === 'anchor') return o.attestor === 'ok' && o.outsider === 'Unauthorized' ? 'attestor-gated' : 'unclassified';
-      if (name === 'acceptAdmin') return o.outsider === 'NoPendingAdmin' && o.attestor === 'NoPendingAdmin' ? 'candidate-gated (no pending handover)' : 'unclassified';
+      if (name === 'acceptAdmin') return o.outsider === 'NoPendingAdmin' && o.attestor === 'NoPendingAdmin' ? 'no-pending precondition observed (candidate-only authorization tested separately)' : 'unclassified';
       return o.outsider === 'Unauthorized' && o.attestor === 'Unauthorized' && adminOk[name] ? 'admin-gated' : 'unclassified';
     };
-    const expected = { setAttestor: 'admin-gated', proposeAdmin: 'admin-gated', acceptAdmin: 'candidate-gated (no pending handover)', anchor: 'attestor-gated' };
+    const expected = { setAttestor: 'admin-gated', proposeAdmin: 'admin-gated', acceptAdmin: 'no-pending precondition observed (candidate-only authorization tested separately)', anchor: 'attestor-gated' };
     for (const name of Object.keys(expected)) {
       const got = classify(name);
-      rec(`F3-4R-${name}`, `Observed authorization class of ${name} (computed from outsider and attestor reverts and admin success)`, got === expected[name], `outsider=${outcome[name].outsider} attestor=${outcome[name].attestor} class=${got}`);
+      const recId = name === 'acceptAdmin' ? 'F3-4R-acceptAdmin-precondition' : `F3-4R-${name}`;
+      const recClaim = name === 'acceptAdmin' ? 'PRECONDITION ONLY: with pendingAdmin zero, acceptAdmin reverts NoPendingAdmin for an outsider and for an attestor. This does NOT test candidate-only authorization (see F3-4R-acceptAdmin-candidate-*).' : `Observed authorization class of ${name} (computed from outsider and attestor reverts and admin success)`;
+      rec(recId, recClaim, got === expected[name], `outsider=${outcome[name].outsider} attestor=${outcome[name].attestor} class=${got}`);
     }
     note('F3-4R-note', 'ABI alone does not establish gating. This classification comes from executed probes, so it is observation, not an inference from function names.', 'method');
+  }
+
+  // ---------- F3-4R-acceptAdmin-candidate: candidate-only authorization on a fresh deployment ----------
+  {
+    const evm = await freshChain();
+    const reg = await deploy(evm);
+    const C = hexA(0x58);
+    const prop = await call(evm, reg, ADMIN, 'proposeAdmin', [C]);
+    const pend0 = await read(evm, reg, 'pendingAdmin');
+    rec('F3-4R-acceptAdmin-candidate-0', 'Administrator proposes a valid candidate; pendingAdmin equals the candidate before any acceptAdmin probe', prop.ok && getAddress(pend0.dec[0]) === getAddress(C), `pending=${pend0.dec[0]}`);
+    const probeO = await call(evm, reg, OUTSIDER, 'acceptAdmin', []);
+    rec('F3-4R-acceptAdmin-candidate-1', 'Outsider calling acceptAdmin with a pending candidate reverts NotPendingAdmin', !probeO.ok && probeO.reason === 'NotPendingAdmin', probeO.reason ?? 'ok');
+    const probeA = await call(evm, reg, ATTESTOR, 'acceptAdmin', []);
+    rec('F3-4R-acceptAdmin-candidate-2', 'Existing attestor calling acceptAdmin with a pending candidate reverts NotPendingAdmin', !probeA.ok && probeA.reason === 'NotPendingAdmin', probeA.reason ?? 'ok');
+    const pend1 = await read(evm, reg, 'pendingAdmin');
+    rec('F3-4R-acceptAdmin-candidate-3', 'pendingAdmin still equals the candidate after the two refused probes', getAddress(pend1.dec[0]) === getAddress(C), `pending=${pend1.dec[0]}`);
+    const acc = await call(evm, reg, C, 'acceptAdmin', []);
+    rec('F3-4R-acceptAdmin-candidate-4', 'Proposed candidate calling acceptAdmin succeeds', acc.ok, `ok=${acc.ok} reason=${acc.reason ?? ''}`);
+    const adm = await read(evm, reg, 'admin');
+    const pend2 = await read(evm, reg, 'pendingAdmin');
+    rec('F3-4R-acceptAdmin-candidate-5', 'admin() equals the candidate after acceptance', getAddress(adm.dec[0]) === getAddress(C), `admin=${adm.dec[0]}`);
+    rec('F3-4R-acceptAdmin-candidate-6', 'pendingAdmin() is zero after acceptance', pend2.dec[0] === NOADDR, `pending=${pend2.dec[0]}`);
   }
 
   // ---------- F3-5R: renamed. Outsider refusal probe. NOT a key-loss or key-compromise simulation. ----------

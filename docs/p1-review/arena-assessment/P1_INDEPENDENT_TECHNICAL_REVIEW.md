@@ -25,6 +25,8 @@ Revision 2 was published as `ab9096a`. This revision corrects that work. The ear
 | F2-6 (poc2) | Expected the EVM to refuse a call from the burn address. This asks the simulator to prove a key does not exist, which it cannot. **FAILED.** | The original FAIL is **retained** in `poc2-results.json` for historical transparency. It is reclassified as a test-design limitation, not a contract vulnerability. **F2-6R** shows the limitation (§7.2). |
 | Non-executed items | Some entries in the new script would have been recorded as PASS without any execution. | Moved to **NOTE**: source reasoning, assumptions and method notes never carry PASS or FAIL. |
 
+**Revision 3.1 (final PoC3 authorization-classification correction).** The F3-4R `acceptAdmin` probe ran with no pending candidate, so it showed only the no-pending precondition. It was renamed `F3-4R-acceptAdmin-precondition` and its classification label changed to `no-pending precondition observed`. Candidate-only authorization is now tested on a fresh deployment (`F3-4R-acceptAdmin-candidate-0..6`): an outsider and the existing attestor are refused `NotPendingAdmin`, the proposed candidate succeeds, `admin()` equals the candidate, and `pendingAdmin()` is zero. All assertions are computed. The other 38 `poc3` entries are byte-identical to revision 3. The `poc.cjs` and `poc2.cjs` outputs are unchanged.
+
 **Preserved from earlier revisions (unchanged):** `scripts/poc.cjs`, `outputs/run.out`, `outputs/poc-results.json` (27 checks, 27 PASS as behaviour observations); `scripts/poc2.cjs`, `outputs/poc2.out`, `outputs/poc2-results.json` (23 checks, 22 PASS, 1 FAIL; F2-6 failure retained); build outputs; inputs.
 
 **Not used in this revision:** the operator archive (`ponte-p1-live-evidence.tar.gz`) was not available to Arena. No live RPC, explorer or Sourcify endpoint was retried. All archive-dependent and live items remain NOT VERIFIED.
@@ -168,6 +170,7 @@ The earlier revision treated administrator loss as one scenario. The pinned sour
 - The admin proposes candidate C (valid: not admin, not attestor) before the loss.
 - C calls `acceptAdmin` and succeeds (F3B-2). The computed count of admin-originated transactions after the proposal is zero (F3B-3). **The candidate becomes admin without the original administrator's signature at acceptance time.** The authorization is the admin's earlier proposal.
 - C becomes admin and `pendingAdmin` is cleared (F3B-4). The former admin is refused (F3B-5). The new admin can administer (F3B-6).
+- **Candidate-only authorization (F3-4R-acceptAdmin-candidate-1..6, fresh deployment):** with C pending, an outsider and the existing attestor are each refused `NotPendingAdmin`. The pending slot is unchanged by those refusals. C's call then succeeds, `admin()` equals C, and `pendingAdmin()` is zero.
 - **Recovery exists in this case, but only if (i) a proposal was made before the loss and (ii) the candidate's key is available.** The pending candidate is therefore a standing recovery credential. Its key is the same exposure described in SOL-F2.
 
 **Case C — administrator lost, candidate's key unavailable (F3C-1..F3C-7).** [OBSERVED on-chain consequence; ASSUMPTION on custody]
@@ -182,7 +185,7 @@ The earlier revision treated administrator loss as one scenario. The pinned sour
 
 - `setAttestor`: admin-gated (outsider `Unauthorized`, attestor `Unauthorized`, admin ok).
 - `proposeAdmin`: admin-gated.
-- `acceptAdmin`: candidate-gated; reverts `NoPendingAdmin` when nothing is pending.
+- `acceptAdmin`: with no pending candidate, reverts `NoPendingAdmin` for an outsider and for an attestor. **This is a precondition observation only.** Candidate-only authorization is tested separately on a fresh deployment with a pending candidate (`F3-4R-acceptAdmin-candidate-1..6`): the outsider and the attestor are refused with `NotPendingAdmin`, the candidate succeeds, `admin()` becomes the candidate and `pendingAdmin()` is zero.
 - `anchor`: attestor-gated (outsider `Unauthorized`, attestor ok).
 
 This classification comes from executed probes. The ABI alone is not claimed to prove gating.
@@ -207,7 +210,7 @@ Unchanged from revision 2. SOL-P1..P4 are PASS (local EVM, executed in `poc.cjs`
 |---|---|---|---|
 | `scripts/poc.cjs` | 27 | `outputs/run.out`, `outputs/poc-results.json` | Preserved unchanged. 27 PASS. |
 | `scripts/poc2.cjs` | 23 | `outputs/poc2.out`, `outputs/poc2-results.json` | Preserved unchanged for history. 22 PASS, 1 FAIL (F2-6). **F3-4 is a hard-coded `true` (superseded). F3-5 is an outsider probe (renamed in poc3). F1-4 is a non-zero check (superseded by F1-4R).** |
-| `scripts/poc3.cjs` | 39 entries: 33 executed checks (PASS) and 6 NOTE entries | `outputs/poc3.out`, `outputs/poc3-results.json` | New. Corrections in this revision. Only PASS and FAIL are checks. NOTE entries are source reasoning, assumptions and method. |
+| `scripts/poc3.cjs` | 46 entries: 40 executed checks (PASS) and 6 NOTE entries | `outputs/poc3.out`, `outputs/poc3-results.json` | New. Corrections in this revision. Only PASS and FAIL are checks. NOTE entries are source reasoning, assumptions and method. |
 
 ### 8.2 Test-quality issues and their status
 
@@ -288,7 +291,7 @@ Output: `outputs/poc2.out` and `outputs/poc2-results.json`. 22 PASS and 1 FAIL. 
 | F3-4 | PASS | Source ABI: admin-gated functions are exactly setAttestor and proposeAdmin | abi check: acceptAdmin,admin,anchor,evidenceHead,isAttestor,pendingAdmin,proposeAdmin,setAttestor |
 | F3-5 | PASS | Compound case: no admin and no attestor key means no further anchoring by anyone | Unauthorized |
 
-### 8.5 Results — `poc3.cjs` (39 entries: 33 executed checks, 6 NOTE)
+### 8.5 Results — `poc3.cjs` (46 entries: 40 executed checks, 6 NOTE)
 
 Output: `outputs/poc3.out` and `outputs/poc3-results.json`. Each row is marked by kind. `behaviour` means executed. `limitation-demo` means the EVM limit was demonstrated. NOTE rows are not checks.
 
@@ -336,9 +339,16 @@ Source-level (`source-reasoning`), assumption, and method entries are NOTE rows 
 | F3C-7 | assumption | NOTE | Assumption (not EVM-provable): whether C's private key is lost, destroyed, or held by someone is a custody fact outside the EVM. Only the on-chain consequence (no caller can accept unless it is C) is observed here. | not an executed check |
 | F3-4R-setAttestor | behaviour | PASS | Observed authorization class of setAttestor (computed from outsider and attestor reverts and admin success) | outsider=Unauthorized attestor=Unauthorized class=admin-gated |
 | F3-4R-proposeAdmin | behaviour | PASS | Observed authorization class of proposeAdmin (computed from outsider and attestor reverts and admin success) | outsider=Unauthorized attestor=Unauthorized class=admin-gated |
-| F3-4R-acceptAdmin | behaviour | PASS | Observed authorization class of acceptAdmin (computed from outsider and attestor reverts and admin success) | outsider=NoPendingAdmin attestor=NoPendingAdmin class=candidate-gated (no pending handover) |
+| F3-4R-acceptAdmin-precondition | behaviour | PASS | PRECONDITION ONLY: with pendingAdmin zero, acceptAdmin reverts NoPendingAdmin for an outsider and for an attestor. This does NOT test candidate-only authorization (see F3-4R-acceptAdmin-candidate-*). | outsider=NoPendingAdmin attestor=NoPendingAdmin class=no-pending precondition observed (candidate-only auth... |
 | F3-4R-anchor | behaviour | PASS | Observed authorization class of anchor (computed from outsider and attestor reverts and admin success) | outsider=Unauthorized attestor=ok class=attestor-gated |
 | F3-4R-note | method | NOTE | ABI alone does not establish gating. This classification comes from executed probes, so it is observation, not an inference from function names. | not an executed check |
+| F3-4R-acceptAdmin-candidate-0 | behaviour | PASS | Administrator proposes a valid candidate; pendingAdmin equals the candidate before any acceptAdmin probe | pending=0x0000000000000000000000000000000000000058 |
+| F3-4R-acceptAdmin-candidate-1 | behaviour | PASS | Outsider calling acceptAdmin with a pending candidate reverts NotPendingAdmin | NotPendingAdmin |
+| F3-4R-acceptAdmin-candidate-2 | behaviour | PASS | Existing attestor calling acceptAdmin with a pending candidate reverts NotPendingAdmin | NotPendingAdmin |
+| F3-4R-acceptAdmin-candidate-3 | behaviour | PASS | pendingAdmin still equals the candidate after the two refused probes | pending=0x0000000000000000000000000000000000000058 |
+| F3-4R-acceptAdmin-candidate-4 | behaviour | PASS | Proposed candidate calling acceptAdmin succeeds | ok=true reason= |
+| F3-4R-acceptAdmin-candidate-5 | behaviour | PASS | admin() equals the candidate after acceptance | admin=0x0000000000000000000000000000000000000058 |
+| F3-4R-acceptAdmin-candidate-6 | behaviour | PASS | pendingAdmin() is zero after acceptance | pending=0x0000000000000000000000000000000000000000 |
 | F3-5R-a | behaviour | PASS | Outsider anchor is refused (Unauthorized). Source-level probe only; it does not simulate admin-key loss or attestor-key compromise. | Unauthorized |
 | F3-5R-b | source-reasoning | NOTE | Compound administrator-loss plus attestor-compromise conclusions are source reasoning, combining F3A/F3C (admin loss, no revocation) with the assumption that an attacker holds an attestor key. They are not executed as one scenario here. | not an executed check |
 | F2-6R | limitation-demo | PASS | LIMITATION DEMONSTRATED: the EVM lets a call originate from the burn address, so an accepted call here does not show whether anyone holds its key. This is a simulation property, not a contract vulnerability. (The original F2-6 expected a refusal and FAILED; see poc2 output.) | acceptAdmin from burn address ok=true; admin=0x000000000000000000000000000000000000dEaD |
@@ -365,7 +375,9 @@ This assessment is AI-assisted. It is not independent human approval.
 
 ---
 
-## 10. Files changed in revision 3
+## 10. Files changed in revision 3 and revision 3.1
+
+**Revision 3.1 changes:** modified `scripts/poc3.cjs`, `outputs/poc3.out`, `outputs/poc3-results.json`, this report, the README and `SHA256SUMS.txt`. All other files are preserved from `38cef73`.
 
 **Created**
 - `scripts/poc3.cjs`
@@ -413,7 +425,7 @@ The three findings, as revised:
 
 - **SOL-F1 (first claim of an evidence ID): LOW as deployed.** Exact comparison shows a revoked squatter leaves the head unchanged (F1-4R). The risk requires a second attestor. It rises to MEDIUM if a second attestor is authorised and IDs are not bound to the attestor.
 - **SOL-F2 (pending administrator): LOW.** The pending slot can be overwritten but not cleared. The earlier FAIL (F2-6) reflects the simulator's inability to establish key status, not a contract defect.
-- **SOL-F3 (administrator-key loss): LOW, with a revised rationale.** The admin is recoverable only if a candidate was proposed before the loss and the candidate's key is available (Case B). Without a prior proposal (Case A), admin-gated functions are permanently unavailable. With a stuck candidate (Case C), they remain unavailable for as long as the candidate's key is unavailable, which is a custody fact. Existing attestors keep anchoring in all cases. Escalate to MEDIUM if an attestor key is also compromised or lost while the admin is unavailable.
+- **SOL-F3 (administrator-key loss): LOW, with a revised rationale.** The admin is recoverable only if a candidate was proposed before the loss and the candidate's key is available (Case B). With a candidate pending, `acceptAdmin` is restricted to that candidate: an outsider and the existing attestor are refused (`NotPendingAdmin`), verified on a fresh deployment. Without a prior proposal (Case A), admin-gated functions are permanently unavailable. With a stuck candidate (Case C), they remain unavailable for as long as the candidate's key is unavailable, which is a custody fact. Existing attestors keep anchoring in all cases. Escalate to MEDIUM if an attestor key is also compromised or lost while the admin is unavailable.
 
 ### B. Confidence in the supplied operator evidence
 

@@ -231,11 +231,11 @@
   "detail": "outsider=Unauthorized attestor=Unauthorized class=admin-gated"
  },
  {
-  "id": "F3-4R-acceptAdmin",
+  "id": "F3-4R-acceptAdmin-precondition",
   "kind": "behaviour",
-  "claim": "Observed authorization class of acceptAdmin (computed from outsider and attestor reverts and admin success)",
+  "claim": "PRECONDITION ONLY: with pendingAdmin zero, acceptAdmin reverts NoPendingAdmin for an outsider and for an attestor. This does NOT test candidate-only authorization (see F3-4R-acceptAdmin-candidate-*).",
   "result": "PASS",
-  "detail": "outsider=NoPendingAdmin attestor=NoPendingAdmin class=candidate-gated (no pending handover)"
+  "detail": "outsider=NoPendingAdmin attestor=NoPendingAdmin class=no-pending precondition observed (candidate-only authorization tested separately)"
  },
  {
   "id": "F3-4R-anchor",
@@ -250,6 +250,55 @@
   "claim": "ABI alone does not establish gating. This classification comes from executed probes, so it is observation, not an inference from function names.",
   "result": "NOTE",
   "detail": "not an executed check"
+ },
+ {
+  "id": "F3-4R-acceptAdmin-candidate-0",
+  "kind": "behaviour",
+  "claim": "Administrator proposes a valid candidate; pendingAdmin equals the candidate before any acceptAdmin probe",
+  "result": "PASS",
+  "detail": "pending=0x0000000000000000000000000000000000000058"
+ },
+ {
+  "id": "F3-4R-acceptAdmin-candidate-1",
+  "kind": "behaviour",
+  "claim": "Outsider calling acceptAdmin with a pending candidate reverts NotPendingAdmin",
+  "result": "PASS",
+  "detail": "NotPendingAdmin"
+ },
+ {
+  "id": "F3-4R-acceptAdmin-candidate-2",
+  "kind": "behaviour",
+  "claim": "Existing attestor calling acceptAdmin with a pending candidate reverts NotPendingAdmin",
+  "result": "PASS",
+  "detail": "NotPendingAdmin"
+ },
+ {
+  "id": "F3-4R-acceptAdmin-candidate-3",
+  "kind": "behaviour",
+  "claim": "pendingAdmin still equals the candidate after the two refused probes",
+  "result": "PASS",
+  "detail": "pending=0x0000000000000000000000000000000000000058"
+ },
+ {
+  "id": "F3-4R-acceptAdmin-candidate-4",
+  "kind": "behaviour",
+  "claim": "Proposed candidate calling acceptAdmin succeeds",
+  "result": "PASS",
+  "detail": "ok=true reason="
+ },
+ {
+  "id": "F3-4R-acceptAdmin-candidate-5",
+  "kind": "behaviour",
+  "claim": "admin() equals the candidate after acceptance",
+  "result": "PASS",
+  "detail": "admin=0x0000000000000000000000000000000000000058"
+ },
+ {
+  "id": "F3-4R-acceptAdmin-candidate-6",
+  "kind": "behaviour",
+  "claim": "pendingAdmin() is zero after acceptance",
+  "result": "PASS",
+  "detail": "pending=0x0000000000000000000000000000000000000000"
  },
  {
   "id": "F3-5R-a",
