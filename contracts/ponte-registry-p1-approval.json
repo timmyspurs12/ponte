@@ -1,0 +1,17 @@
+{
+  "recordVersion": 1,
+  "reviewedCommit": "3ee4da962517f7c6b5f6d8da68bf23fd25317bff",
+  "fingerprints": {
+    "algorithm": "sha256",
+    "canonicalization": "sorted-keys-json-v1",
+    "deploymentManifest": "0faddb6ec50f13292fed1b56990920a15f517e7269da4af259fa31f64bc8fcdf",
+    "buildIdentity": "a33696a3e7d65b5c11383cc2322b004cc6ea822a39b4de699c36167fdcc68efa"
+  },
+  "review": {
+    "decision": "pending",
+    "reviewer": null,
+    "decidedAt": null,
+    "approvalReference": null,
+    "authentication": null
+  }
+}

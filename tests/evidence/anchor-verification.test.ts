@@ -444,10 +444,10 @@ test("the chain id constant is Arbitrum Sepolia", () => {
   );
 });
 
-test("the production runtime resolves a committed reader without claiming an anchor is verified", async () => {
+test("the production runtime refuses a reader while the P1 approval is pending, and claims no anchor", async () => {
   const runtime =
     await import("../../src/server/evidence/chain-reader-runtime");
-  assert.ok(runtime.resolveEvidenceChainReader());
+  assert.equal(runtime.resolveEvidenceChainReader(), null);
   assert.match(
     runtime.evidenceChainReaderUnavailableReason(),
     /anchoring is not verified until a matching finalized EvidenceAnchored receipt is checked/,

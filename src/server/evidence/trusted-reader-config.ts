@@ -13,7 +13,10 @@
  * **No function in this module turns caller input into operator authority.** Review
  * pass 3 removed the last one. `resolveTrustedReaderConfig()` is the only
  * production issuer and takes no caller input; it validates the committed
- * deployment manifest and build identity against the fixed HTTPS RPC endpoint.
+ * deployment manifest and build identity against the fixed HTTPS RPC endpoint, and then
+ * requires the committed P1 approval record to pass the gate in `registry-approval.ts`
+ * (review finding M-3). While that record is pending, which it is in this repository,
+ * the production issuer refuses and no operator-scoped configuration exists.
  * The only issuer that accepts input, `__issueTestConfigForHarness`, always
  * produces a test-scoped brand, which the pipeline refuses by definition.
  *
@@ -65,10 +68,16 @@ import {
   ABI_HASH_ALGORITHM,
 } from "../../../contracts/tools/registry-deployment-constants.mjs";
 
+import {
+  committedRegistryApprovalGate,
+  type RegistryApprovalFailure,
+} from "./registry-approval";
+
 /** The official Arbitrum Sepolia endpoint, documented as the no-API-key option. */
 export const ARBITRUM_SEPOLIA_RPC_URL = "https://sepolia-rollup.arbitrum.io/rpc";
 
 export type TrustedReaderConfigFailure =
+  | RegistryApprovalFailure
   | "CONFIG_MISSING"
   | "CONFIG_NOT_OBJECT"
   | "CONFIG_UNEXPECTED_KEY"
@@ -555,7 +564,7 @@ export function isNumericLoopbackHost(hostname: string): boolean {
  * file paths cannot supply or override them.
  */
 export function resolveTrustedReaderConfig(): TrustedReaderConfigResult {
-  return validate(
+  const validated = validate(
     {
       manifest: registryDeploymentManifest,
       buildIdentity: registryBuildIdentity,
@@ -564,4 +573,13 @@ export function resolveTrustedReaderConfig(): TrustedReaderConfigResult {
     },
     false,
   );
+  if (!validated.ok) return validated;
+
+  // P1 approval gate (review finding M-3). Operator authority requires the committed
+  // approval record to pass. Until an authenticated independent approval exists, this
+  // returns a refusal and no operator-scoped configuration is ever produced. The check
+  // is on this issuance path, so no flag, environment value or request field can skip it.
+  const gate = committedRegistryApprovalGate();
+  if (!gate.ok) return { ok: false, failure: gate.failure };
+  return validated;
 }
