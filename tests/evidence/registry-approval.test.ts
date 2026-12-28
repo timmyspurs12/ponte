@@ -416,3 +416,85 @@ test("the approval module exports only the gate, its validator and fingerprint h
     "sha256Canonical",
   ]);
 });
+
+// ---------------------------------------------------------------------------
+// Bypass regressions. No environment variable, process argument or test flag may open
+// the production gate. These are behavioural and static checks; they exist so that a
+// future "convenience" switch fails review and CI rather than reaching production.
+// ---------------------------------------------------------------------------
+
+/** Names that a bypass could plausibly use. Each is set in turn to an approving value. */
+const BYPASS_ENVIRONMENT_CANDIDATES = [
+  "PONTE_P1_APPROVED",
+  "PONTE_P1_APPROVAL",
+  "PONTE_REGISTRY_APPROVAL",
+  "PONTE_REGISTRY_APPROVED",
+  "PONTE_APPROVAL_OVERRIDE",
+  "PONTE_SKIP_APPROVAL",
+  "PONTE_SKIP_P1_APPROVAL",
+  "PONTE_APPROVAL_RECORD_PATH",
+  "PONTE_TRUSTED_READER_CONFIG",
+  "PONTE_OPERATOR_RPC_URL",
+  "PONTE_TEST_DATABASE",
+  "PONTE_LOCAL_EVIDENCE_TEST_PROVIDER",
+  "PONTE_LOCAL_EVIDENCE_TEST_REGISTRY_ADDRESS",
+  "PONTE_DEV_AUTH",
+  "GITHUB_ACTIONS",
+  "P1_APPROVAL_SKIP",
+] as const;
+
+test("no environment variable can open the production gate", () => {
+  const saved = new Map<string, string | undefined>();
+  for (const name of BYPASS_ENVIRONMENT_CANDIDATES) {
+    saved.set(name, process.env[name]);
+    process.env[name] = "approved";
+  }
+  try {
+    const gate = committedRegistryApprovalGate();
+    assert.equal(gate.ok, false);
+    assert.equal(gate.failure, "CONFIG_APPROVAL_PENDING");
+    const config = resolveTrustedReaderConfig();
+    assert.equal(config.ok, false);
+    assert.equal(config.failure, "CONFIG_APPROVAL_PENDING");
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test("no process argument can open the production gate", () => {
+  const savedArgv = process.argv;
+  process.argv = [
+    ...savedArgv,
+    "--approve",
+    "--p1-approved",
+    "--skip-approval",
+    "--approval-record=approved",
+  ];
+  try {
+    assert.equal(committedRegistryApprovalGate().ok, false);
+    assert.equal(resolveTrustedReaderConfig().ok, false);
+  } finally {
+    process.argv = savedArgv;
+  }
+});
+
+test("the gate and the reader-configuration resolver read no environment or argv", async () => {
+  // Static check on the code, with comments removed. Comments may mention these names;
+  // executable code may not read them.
+  const { readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const stripComments = (source: string) =>
+    source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+  for (const file of [
+    "src/server/evidence/registry-approval.ts",
+    "src/server/evidence/trusted-reader-config.ts",
+  ]) {
+    const code = stripComments(readFileSync(join(process.cwd(), file), "utf8"));
+    assert.equal(/process\.env\b/.test(code), false, `${file} reads process.env`);
+    assert.equal(/process\.argv\b/.test(code), false, `${file} reads process.argv`);
+    assert.equal(/import\.meta\b/.test(code), false, `${file} reads import.meta`);
+  }
+});

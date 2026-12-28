@@ -32,6 +32,8 @@ import type {
   EvidenceChainReader,
 } from "../src/server/evidence/anchor-verification";
 import { isTrustedAnchorVerification } from "../src/server/evidence/trusted-authorization";
+import { resolveTrustedReaderConfig } from "../src/server/evidence/trusted-reader-config";
+import { resolveEvidenceChainReader } from "../src/server/evidence/chain-reader-runtime";
 import {
   P1_APPROVAL_SKIP,
   startAnchorWorld,
@@ -1106,3 +1108,22 @@ test("a trusted verification for a non-finalized receipt cannot be produced", { 
     await world.close();
   }
 });
+
+/**
+ * Explicit record of the P1 deferral. While the committed approval is pending, every
+ * production success-path case above is skipped by `P1_APPROVAL_SKIP`, and this case
+ * replaces them with a positive assertion that the production authority is refused.
+ * It is not a skip of the refusal itself. When an authenticated approval is committed,
+ * `P1_APPROVAL_SKIP` becomes `false`, this case is skipped, and the success-path cases
+ * run through the unchanged production composition.
+ */
+test(
+  "while the P1 approval is pending, production trusted authority is refused (success-path cases deferred)",
+  { skip: P1_APPROVAL_SKIP === false ? "gate open: the success-path cases run instead" : false },
+  () => {
+    const config = resolveTrustedReaderConfig();
+    assert.equal(config.ok, false);
+    assert.equal(config.ok === false && config.failure, "CONFIG_APPROVAL_PENDING");
+    assert.equal(resolveEvidenceChainReader(), null);
+  },
+);

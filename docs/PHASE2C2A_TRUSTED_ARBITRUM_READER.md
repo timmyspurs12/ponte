@@ -610,6 +610,85 @@ is conditional in the same way. Finality ordering is still exercised at the read
 through test readers in `tests/evidence/trusted-reader.test.ts` and
 `tests/evidence/trusted-pipeline.test.ts`.
 
+### Database coverage, measured against a disposable PostgreSQL
+
+The confirmation SQL boundary (`ponte_anchor_confirm`, migration 018) is exercised by
+`tests-backend/anchor-confirmation-boundary.test.ts` through the genuine
+`ponte_anchor_confirmer` login. That suite includes a persistence success case: a
+correct `submitted` row becomes `confirmed` with full metadata, cleared failure metadata,
+and untouched artifact and evidence columns. Its inputs are supplied by the test. The
+database cannot verify chain facts, so this case proves the **write boundary only**. It
+does not prove that the facts came from a verified chain observation, and it is not
+production confirmation authority.
+
+The nine production-pipeline cases in `tests-backend/evidence-anchor-confirmation.test.ts`
+(eight success paths and the non-finalized case) need a genuine `TrustedAnchorVerification`.
+They are skipped by `P1_APPROVAL_SKIP` while the approval is pending. Against a
+disposable PostgreSQL provisioned exactly as CI provisions it, they **passed at
+`3ee4da9`** (831 pass, 0 fail, 2 skip) and are skipped on this branch (822 pass, 0 fail,
+11 skip). A companion case, "while the P1 approval is pending, production trusted authority
+is refused", runs in their place and asserts `CONFIG_APPROVAL_PENDING` and a null operator
+reader. The production success path is therefore **not covered end to end** until an
+authenticated approval is committed. This is a stated limitation, not a passing result.
+
+## 4b. Approval authentication design (proposed; not implemented)
+
+This section is design only. No verifier exists, `SUPPORTED_AUTHENTICATION_METHODS`
+remains empty, and the committed record remains `pending`. Nothing in this section opens a
+path to production authority.
+
+**Statement.** The reviewer signs a canonical JSON statement (the same sorted-key
+canonicalization as the fingerprints) containing: `purpose`
+(`ponte-registry-reader-authority`), `chainId` (421614), the registry address and runtime
+hash, `reviewedCommit` (40 hex), `deploymentManifestSha256`, `buildIdentitySha256`,
+`decision`, `reviewerKeyId`, `issuedAt`, `expiresAt` (at most 30 days later) and a unique
+`approvalId`. Unknown fields are refused.
+
+**Signature.** Ed25519, detached, over `"PONTE-P1-APPROVAL-V1\n" || SHA-256(canonical statement)`,
+verified with `node:crypto` and no new dependency. The algorithm is fixed by the method
+name `ed25519-detached-v1`. It is never read from the record, which prevents algorithm
+confusion.
+
+**Trust anchor.** A committed key registry, `contracts/ponte-reviewer-keys.json`, holds public
+keys only: `keyId`, `algorithm`, `publicKey`, `reviewer`, `validFrom`, `validUntil`, `status`
+(`active` or `revoked`) and `revokedAt`. The registry's SHA-256 is pinned in a code constant
+that a separate code owner must review. Reviewer private keys are held offline, on a
+hardware token, and never in the repository, CI or the sandbox.
+
+**Rotation and revocation.** A new key is added with a `validFrom` date, and old keys
+remain for audit with `validUntil`. A key id is never reused. A revoked key refuses every
+approval with `issuedAt >= revokedAt`. A missing or unparseable `revokedAt` refuses.
+
+**Replay and scope.** The signature covers both fingerprints, so an approval cannot be
+moved to a different manifest or build identity. Reuse across commits with identical
+artifacts is intended. Expiry bounds reuse in time. CI keeps an append-only log of
+`approvalId` values and fails if an id is reused with different content. The runtime gate
+cannot read that log, so this check lives in CI.
+
+**Commit binding.** The runtime gate binds artifact hashes and never reads git. CI verifies
+that `reviewedCommit` contains artifacts whose hashes match the record, and that
+`reviewedCommit` is an ancestor of the commit that introduced the approval.
+
+**Fail-closed refusals.** Each of these produces a distinct code: unknown method, unknown
+key, algorithm mismatch, invalid signature, key revoked, key not yet valid or expired, time
+outside `[issuedAt, expiresAt)`, clock unavailable, registry hash mismatch, unexpected
+fields, and any verifier exception.
+
+**Self-asserted fields.** Reviewer name, organisation, independence declaration and
+approval link are display data only. They are never used for authorization.
+
+**Limitations of this design.** A repository administrator who can merge code can change the
+gate itself. The design moves that control behind a separately reviewed constant and a
+separate signing key, but it does not remove the need for branch protection and code
+ownership. GitHub review records are not cryptographic evidence, so they are corroboration
+at most.
+
+**Preconditions before any implementation.** An offline key ceremony. Branch protection
+and code owners configured. Independent completion of the NOT VERIFIED items: explorer source
+verification, block-timestamp check, and live RPC re-verification. Tests for each refusal
+above, including a forged signature, a wrong key, a revoked key, an expired key, a replayed
+approval with altered artifacts, a registry hash mismatch, and unknown fields.
+
 ## 5. Finality
 
 Arbitrum exposes three block tags. This phase uses exactly one of them for
