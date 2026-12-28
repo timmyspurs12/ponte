@@ -1,46 +1,48 @@
-# PONTE P1 Registry — Independent Adversarial Technical Review (Revision 2)
+# PONTE P1 Registry — Arena AI-Assisted Technical Assessment (Revision 3)
+
+> **This is an AI-assisted technical assessment. It is not an independent human audit and not approval.**
+> P1 remains `pending`. No reviewer, decision, signature or approval field has been filled.
 
 **Subject:** `PonteRouteDecisionEvidenceRegistry` at `0xf35e06d6c1c93be386f130c20b7ee57300a32a4e`
 **Network:** Arbitrum Sepolia, chain ID 421614
-**Deployment tx:** `0x00e7d71f…3c3c06`, block 340277748
-**Review checkpoint:** block 341827131 (`0x145fde3b`), hash `0xb17d2c88…90e0d`
+**Deployment tx:** `0x00e7d71f…3c3c06`, block 340277748 (operator-supplied)
+**Review checkpoint:** block 341827131 (`0x145fde3b`), hash `0xb17d2c88…90e0d` (operator-supplied; not independently retrieved)
 **Pinned review target:** commit `3ee4da962517f7c6b5f6d8da68bf23fd25317bff`
-**Reviewer:** Arena Agent Mode (AI assistant). **This is not an independent human audit and is not approval.**
-**P1 status:** remains `pending`. No reviewer, decision, signature or approval field has been filled.
 
 ---
 
-## 0. Revision status and what changed
+## 0. Revision 3: what changed and why
 
-This revision was requested after the operator said an evidence archive (`ponte-p1-live-evidence.tar.gz`) had been attached. **The archive was not found in the sandbox.** Searches covered `/home`, `/tmp`, `/mnt`, `/data`, `/workspace`, `/uploads`, `/srv`, `/var/tmp`, `/root`, the Arena workspace, the repository, its `transfer/`, `docs-registry-deliverables/` and `p1-m3-remediation/` folders, and a filename and mtime scan for `*live-evidence*`, `SHA256SUMS.txt` and `OPERATOR-HANDOVER.md`. None was present. The absence is a sandbox fact, not a finding about the archive's validity. The archive's SHA-256 has therefore **not** been computed or compared, and nothing in it has been extracted or read.
+Revision 2 was published as `ab9096a`. This revision corrects that work. The earlier commit is preserved, and this revision is a new commit on the same branch.
 
-Consequently:
+| Item | Revision 2 problem | Revision 3 action |
+|---|---|---|
+| F3-4 (poc2) | `true` was hard-coded. The check proved nothing. | Retained in `poc2` unchanged for history and marked superseded. Replaced by computed authorization classification **F3-4R** in `poc3`, built from executed reverts and an admin success probe. ABI alone is not claimed to prove gating. |
+| F3-2 / F3-3 (poc2) | Actual authorization tests | Kept. Re-executed on fresh deployments in `poc3` (F3A-1..5, F3B-5, F3C-3). |
+| SOL-F3 analysis (poc2) | A pending candidate was created before the admin-loss discussion, so the scenario was not separated. | Three separate fresh deployments: **A** (lost, no pending), **B** (lost after a valid proposal), **C** (lost, candidate never acts). Observable behaviour is separated from custody assumptions. Severity explanation revised (§7.3). |
+| F1-4 (poc2) | Checked only that the head was non-zero. | Replaced by **F1-4R**: head captured after the squatter's anchor and again after revocation. `latestSequence` and `latestPayloadHash` are compared with exact equality, and the complete returned bytes too. |
+| F3-5 (poc2) | Described as an outsider probe, but worded as if it simulated key loss plus compromise. | Renamed **F3-5R**. It is an outsider-refusal probe only. The compound conclusion is labelled as source reasoning plus an assumption (§7.3, §8.5). |
+| F2-6 (poc2) | Expected the EVM to refuse a call from the burn address. This asks the simulator to prove a key does not exist, which it cannot. **FAILED.** | The original FAIL is **retained** in `poc2-results.json` for historical transparency. It is reclassified as a test-design limitation, not a contract vulnerability. **F2-6R** shows the limitation (§7.2). |
+| Non-executed items | Some entries in the new script would have been recorded as PASS without any execution. | Moved to **NOTE**: source reasoning, assumptions and method notes never carry PASS or FAIL. |
 
-- **Step 1 (archive verification): BLOCKED.** No hash, no extraction, no checksum verification, no handover inspection.
-- **Step 2 (live-evidence reconciliation): BLOCKED.** No Tenderly, RPC, PublicNode, event-set or Sourcify raw response could be examined. No prior NOT VERIFIED finding was reassessed on the basis of archive contents.
-- **Step 3 (Solidity reassessment): COMPLETED** offline against the pinned source and the local EVM harness.
-- **Step 4 (PoC verification): COMPLETED.** Two harnesses were inspected and a second harness was added for the gaps found.
-- **Step 5 (report update): COMPLETED** as this document, with blocked items left as blocked.
+**Preserved from earlier revisions (unchanged):** `scripts/poc.cjs`, `outputs/run.out`, `outputs/poc-results.json` (27 checks, 27 PASS as behaviour observations); `scripts/poc2.cjs`, `outputs/poc2.out`, `outputs/poc2-results.json` (23 checks, 22 PASS, 1 FAIL; F2-6 failure retained); build outputs; inputs.
 
-Live endpoints were not retried in this revision. In the previous revision, `sepolia-rollup.arbitrum.io/rpc`, `sepolia.arbiscan.io` and `sourcify.dev` returned no connection (HTTP 000), and `public-en.sepolia.arbitrum.io` failed DNS resolution. The sandbox has outbound access only to GitHub, npm and PyPI hosts, so these failures are environmental restrictions.
-
-An untracked workspace folder, `docs-registry-deliverables/p1-evidence/`, contains `verify-deployment-live.json`, `build-identity-rebuilt.json`, `expected-values.json`, `forge-test.log`, `slither-summary.log` and similar files (dated Dec 28 07:05). **These are not the operator archive**, their provenance is unknown, and they were **not** used as evidence in this revision.
-
-**Action needed from the operator:** re-attach `ponte-p1-live-evidence.tar.gz`, or give an absolute workspace path to it. Then this review can compute the SHA-256 and run Steps 1 and 2.
+**Not used in this revision:** the operator archive (`ponte-p1-live-evidence.tar.gz`) was not available to Arena. No live RPC, explorer or Sourcify endpoint was retried. All archive-dependent and live items remain NOT VERIFIED.
 
 ---
 
 ## 1. Methodology and evidence categories
 
-Every item below is labelled with one of three evidence categories:
+Each claim is tagged:
 
-- **[OP]** Operator-supplied material, as described in the operator packet or task text. Not retrieved by this review.
-- **[AR-REB]** Reproduced by Arena's own offline recompilation of the pinned source.
-- **[AR-EVM]** Executed by Arena in a local EVM (`@ethereumjs/evm` 10.2.0, chain ID 421614, Prague). This is **not** the Arbitrum Sepolia execution environment and is **not** deployed-chain evidence.
+- **[AR-REB]** Arena offline reproduction (`scripts/build.cjs`, `outputs/build.out`).
+- **[AR-EVM]** Arena local-EVM execution (`@ethereumjs/evm` 10.2.0, chain ID 421614, Prague). **Not Arbitrum Sepolia; not deployed-chain evidence.**
+- **[AR-SRC]** Arena reasoning from the pinned source. **Not executed.**
+- **[ASSUMPTION]** A custody or operational fact the EVM cannot establish.
+- **[OP]** Operator-collected material described in the operator packet or task text. **Not retrieved by Arena.**
+- **[NOT VERIFIED]** Anything Arena could not access.
 
-Statuses: PASS, FAIL, NOT VERIFIED, INCOMPLETE, NOT APPLICABLE. Severity: CRITICAL, HIGH, MEDIUM, LOW, INFORMATIONAL.
-
-Raw outputs: `p1-evidence-packet/independent-review-raw/`.
+Statuses: PASS, FAIL, NOT VERIFIED, INCOMPLETE, NOT APPLICABLE. Severity: CRITICAL, HIGH, MEDIUM, LOW, INFORMATIONAL. **PASS in a local-EVM check means the stated behaviour was observed locally, not that the contract is secure.** NOTE entries are not checks.
 
 ---
 
@@ -48,283 +50,298 @@ Raw outputs: `p1-evidence-packet/independent-review-raw/`.
 
 | ID | Area | Status | Severity | Evidence |
 |---|---|---|---|---|
-| TI-1 | Pinned artefact hashes at `3ee4da9` | PASS | INFORMATIONAL | AR-REB (`git show \| sha256sum`) |
-| TI-2 | `origin/main` drift from pinned target | PASS (pin held) | MEDIUM | AR-REB (git diff) |
-| TI-3 | Operator archive present; SHA-256 match | NOT VERIFIED (archive not found) | HIGH | §3 |
-| TI-4 | Archive internal SHA256SUMS entries | NOT VERIFIED (blocked by TI-3) | HIGH | §3 |
-| DEP-1 | On-chain code, deployment tx and receipt | NOT VERIFIED | HIGH | [OP] only, unreadable |
+| TI-1 | Pinned artefact hashes at `3ee4da9` | PASS | INFORMATIONAL | AR-REB |
+| TI-2 | `origin/main` drift from pinned target | PASS (pin held) | MEDIUM | AR-REB |
+| TI-3 | Operator archive present; SHA-256 match | NOT VERIFIED | HIGH | not available |
+| TI-4 | Archive internal SHA256SUMS | NOT VERIFIED | HIGH | not available |
+| DEP-1 | On-chain code, deployment tx and receipt | NOT VERIFIED | HIGH | [OP] only |
 | DEP-2 | Deployed runtime hash equals manifest (offline) | PASS (local EVM) | INFORMATIONAL | AR-EVM V-1 |
-| SRC-1 | Sourcify matchId 64041134 (exact, creation, runtime) | NOT VERIFIED | HIGH | [OP] only, unreadable |
-| SRC-2 | Exact source comparison at `3ee4da9` | PASS (offline rebuild) | INFORMATIONAL | AR-REB |
+| SRC-1 | Sourcify matchId 64041134 | NOT VERIFIED | HIGH | [OP] only |
+| SRC-2 | Exact source comparison at `3ee4da9` (offline) | PASS (offline rebuild) | INFORMATIONAL | AR-REB |
 | BLD-1 | Reproducible build at `3ee4da9` | PASS (offline) | INFORMATIONAL | AR-REB |
 | BLD-2 | Compiler binary provenance | INCOMPLETE | LOW | not compared upstream |
-| HIST-1 | Historical state at block 341827131 | NOT VERIFIED | HIGH | [OP] only, unreadable |
-| EVT-1 | Full on-chain event history | NOT VERIFIED | HIGH | [OP] only, unreadable |
+| HIST-1 | Historical state at block 341827131 | NOT VERIFIED | HIGH | [OP] only |
+| EVT-1 | Full on-chain event history | NOT VERIFIED | HIGH | [OP] only |
 | EVT-2 | Constructor events (topics asserted) | PASS (local EVM) | INFORMATIONAL | AR-EVM V-2, V-3 |
-| EVT-3 | `EvidenceAnchored` emission (topic0, indexed payloadHash) | PASS (local EVM) | INFORMATIONAL | AR-EVM V-8 |
-| SOL-P1 | Role boundaries (attestor, admin, pending admin) | PASS (local EVM) | INFORMATIONAL | AR-EVM R-1..R-5, L1-5, V-6 |
+| EVT-3 | `EvidenceAnchored` emission | PASS (local EVM) | INFORMATIONAL | AR-EVM V-8 |
+| SOL-P1 | Role boundaries | PASS (local EVM) | INFORMATIONAL | AR-EVM R-1..R-5, L1-5, V-6 |
 | SOL-P2 | Sequence and continuity | PASS (local EVM) | INFORMATIONAL | AR-EVM S-1..S-7 |
-| SOL-P3 | Constructor chain-ID and role-overlap guards | PASS (local EVM) | INFORMATIONAL | AR-EVM C-1, C-2 |
+| SOL-P3 | Constructor guards | PASS (local EVM) | INFORMATIONAL | AR-EVM C-1, C-2 |
 | SOL-P4 | Attestor revocation and re-add | PASS (local EVM) | INFORMATIONAL | AR-EVM V-4..V-7 |
-| SOL-F1 | Cross-attestor evidence-ID first-claim (squatting) | Design property; **conditional** | **LOW** as deployed; MEDIUM if a second attestor is added (was MEDIUM) | AR-EVM F1-1..F1-4 |
-| SOL-F2 | Pending admin cannot be cleared to zero | Design property | **LOW** (unchanged; wording corrected) | AR-EVM F2-1..F2-5 |
-| SOL-F3 | Admin-key loss: admin-gated functions unavailable | Design property | **LOW** for admin loss alone (was MEDIUM); compound scenario noted | AR-EVM F3-1..F3-5 |
-| SOL-F4 | Payload content not verified on chain | NOT APPLICABLE (documented) | INFORMATIONAL | source NatSpec |
-| SOL-F5 | Chain-ID check only at construction | PASS (no replay path identified) | INFORMATIONAL | source review |
-| TEST-1 | Repository Solidity test suite | NOT VERIFIED (not run; no Foundry) | MEDIUM | — |
-| TEST-2 | Harness coverage gaps (PoC) | INCOMPLETE (closed in part by poc2) | LOW | §8 |
+| SOL-F1 | Cross-attestor first claim of an evidence ID | Design property, conditional | **LOW** as deployed; MEDIUM if a second attestor is authorised | AR-EVM F1-1..F1-4, **F1-4R** (exact head equality) |
+| SOL-F2 | Pending admin cannot be cleared to zero | Design property | **LOW** | AR-EVM F2-1..F2-5, F2-6R (limitation) |
+| SOL-F3 | Administrator-key loss | Design property; recovery depends on prior proposal and candidate key | **LOW**, with explicit escalation criteria (rationale revised) | AR-EVM **F3A**, **F3B**, **F3C**, **F3-4R**, F3-5R; AR-SRC notes |
+| SOL-F4 | Payload content not verified on chain | NOT APPLICABLE | INFORMATIONAL | AR-SRC |
+| SOL-F5 | Chain-ID check only at construction | PASS (no replay path identified) | INFORMATIONAL | AR-SRC |
+| TEST-1 | Repository Solidity test suite | NOT VERIFIED (not run) | MEDIUM | — |
+| TEST-2 | Harness coverage and test-quality issues | INCOMPLETE (corrected in part by poc3) | LOW | §8.2 |
 | EV-1 | Manifest `sourceVerification.status: verified` | NOT VERIFIED | HIGH | [OP] claim |
-| EV-2 | Approval JSON fingerprints vs pinned manifest and build identity | PASS | INFORMATIONAL | AR-REB (canonical hash) |
-| EV-3 | Approval JSON on `origin/main` (no approval recorded) | PASS (observed) | INFORMATIONAL | AR-REB (git show) |
-| EV-4 | Operator handover claims | NOT VERIFIED (archive not found) | HIGH | §3 |
+| EV-2 | Approval fingerprints vs pinned artefacts | PASS | INFORMATIONAL | AR-REB |
+| EV-3 | Approval JSON on `origin/main` (pending, no approval) | PASS (observed) | INFORMATIONAL | AR-REB |
+| EV-4 | Operator handover claims | NOT VERIFIED | HIGH | not available |
 | EV-5 | Gate design on `origin/main` | INCOMPLETE (grep only) | LOW | not executed |
 
 ---
 
-## 3. Archive validation (Step 1) — BLOCKED
+## 3. Archive validation — NOT VERIFIED
 
-| Check | Expected | Result |
-|---|---|---|
-| Archive present | `ponte-p1-live-evidence.tar.gz` | **Not found** |
-| SHA-256 | `b08d2d61d9d1e09f31fdbe15af578a327b5f7579f0bea0ffbf67a8d1049b423a` | **Not computed** (no file) |
-| Extraction | to a temporary review directory | **Not performed** |
-| `SHA256SUMS.txt` entries | every entry verified | **Not performed** |
-| `OPERATOR-HANDOVER.md` | inspected | **Not performed** |
-| Underlying JSON | inspected | **Not performed** |
+The operator archive was not available to Arena in this revision. Its SHA-256 was not computed, nothing was extracted, and no checksum was verified. Nothing from it is relied on.
 
-The hash mismatch procedure in the brief (stop and investigate) has **not** been triggered, because no hash was computed. The archive is not treated as invalid.
+## 4. Live-evidence reconciliation — NOT VERIFIED
 
-Operator-supplied material used in this revision (from the operator packet and the task text, not retrieved here): the deployment tx and block, the checkpoint number and hash, the matchId 64041134, the `verified` manifest status, and the handover content. All of these remain **[OP]** and **NOT VERIFIED**.
-
----
-
-## 4. Live-evidence reconciliation (Step 2) — BLOCKED
-
-Each item was checked against what can be done without the archive.
-
-| Item | Raw evidence in hand? | Status |
-|---|---|---|
-| Tenderly historical state at 341827131 | No | NOT VERIFIED |
-| Deployment tx and receipt, official Arbitrum RPC | No | NOT VERIFIED |
-| Deployment tx and receipt, PublicNode | No | NOT VERIFIED |
-| Event sets from the three providers | No | NOT VERIFIED; cannot compare providers |
-| Sourcify minimal and full responses | No | NOT VERIFIED |
-| Exact source comparison at `3ee4da9` | Partly: offline source hash and rebuild (SRC-2) | PASS for the offline rebuild; the comparison against Sourcify's stored source is NOT VERIFIED |
-| Checkpoint block number and hash | Number is `341827131` = `0x145fde3b`; hash only from [OP] | Number consistent; hash NOT VERIFIED |
-| SHA-256 evidence inventory | No | NOT VERIFIED |
-
-**Prior NOT VERIFIED findings that could be reassessed with raw evidence, and their status now:** DEP-1, SRC-1, HIST-1, EVT-1 and EV-1 remain NOT VERIFIED. Each needs the archive or a live re-run. Nothing has been converted to PASS.
-
-Independent reproduction in this revision is limited to offline items. It does not include any live RPC, explorer or Sourcify response.
-
----
+No live RPC, explorer or Sourcify response is available to Arena. The recorded endpoint failures are in `inputs/network-attempts.txt`. DEP-1, SRC-1, HIST-1, EVT-1 and EV-1 remain NOT VERIFIED and have not been converted to PASS.
 
 ## 5. Offline verification of pinned artefacts and build
 
-### TI-1 — Pinned artefact hashes — PASS — INFORMATIONAL [AR-REB]
-- `contracts/src/PonteRouteDecisionEvidenceRegistry.sol` `27170a20…4b51b`
-- `contracts/ponte-registry-deployment-manifest.json` `9f8057ae…2010`
-- `contracts/ponte-registry-build-identity.json` `11b4b375…e338`
-- `contracts/foundry.toml` `40bea580…9e59`
+Unchanged from revision 2. Summary:
 
-### TI-2 — `origin/main` drift — PASS (pin held) — MEDIUM [AR-REB]
-- `origin/main` = `5e605f7`, four commits ahead of `3ee4da9`. The Solidity source, manifest, build identity and `foundry.toml` are unchanged. Application-layer evidence code, the approval JSON (created on main) and docs changed.
-- This review stays pinned to `3ee4da9`. Any approval record must name the pin explicitly.
+- **TI-1 (PASS):** pinned hashes at `3ee4da9`. `contracts/src/PonteRouteDecisionEvidenceRegistry.sol` `27170a20…4b51b`; manifest `9f8057ae…2010`; build identity `11b4b375…e338`; `foundry.toml` `40bea580…9e59`.
+- **TI-2 (PASS, pin held):** `origin/main` is four commits ahead. The Solidity source, manifest, build identity and `foundry.toml` are unchanged. The approval JSON was created on `main`.
+- **BLD-1 / SRC-2 (PASS, offline):** `scripts/build.cjs` with solc 0.8.28+commit.7893614a, optimizer 200 runs, Prague, IPFS metadata. Creation 2593 bytes, keccak `0x940b3099…6573`. Runtime 2131 bytes, keccak `0x4ee5b039…7345`. Both match the build identity and the manifest.
+- **EV-2 (PASS):** approval fingerprints equal canonical hashes of the pinned manifest and build identity.
+- **EV-3 (PASS, observed):** the approval record on `main` is `pending`, with no reviewer or decision.
 
-### SRC-2 / BLD-1 — Exact source and reproducible build — PASS (offline) — INFORMATIONAL [AR-REB]
-Independent recompilation: `p1-evidence-packet/independent-review-raw/build.cjs` and `build.out`, using `solc` 0.8.28+commit.7893614a from `contracts/node_modules/solc`, optimizer on with 200 runs, EVM `prague`, default IPFS metadata.
+## 6. Local-EVM verification of runtime and events
 
-| Artefact | Result | Build identity |
-|---|---|---|
-| Creation, 2593 bytes | keccak `0x940b3099535852d50430c006678e4d35aafd493e6659bda1250e5f6ea9d56573` | matches |
-| Runtime, 2131 bytes | keccak `0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345` | matches; manifest runtime hash matches |
-| `bytecodeHash: none` (control) | 2552 / 2090 bytes; different | expected to differ, confirms IPFS setting is part of identity |
+- **DEP-2 (PASS, local):** runtime returned by the pinned creation code hashes to the manifest runtime hash (`poc2` V-1).
+- **EVT-2 / EVT-3 (PASS, local):** constructor and `EvidenceAnchored` topics asserted (`poc2` V-2, V-3, V-8).
 
-The operator's `raw/rebuilt-creation.hex` also hashes to `0x940b3099…`, and `raw/rebuilt-runtime.hex` to `0x4ee5b039…`, so the operator rebuild and this rebuild are byte-identical. This is a consistency check, not an independent origin for the operator's file.
+Local event checks do not establish the on-chain event history.
 
-### BLD-2 — Compiler provenance — INCOMPLETE — LOW
-`soljson.js` SHA-256 `9ef37cc1…3861970` has been recorded but not compared with an upstream solc 0.8.28 release checksum.
+## 7. Solidity reassessment
 
-### EV-2 — Approval fingerprints — PASS — INFORMATIONAL [AR-REB]
-On `origin/main`, the approval JSON records `deploymentManifest` `0faddb6e…8fcdf` and `buildIdentity` `a33696a3…8efa`. These equal the SHA-256 of the sorted-keys compact canonical JSON of the pinned manifest and build identity. The raw file hashes differ, so the record uses canonical hashing. Consistent.
+Source: `3ee4da9:contracts/src/PonteRouteDecisionEvidenceRegistry.sol`, 172 lines, Solidity 0.8.28. No external calls, no ETH handling, no upgrade mechanism.
 
-### EV-3 — Approval state — PASS (observed) — INFORMATIONAL [AR-REB]
-`decision: "pending"`, `reviewer: null`, `decidedAt: null`, `approvalReference: null`, `authentication: null`. The file does not exist at `3ee4da9`. P1 remains pending.
+Relevant pinned code, read directly from the source for this revision:
 
----
+- `setAttestor` is `_requireAdmin()`-gated and refuses the admin or the pending admin.
+- `proposeAdmin(candidate)` is `_requireAdmin()`-gated and refuses zero, the current admin, and any attestor. It sets `pendingAdmin`.
+- `acceptAdmin()` reads `pendingAdmin`. It reverts `NoPendingAdmin` if zero, `NotPendingAdmin` unless `msg.sender == pendingAdmin`, and `RoleOverlap` if the sender is an attestor. It then sets `admin = msg.sender` and clears `pendingAdmin`. It has no admin check, no time limit and no expiry.
+- `pendingAdmin` is a public state variable. The only writer is `proposeAdmin`, which is admin-gated.
+- There is no cancel, renounce, pause or recovery function.
 
-## 6. Local EVM verification of runtime, constructor and events
+**Deployed configuration (manifest, not confirmed on chain):** one administrator `0xbBa605…DFe4A` and one attestor `0x0dff874a…affff`.
 
-Harness: `harness.cjs` and `poc.cjs` (27 checks), and `poc2.cjs` (23 checks, added in this revision). Both load the pinned creation bytecode from `raw/rebuilt-creation.hex` (hash verified above) and append `abi.encode(administrator, initialAttestor)` from the manifest roles. The constructor arguments are `0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A` and `0x0dff874a01a2ca7b95b534bae649facb3c6affff`.
+### 7.1 SOL-F1 — first claim of an evidence ID by any attestor — LOW as deployed; MEDIUM if a second attestor is authorised
 
-### DEP-2 — Deployed runtime hash (local) — PASS — INFORMATIONAL [AR-EVM]
-V-1: runtime returned by the constructor hashes to `0x4ee5b039…7345` (2131 bytes), equal to the manifest's `runtimeBytecodeHash`. This is a local execution result, not on-chain code.
+**Observed (AR-EVM):**
+- An outsider cannot claim an unused ID (F1-1, `Unauthorized`).
+- After the admin adds a second attestor, that attestor can claim an unused ID first (F1-2). The intended attestor is then refused sequence 1 with `InvalidSequence` (F1-3).
+- **F1-4R (exact comparison):** the squatter anchors sequence 1 with payload P. The head read immediately afterwards is `latestSequence = 1` and `latestPayloadHash = P`. The admin revokes the squatter. The head is read again. `latestSequence` and `latestPayloadHash` are identical before and after (F1-4R-d, F1-4R-e). The complete returned bytes are identical (F1-4R-f).
+- After revocation the squatter cannot extend its head (`Unauthorized`, F1-4R-h).
 
-### EVT-2 / EVT-3 — Constructor and anchor events — PASS (local) — INFORMATIONAL [AR-EVM]
-- V-2: constructor emits `AdminTransferred` (topic0 `0xf8ccb027…`) then `AttestorSet` (topic0 `0xef9cbc9f…`), both asserted.
-- V-3: `AdminTransferred.newAdmin` equals the manifest administrator.
-- V-8: `EvidenceAnchored` topic0 `0x6bd4f5c0…` (keccak of the event signature, checked against the computed signature hash) and the indexed `payloadHash` equal the expected value.
+**Source reasoning [AR-SRC]:** `_evidenceHeads` is keyed only by `evidenceId`. The head is append-only, and no admin function resets or removes it.
 
-Local event checks do not establish the on-chain event history (EVT-1 remains NOT VERIFIED).
+**Assessment:** Only an attestor can write, so an outsider has no path. With one attestor, no other writer exists. The risk requires a second attestor, which requires an admin action or a compromised attestor key. Revocation does not clear a squat. Whether this matters depends on how evidence IDs are derived off chain, which is outside the source. If IDs are bound to the attestor off chain, the squat is harmless. This is not established here.
 
----
+**Remediation options (not applied):** namespace heads by `(attestor, evidenceId)`; derive IDs from the attestor address; or commit to a single-attestor deployment. Each option changes the contract and requires a new deployment and review target.
 
-## 7. Solidity reassessment (Step 3)
+### 7.2 SOL-F2 — a pending administrator cannot be cleared — LOW
 
-Source: `3ee4da9:contracts/src/PonteRouteDecisionEvidenceRegistry.sol`, 172 lines, Solidity 0.8.28, no external calls, no ETH handling, no upgrade mechanism.
+**Observed (AR-EVM):**
+- `proposeAdmin(0)` reverts `ZeroAddress` (F2-2).
+- `proposeAdmin(admin)` reverts `AlreadyAdmin` (F2-3).
+- The admin can overwrite the pending candidate (F2-1). The overwritten candidate is then refused `NotPendingAdmin` (F2-4).
+- Proposing a burn address neutralises a live candidate in practice (F2-5).
 
-**Deployed role configuration (from the manifest, not yet confirmed on chain):** one administrator, `0xbBa605…DFe4A`, and one attestor, `0x0dff874a…affff`. Evidence in this review shows the registry as deployed has a single attestor and no second attestor **unless the admin has since added one**. That live attestor set is part of the NOT VERIFIED EVT-1 / HIST-1 checks.
+**Exposure:** while a candidate is pending, its key alone can take over the admin role. Overwriting is the only remedy.
 
-### SOL-F1 — Cross-attestor evidence-ID first-claim — **LOW** as deployed (was MEDIUM); conditional MEDIUM
+**F2-6 history, retained and reclassified.** The original test asserted that a call from the burn address `0x…dEaD` is refused, and was meant to show the proposal is inert. It **failed** (`poc2-results.json`, F2-6). The failure is kept in the record.
 
-**Mechanism (confirmed locally, F1-2 and F1-3):** `_evidenceHeads` is keyed only by `evidenceId`. Any address that passes `isAttestor` can anchor sequence 1 on any unused ID. Once written, the head belongs to that ID, and the intended attestor is refused with `InvalidSequence`.
+**Why EVM simulation cannot establish this (AR-EVM / ASSUMPTION):** the local EVM accepts the caller address as an input and does not authenticate it. Any address can be made the `msg.sender` of a simulated call. A simulated run therefore shows only what the contract does when given that caller. It cannot show whether anyone holds the private key for that address. Key status is a custody fact outside the EVM. The original F2-6 expectation was an unsupported claim about key absence, and the failure is a test-design error, not a contract vulnerability.
 
-**Is it exploitable as deployed?** Not by an outsider: a non-attestor is refused with `Unauthorized` (F1-1). With exactly one attestor, there is no second writer who could pre-empt that attestor's own IDs. The risk exists only if at least one more attestor is authorised.
+**F2-6R (limitation demonstrated):** the burn address's `acceptAdmin` call succeeded inside the simulator and the admin became the burn address. This confirms the simulator's limit. It is not a contract finding.
 
-**Who must act for the risk to exist?** The admin must add a second attestor (`setAttestor`), or an existing attestor key must be compromised (the attacker then needs an attestor key, which is a stronger precondition than any outsider's).
+### 7.3 SOL-F3 — administrator-key loss — LOW (rationale revised; escalation criteria added)
 
-**Does revocation fix it?** No. Revoking the squatting attestor leaves the head unchanged (F1-4). The registry is append-only, and there is no admin reset, so a squat cannot be removed on chain.
+The earlier revision treated administrator loss as one scenario. The pinned source supports three distinct cases, each tested on a fresh deployment (`poc3` F3A, F3B, F3C).
 
-**Is it a defect?** It is a property of the first-claim model, not a bug in the checks. The source NatSpec describes attestor-authored commitments but does not state that IDs are namespaced per attestor. Whether this is acceptable depends on how evidence IDs are derived off chain: if IDs are derived from the attestor's own identity, a squat is harmless to the intended payload, but this is not established by the source.
+**Case A — administrator lost, no pending administrator (F3A-0..F3A-7).** [OBSERVED and AR-SRC]
+- An ordinary attestor cannot initiate replacement (`proposeAdmin` → `Unauthorized`, F3A-1). An outsider cannot either (F3A-2).
+- With no pending candidate, `acceptAdmin` reverts `NoPendingAdmin` for both attestor and outsider (F3A-3, F3A-4).
+- An attestor cannot change the attestor set (`setAttestor` → `Unauthorized`, F3A-5).
+- Admin and `pendingAdmin` are unchanged after all attempts (F3A-6).
+- The attestor can still anchor (F3A-7).
+- **Recovery mechanisms in the source:** none. The only writer of `pendingAdmin` is the admin-gated `proposeAdmin`. Without a prior proposal, no caller can change the admin. Result: `setAttestor` and `proposeAdmin` are permanently unavailable.
 
-**Severity and reasoning:** LOW for the registry as deployed, which has one attestor and no outsider path. The finding becomes MEDIUM once a second attestor is authorised, unless the ID scheme is namespaced per attestor.
+**Case B — administrator lost after proposing a valid candidate (F3B-1..F3B-6).** [OBSERVED]
+- The admin proposes candidate C (valid: not admin, not attestor) before the loss.
+- C calls `acceptAdmin` and succeeds (F3B-2). The computed count of admin-originated transactions after the proposal is zero (F3B-3). **The candidate becomes admin without the original administrator's signature at acceptance time.** The authorization is the admin's earlier proposal.
+- C becomes admin and `pendingAdmin` is cleared (F3B-4). The former admin is refused (F3B-5). The new admin can administer (F3B-6).
+- **Recovery exists in this case, but only if (i) a proposal was made before the loss and (ii) the candidate's key is available.** The pending candidate is therefore a standing recovery credential. Its key is the same exposure described in SOL-F2.
 
-**Remediation options:** namespace heads by `(attestor, evidenceId)`; derive IDs from the attestor address; or formally commit to a single-attestor deployment. Each of these changes the contract and requires a new deployment and review target. None is applied here.
+**Case C — administrator lost, candidate's key unavailable (F3C-1..F3C-7).** [OBSERVED on-chain consequence; ASSUMPTION on custody]
+- The EVM run models unavailability as "the candidate never calls". This is a model, not a proof.
+- The attestor and outsider cannot accept (`NotPendingAdmin`, F3C-1, F3C-2). Nobody except the lost admin can overwrite (`Unauthorized`, F3C-3).
+- Admin and `pendingAdmin` are unchanged (F3C-4). The attestor can still anchor (F3C-5).
+- **Source reasoning [AR-SRC]:** there is no expiry, cancel or timeout. The stuck state persists until the candidate acts. Indefinite persistence cannot be shown by a single EVM run (F3C-6, NOTE).
+- **Assumption [ASSUMPTION]:** whether C's private key is lost, destroyed, or held by someone is outside the EVM. The EVM cannot prove a key does not exist. Only the on-chain consequence is observed (F3C-7, NOTE).
+- Result: admin-gated functions are stuck. This is the worst-case recovery state, and it depends on a custody fact the EVM cannot establish.
 
-### SOL-F2 — Pending administrator cannot be cleared — **LOW** (unchanged; wording corrected)
+**Computed authorization classification (F3-4R, replaces the hard-coded F3-4).** The class of each function is computed from observed outsider and attestor reverts and an admin success probe:
 
-**Corrected statement:** a pending administrator *cannot be cleared to zero and cannot be cancelled by the admin's own address*, but *can be overwritten* by a new valid proposal.
+- `setAttestor`: admin-gated (outsider `Unauthorized`, attestor `Unauthorized`, admin ok).
+- `proposeAdmin`: admin-gated.
+- `acceptAdmin`: candidate-gated; reverts `NoPendingAdmin` when nothing is pending.
+- `anchor`: attestor-gated (outsider `Unauthorized`, attestor ok).
 
-Confirmed locally:
-- F2-1: the admin replaces a pending candidate by proposing another address; the new candidate is stored.
-- F2-2: `proposeAdmin(0)` reverts with `ZeroAddress`.
-- F2-3: `proposeAdmin(admin)` reverts with `AlreadyAdmin`.
-- F2-4: the overwritten candidate's `acceptAdmin` reverts with `NotPendingAdmin`.
+This classification comes from executed probes. The ABI alone is not claimed to prove gating.
 
-**Operational consequences:** while a candidate is pending, that address alone can call `acceptAdmin` and take full admin control. If a candidate's key is lost or compromised before acceptance, the admin can neutralise the proposal only by overwriting it with another address. Overwriting with a burn address (e.g. `0x…dEaD`) effectively removes a live candidate, since no key is known for it. This workaround changes state (F2-5), but whether the burn address is truly unowned cannot be verified by simulation (see TEST-2 below).
+**Severity: LOW, with explicit escalation.**
+- Admin-key loss does not stop the current attestor from anchoring (F3A-7, F3C-5). It stops only attestor-set changes and admin changes.
+- Recovery is possible only in Case B, under conditions. Cases A and C leave admin-gated functions permanently or indefinitely stuck.
+- **Escalate to MEDIUM** if an attestor key is also compromised or lost while the admin is unavailable. Then no revocation or replacement is possible. A compromised attestor can keep anchoring forward (F3-1 behaviour), and a lost sole attestor key stops anchoring with no replacement. Both conditions require a second key failure, so the rating is not raised now.
+- **Operational trade-off:** keeping a standing pending candidate (Case B) provides a recovery path, but adds the SOL-F2 exposure. This is a custody and governance decision, not a contract defect.
 
-**Severity:** LOW. The admin retains full control of the pending slot, and the only exposure is a compromised candidate that accepts before it is overwritten.
+### 7.4 SOL-F4, SOL-F5 and SOL-P1..P4
 
-### SOL-F3 — Admin-key loss — **LOW** for admin loss alone (was MEDIUM); compound scenario noted
-
-**Precise unavailability after admin-key loss (F3-2, F3-3):**
-- `setAttestor` is permanently unavailable. No attestor can be added or revoked.
-- `proposeAdmin` is permanently unavailable. The administrator cannot be changed.
-
-**Still available (F3-1):** `anchor` by any current attestor. It requires only `isAttestor` and sequence continuity, with no admin check. Existing attestors can continue to anchor forward indefinitely.
-
-**Not present:** no pause, renounce or recovery function (ABI check, F3-4). The admin-gated function list is exactly `setAttestor` and `proposeAdmin`.
-
-**Compound scenario:** admin loss alone does not stop anchoring. It becomes significant only if an attestor key is also compromised: the attacker can keep anchoring forward, and no one can revoke it on chain. If the sole attestor key is lost, anchoring stops permanently and cannot be restored without the admin. F3-5 was written to show this, but the check only shows that an outsider cannot anchor, which F1-1 already covers. It does not test the compound case fully. This is a limitation of the check, not a contract failure.
-
-**Severity:** LOW for admin-key loss alone, since it has no direct effect on existing or future anchoring by the current attestor. The compound scenario (admin lost and attestor compromised) is a conditional MEDIUM that depends on key custody. Operational mitigation: hold admin and attestor keys in separate, recoverable custody (e.g. multisig for admin).
-
-### SOL-F4 — Payload not verified — NOT APPLICABLE — INFORMATIONAL
-Documented scope: the contract stores hashes and does not verify quote inputs.
-
-### SOL-F5 — Chain-ID check only in constructor — PASS (no replay path) — INFORMATIONAL
-The constructor reverts unless `chainid == 421614` (C-1). `anchor` has no chain check, but the contract cannot be deployed elsewhere through this path. Not tested on other chains.
-
-### SOL-P1..P4 — Role, sequence, constructor and revocation — PASS (local EVM) — INFORMATIONAL
-- Role boundaries: R-1..R-5, L1-5, V-6 (revoked attestor refused with `Unauthorized`).
-- Sequence and continuity: S-1..S-7 (gap, wrong previous hash, zero ID, zero payload hash and `None` kind are all refused).
-- Constructor: C-1 (chain 1 refused) and C-2 (admin equal to attestor refused).
-- Revocation and re-add: V-4..V-7 (new coverage in poc2).
+Unchanged from revision 2. SOL-P1..P4 are PASS (local EVM, executed in `poc.cjs` and `poc2.cjs`). SOL-F4 is NOT APPLICABLE (payload scope is documented). SOL-F5 is PASS (no replay path identified, not tested on other chains).
 
 ---
 
-## 8. PoC verification (Step 4)
+## 8. PoC verification
 
-### 8.1 What was executed
+### 8.1 Scripts and their status
 
-Both harnesses executed in the local EVM. Each check's PASS is computed from the executed result (`ok` or `reason`), not hard-coded. The **detail** strings in `poc.cjs` are partly literal text: for example R-1 says "expected revert Unauthorized" but the pass condition is `!ok` only.
+| Script | Checks | Output | Status in this revision |
+|---|---|---|---|
+| `scripts/poc.cjs` | 27 | `outputs/run.out`, `outputs/poc-results.json` | Preserved unchanged. 27 PASS. |
+| `scripts/poc2.cjs` | 23 | `outputs/poc2.out`, `outputs/poc2-results.json` | Preserved unchanged for history. 22 PASS, 1 FAIL (F2-6). **F3-4 is a hard-coded `true` (superseded). F3-5 is an outsider probe (renamed in poc3). F1-4 is a non-zero check (superseded by F1-4R).** |
+| `scripts/poc3.cjs` | 39 entries: 33 executed checks (PASS) and 6 NOTE entries | `outputs/poc3.out`, `outputs/poc3-results.json` | New. Corrections in this revision. Only PASS and FAIL are checks. NOTE entries are source reasoning, assumptions and method. |
 
-### 8.2 Findings about the harness (TEST-2)
+### 8.2 Test-quality issues and their status
 
 | Issue | Where | Effect | Status |
 |---|---|---|---|
-| Pass conditions check only `!ok` (no revert reason) | R-2, R-3, R-4, R-5 | A revert for an unrelated reason would still pass | Weak; reasons spot-checked in poc2 |
-| `D-2` counts logs but topics were only printed | poc.cjs | Constructor event signatures were checked by eye, not asserted | Closed by V-2 in poc2 |
-| Runtime hash not checked | poc.cjs | Runtime equality was only in `harness.cjs` | Closed by V-1 in poc2 |
-| No attestor-revocation test | poc.cjs | Revocation path untested | Closed by V-5..V-7 in poc2 |
-| `F1-4` head check is only "non-zero" | poc2.cjs | Weak; proves non-zero, not equality to the prior head | Recorded as weak |
-| `F2-6` asserts a key is absent | poc2.cjs | Test design error: any EVM caller can impersonate any address, so inertness of a burn address cannot be shown by simulation | **Test-design error, not a contract failure** |
-| `F3-5` only tests an outsider | poc2.cjs | Does not fully cover the compound scenario | Weak; limitation recorded |
-| Creation bytes from operator file | both | Hash-verified (§5) | Closed |
+| Pass conditions check only that a call reverted (no reason) | poc.cjs R-2..R-5 | An unrelated revert would pass | Weak. Reasons spot-checked in poc2 and poc3. |
+| Constructor event topics only printed | poc.cjs D-2 | Not asserted | Closed by poc2 V-2. |
+| Runtime hash not asserted in the PoC run | poc.cjs | Only in the harness | Closed by poc2 V-1. |
+| Revocation untested in poc.cjs | poc.cjs | Untested | Closed by poc2 V-5..V-7. |
+| F3-4 hard-coded `true` | poc2.cjs | Proved nothing | **Superseded by poc3 F3-4R (computed).** poc2 retained for history. |
+| F1-4 checked only non-zero | poc2.cjs | Weak | **Superseded by poc3 F1-4R (exact equality).** |
+| F2-6 expected refusal of a burn-address call | poc2.cjs | Asked the simulator to prove key absence. **FAILED.** | **Retained as FAIL. Reclassified as a test-design limitation (§7.2). F2-6R added.** |
+| F3-5 worded as key-loss simulation | poc2.cjs | Overstated | **Renamed F3-5R in poc3. Outsider probe only.** |
+| Non-executed items recorded as PASS | candidate poc3 design | Would overstate | **Corrected. Now NOTE entries, never PASS.** |
+| Fixed-value details in poc.cjs | poc.cjs | Some `detail` strings are literal text | Pass conditions are computed. Noted. |
 
-### 8.3 Results: poc.cjs (27 checks)
+### 8.3 Results — `poc.cjs` (27 checks, preserved)
 
-Source file: `independent-review-raw/poc.cjs`. Output: `poc-results.json`. Result: 27 of 27 `PASS` (as behaviour observations; see §8.2 for weak assertions).
+Output: `outputs/run.out` and `outputs/poc-results.json`. 27 of 27 PASS, as behaviour observations.
 
-| ID | Claim | Result | Detail |
+| ID | Result | Claim | Observed detail |
 |---|---|---|---|
-| D-1 | Constructor on chainid 421614 deploys | PASS | 0xec460241…46f3c8 (local EVM address) |
-| D-2 | Constructor emits two events | PASS | log count 2 |
-| D-3 | `admin()` equals manifest administrator | PASS | 0xbBa6…DFe4A |
-| R-1 | Non-attestor cannot anchor | PASS | Unauthorized (revert only) |
-| R-2 | Non-admin cannot setAttestor | PASS | revert (reason not checked) |
-| R-3 | Admin cannot anchor (not attestor) | PASS | revert (reason not checked) |
-| R-4 | Admin cannot be added as attestor | PASS | revert (reason not checked) |
-| R-5 | Pending admin cannot be made attestor | PASS | revert (reason not checked) |
-| S-1 | First anchor (sequence 1, previous 0) succeeds | PASS | ok |
-| S-2 | Sequence gap rejected | PASS | InvalidSequence |
-| S-3 | Wrong previous hash rejected | PASS | PreviousHashMismatch |
-| S-4 | Zero evidenceId rejected | PASS | ZeroEvidenceId |
-| S-5 | Zero payloadHash rejected | PASS | ZeroPayloadHash |
-| S-6 | EvidenceKind None rejected | PASS | InvalidEvidenceKind |
-| S-7 | Sequence 2 succeeds | PASS | ok |
-| M2-0 | Admin adds a second attestor | PASS | ok |
-| M2-1 | Attestor B claims sequence 1 on A's unused ID | PASS | squat succeeds (first claim) |
-| M2-2 | Attestor A then refused | PASS | InvalidSequence |
-| L1-1 | Pending admin cannot be cleared to zero | PASS | ZeroAddress |
-| L1-2 | Pending admin persists until accepted or overwritten | PASS | pendingAdmin = candidate |
-| L1-3 | Stranger cannot accept pending admin | PASS | NotPendingAdmin |
-| L1-4 | Candidate accepts handover | PASS | ok |
-| L1-5 | Former admin loses rights | PASS | Unauthorized |
-| K-1 | Admin can act while holding the key (baseline) | PASS | ok |
-| K-2 | No recovery/renounce/pause function in ABI | PASS | ABI list (no such names) |
-| C-1 | Constructor refuses chain 1 | PASS | revert |
-| C-2 | Constructor refuses admin == attestor | PASS | revert |
+| D-1 | PASS | Constructor on chainid 421614 deploys | 0xec460241764b533aa75e6571fa3342b18f46f3c8 |
+| D-2 | PASS | Constructor emits exactly AdminTransferred(0,admin) and AttestorSet(attestor,true) | log count=2; topics=["0xf8ccb027dfcd135e000e9d45e6cc2d662578a8825d4c45b5e32e0adf67e79ec6","0xef9cbc9f13d403... |
+| D-3 | PASS | admin() equals manifest administrator at deployment | 0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A |
+| R-1 | PASS | Non-attestor cannot anchor | expected revert Unauthorized |
+| R-2 | PASS | Non-admin cannot setAttestor |  |
+| R-3 | PASS | Admin cannot anchor (not attestor) |  |
+| R-4 | PASS | Admin cannot be added as attestor |  |
+| R-5 | PASS | Pending admin cannot be made attestor |  |
+| S-1 | PASS | First anchor (sequence 1, previous 0) succeeds |  |
+| S-2 | PASS | Sequence gap rejected (InvalidSequence) | InvalidSequence |
+| S-3 | PASS | Wrong previous payload hash rejected (PreviousHashMismatch) | PreviousHashMismatch |
+| S-4 | PASS | Zero evidenceId rejected | ZeroEvidenceId |
+| S-5 | PASS | Zero payloadHash rejected | ZeroPayloadHash |
+| S-6 | PASS | EvidenceKind None rejected | InvalidEvidenceKind |
+| S-7 | PASS | Correct continuation (sequence 2) succeeds |  |
+| M2-0 | PASS | Admin adds a second attestor |  |
+| M2-1 | PASS | Attestor B anchors sequence 1 on an ID first used by legitimate attestor A (no per-attestor ownership) | squat succeeds: first claim wins |
+| M2-2 | PASS | Legitimate attestor A is then unable to anchor sequence 1 for that ID | InvalidSequence |
+| L1-1 | PASS | Pending admin cannot be cleared to zero (no cancel path) | ZeroAddress |
+| L1-2 | PASS | Pending admin persists until accepted or overwritten | 0x0000000000000000000000000000000000000033 |
+| L1-3 | PASS | Stranger cannot accept pending admin | NotPendingAdmin |
+| L1-4 | PASS | Candidate accepts two-step handover |  |
+| L1-5 | PASS | Former admin loses admin rights after handover | Unauthorized |
+| K-1 | PASS | Admin can still act while holding the key (baseline) |  |
+| K-2 | PASS | No recovery/renounce/pause function in ABI (admin key loss is unrecoverable) | functions: acceptAdmin,admin,anchor,evidenceHead,isAttestor,pendingAdmin,proposeAdmin,setAttestor |
+| C-1 | PASS | Constructor refuses a chain other than 421614 | revert |
+| C-2 | PASS | Constructor refuses admin == initialAttestor | revert |
 
-### 8.4 Results: poc2.cjs (23 checks, added in this revision)
+### 8.4 Results — `poc2.cjs` (23 checks, preserved for history)
 
-Source: `independent-review-raw/poc2.cjs`. Output: `poc2-results.json` and `poc2.out`. Result: **22 PASS, 1 FAIL**. The FAIL (F2-6) is a test-design error, not a contract failure (§8.2).
+Output: `outputs/poc2.out` and `outputs/poc2-results.json`. 22 PASS and 1 FAIL. **The F2-6 FAIL is retained deliberately (§7.2). F3-4 is superseded (hard-coded `true`). F1-4 is superseded. F3-5 is renamed in poc3.**
 
-| ID | Claim | Result | Detail |
+| ID | Result | Claim | Observed detail |
 |---|---|---|---|
-| V-1 | Pinned creation code returns runtime with manifest hash | PASS | keccak `0x4ee5b039…7345`, 2131 bytes |
-| V-2 | Constructor emits AdminTransferred then AttestorSet (topic0 asserted) | PASS | `0xf8ccb027…`, `0xef9cbc9f…` |
-| V-3 | AdminTransferred newAdmin equals manifest admin | PASS | `0xbBa6…DFe4A` |
-| V-4 | Initial attestor anchors sequence 1 (baseline) | PASS | ok |
-| V-5 | Admin revokes initial attestor | PASS | ok, AttestorSet emitted |
-| V-6 | Revoked attestor cannot anchor | PASS | Unauthorized |
-| V-7 | Re-add restores anchoring at sequence 2 | PASS | ok |
-| V-8 | EvidenceAnchored topic0 and indexed payloadHash | PASS | `0x6bd4f5c0…` |
-| F1-1 | As deployed, outsider cannot claim unused ID | PASS | Unauthorized |
-| F1-2 | After second attestor added, it claims unused ID first | PASS | ok |
-| F1-3 | Intended attestor then refused sequence 1 | PASS | InvalidSequence |
-| F1-4 | Revoking squatter does not clear head | PASS | non-zero head (weak check) |
-| F2-1 | Admin overwrites pending candidate | PASS | pending = new candidate |
-| F2-2 | Cancel-by-zero rejected | PASS | ZeroAddress |
-| F2-3 | Cancel-by-self rejected | PASS | AlreadyAdmin |
-| F2-4 | Overwritten candidate cannot accept | PASS | NotPendingAdmin |
-| F2-5 | Admin proposes burn address | PASS | ok |
-| F2-6 | Burn address cannot accept (no key) | **FAIL** | **Test-design error**: simulation lets any caller act as any address |
-| F3-1 | Existing attestor keeps anchoring after admin loss | PASS | ok |
-| F3-2 | Attestor cannot add or revoke attestors | PASS | Unauthorized |
-| F3-3 | Admin cannot be changed without admin key | PASS | Unauthorized |
-| F3-4 | Admin-gated function list | PASS | abi list |
-| F3-5 | Outsider cannot anchor (compound case, weak) | PASS | Unauthorized |
+| V-1 | PASS | Runtime returned by pinned creation code hashes to manifest runtimeBytecodeHash | keccak=0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345 bytes=2131 |
+| V-2 | PASS | Constructor emits AdminTransferred then AttestorSet (topic0 asserted) | 0xf8ccb027dfcd135e000e9d45e6cc2d662578a8825d4c45b5e32e0adf67e79ec6,0xef9cbc9f13d4031b15fee4cd02650f88f0bab3... |
+| V-3 | PASS | AdminTransferred newAdmin equals manifest administrator | 0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A |
+| V-4 | PASS | Initial attestor anchors sequence 1 (baseline) |  |
+| V-5 | PASS | Admin revokes initial attestor (setAttestor false) succeeds |  |
+| V-6 | PASS | Revoked attestor cannot anchor (Unauthorized) | Unauthorized |
+| V-7 | PASS | Admin re-adds the attestor and anchoring resumes at sequence 2 |  |
+| V-8 | PASS | EvidenceAnchored emitted with correct topic0 and indexed payloadHash | 0x6bd4f5c02eeac0a08f35ca85bcbba051d66e48590784ae18eabfab4926a5e5ca |
+| F1-1 | PASS | As deployed (one attestor): non-attestor cannot claim an unused evidence ID | Unauthorized |
+| F1-2 | PASS | Conditional: after admin adds a second attestor, it can claim an unused ID first |  |
+| F1-3 | PASS | Consequence: the intended attestor is then locked out of sequence 1 for that ID | InvalidSequence |
+| F1-4 | PASS | Revoking the squatting attestor does not clear the squatted head (no admin-level reset) | latestPayloadHash unchanged |
+| F2-1 | PASS | Admin replaces a pending candidate by proposing another address (overwrite works) | 0x0000000000000000000000000000000000000034 |
+| F2-2 | PASS | Cancel-by-zero is rejected (ZeroAddress) | ZeroAddress |
+| F2-3 | PASS | Cancel-by-proposing-self is rejected (AlreadyAdmin) | AlreadyAdmin |
+| F2-4 | PASS | Overwritten candidate c1 can no longer accept (NotPendingAdmin) | NotPendingAdmin |
+| F2-5 | PASS | Operational workaround: propose an unowned burn address to neutralise a stale candidate |  |
+| F2-6 | FAIL | Burn address cannot be used to accept (no key), so the proposal is inert |  |
+| F3-1 | PASS | Admin-loss scenario: existing attestor keeps anchoring without any admin action |  |
+| F3-2 | PASS | Attestor cannot add or revoke attestors (Unauthorized) | Unauthorized |
+| F3-3 | PASS | Admin cannot be changed without the admin key (Unauthorized) | Unauthorized |
+| F3-4 | PASS | Source ABI: admin-gated functions are exactly setAttestor and proposeAdmin | abi check: acceptAdmin,admin,anchor,evidenceHead,isAttestor,pendingAdmin,proposeAdmin,setAttestor |
+| F3-5 | PASS | Compound case: no admin and no attestor key means no further anchoring by anyone | Unauthorized |
 
-### 8.5 Confirmations requested in Step 4
+### 8.5 Results — `poc3.cjs` (39 entries: 33 executed checks, 6 NOTE)
 
-- **Which checks executed:** all 27 in `poc.cjs` and all 23 in `poc2.cjs` ran to completion. No check was skipped.
-- **Observable results:** each check asserts a status, a reason, an event topic, an address or a stored value. Exceptions are the weak checks noted in §8.2.
-- **Exact pinned creation bytecode:** yes, the operator file that hashes to `0x940b3099…` (§5). Its origin is operator-produced; it matches the independent rebuild, not a separate deployment.
-- **Constructor arguments:** correct. Administrator and initial attestor come from the manifest roles, and D-3 and V-3 confirm the admin decoded from the event.
-- **Hard-coded or inferred checks:** some detail strings are literal text; the pass conditions are computed. F3-4 and K-2 are ABI checks, not behaviour checks.
-- **Support for the findings:** SOL-F1, SOL-F2 and SOL-F3 are supported by executed results (F1-x, F2-x, F3-x) with the corrections above. Each finding now has a stated condition (a second attestor, or a pending candidate, or an admin-key loss).
-- **Limits:** the local EVM is not Arbitrum Sepolia, does not model L2 gas or precompile differences, and is not deployed-chain evidence.
+Output: `outputs/poc3.out` and `outputs/poc3-results.json`. Each row is marked by kind. `behaviour` means executed. `limitation-demo` means the EVM limit was demonstrated. NOTE rows are not checks.
+
+Source-level (`source-reasoning`), assumption, and method entries are NOTE rows and carry no PASS:
+
+- F3A-8 (source reasoning): no in-contract admin change without a prior admin proposal.
+- F3B-7 (source reasoning): `acceptAdmin` authorization is the earlier proposal.
+- F3C-6 (source reasoning): no expiry, so the stuck state persists.
+- F3C-7 (assumption): candidate key custody is outside the EVM.
+- F3-4R-note (method): classification from probes, not from ABI names.
+- F3-5R-b (source reasoning and assumption): compound case is not executed as one scenario.
+
+| ID | Kind | Result | Claim | Observed detail |
+|---|---|---|---|---|
+| F1-4R-a | behaviour | PASS | Squatting attestor anchors sequence 1 on an unused ID | ok=true |
+| F1-4R-b | behaviour | PASS | Head captured after first anchor equals (sequence 1, squatter payload) exactly | latestSequence=1 latestPayloadHash=0xc250dcbeaa1c534e8ba1ce31ebdabb8596e5d8c2d83133ca548424d2e34d06bf |
+| F1-4R-c | behaviour | PASS | Squatting attestor revoked by admin | ok=true |
+| F1-4R-d | behaviour | PASS | latestSequence identical before and after revocation (exact equality) | before=1 after=1 |
+| F1-4R-e | behaviour | PASS | latestPayloadHash identical before and after revocation (exact equality) | before=0xc250dcbeaa1c534e8ba1ce31ebdabb8596e5d8c2d83133ca548424d2e34d06bf after=0xc250dcbeaa1c534e8ba1ce31e... |
+| F1-4R-f | behaviour | PASS | Complete returned head bytes identical before and after revocation | bytes equal=true |
+| F1-4R-g | behaviour | PASS | Intended attestor still refused sequence 1 on the squatted ID after revocation (InvalidSequence) | InvalidSequence |
+| F1-4R-h | behaviour | PASS | Revoked squatter cannot extend its head (Unauthorized) | Unauthorized |
+| F3A-0 | behaviour | PASS | Fresh deployment: pendingAdmin is zero | 0x0000000000000000000000000000000000000000 |
+| F3A-1 | behaviour | PASS | Ordinary attestor cannot initiate administrator replacement (Unauthorized) | Unauthorized |
+| F3A-2 | behaviour | PASS | Outsider cannot initiate administrator replacement (Unauthorized) | Unauthorized |
+| F3A-3 | behaviour | PASS | With no pending administrator, acceptAdmin reverts for the attestor (NoPendingAdmin) | NoPendingAdmin |
+| F3A-4 | behaviour | PASS | With no pending administrator, acceptAdmin reverts for an outsider (NoPendingAdmin) | NoPendingAdmin |
+| F3A-5 | behaviour | PASS | Ordinary attestor cannot change the attestor set (Unauthorized) | Unauthorized |
+| F3A-6 | behaviour | PASS | After all attempts: admin unchanged and pendingAdmin still zero | admin=0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A pending=0x0000000000000000000000000000000000000000 |
+| F3A-7 | behaviour | PASS | Existing attestor can still anchor (no admin action needed) | ok=true |
+| F3A-8 | source-reasoning | NOTE | Source-reasoning: no in-contract path changes admin without a prior pending proposal by the admin (proposeAdmin is the only writer of pendingAdmin and is admin-gated; acceptAdmin cannot run with pendingAdmin zero). Source-level claim; corroborated by F3A-1..F3A-4. | not an executed check |
+| F3B-1 | behaviour | PASS | Admin proposes a valid candidate (not admin, not attestor) before the loss | pending=0x0000000000000000000000000000000000000055 |
+| F3B-2 | behaviour | PASS | Pending candidate calls acceptAdmin and succeeds | ok=true |
+| F3B-3 | behaviour | PASS | Computed count of original-admin transactions after the proposal is zero | adminCallsAfterProposal=0 |
+| F3B-4 | behaviour | PASS | Candidate becomes admin; pendingAdmin cleared to zero | admin=0x0000000000000000000000000000000000000055 pending=0x0000000000000000000000000000000000000000 |
+| F3B-5 | behaviour | PASS | Former administrator is refused afterwards (Unauthorized) | Unauthorized |
+| F3B-6 | behaviour | PASS | New administrator can administer (setAttestor succeeds) | ok=true |
+| F3B-7 | source-reasoning | NOTE | Source-reasoning: acceptAdmin checks pendingAdmin == msg.sender and not an attestor, with no admin signature, no time limit, and no expiry. The authorization is the admin's earlier proposal. Corroborated by F3B-2..F3B-4. | not an executed check |
+| F3C-1 | behaviour | PASS | Attestor cannot accept the pending handover (NotPendingAdmin) | NotPendingAdmin |
+| F3C-2 | behaviour | PASS | Outsider cannot accept the pending handover (NotPendingAdmin) | NotPendingAdmin |
+| F3C-3 | behaviour | PASS | Nobody other than the lost administrator can overwrite the pending candidate (Unauthorized) | Unauthorized/Unauthorized |
+| F3C-4 | behaviour | PASS | Pending candidate and admin are unchanged after refused attempts | pending=0x0000000000000000000000000000000000000056 admin=0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A |
+| F3C-5 | behaviour | PASS | Existing attestor can still anchor while the handover is stuck | ok=true |
+| F3C-6 | source-reasoning | NOTE | Source-reasoning: no expiry, cancel or timeout path exists in the source. The stuck state persists indefinitely. The EVM run covers one execution and cannot demonstrate indefinite persistence; that part is source reasoning. | not an executed check |
+| F3C-7 | assumption | NOTE | Assumption (not EVM-provable): whether C's private key is lost, destroyed, or held by someone is a custody fact outside the EVM. Only the on-chain consequence (no caller can accept unless it is C) is observed here. | not an executed check |
+| F3-4R-setAttestor | behaviour | PASS | Observed authorization class of setAttestor (computed from outsider and attestor reverts and admin success) | outsider=Unauthorized attestor=Unauthorized class=admin-gated |
+| F3-4R-proposeAdmin | behaviour | PASS | Observed authorization class of proposeAdmin (computed from outsider and attestor reverts and admin success) | outsider=Unauthorized attestor=Unauthorized class=admin-gated |
+| F3-4R-acceptAdmin | behaviour | PASS | Observed authorization class of acceptAdmin (computed from outsider and attestor reverts and admin success) | outsider=NoPendingAdmin attestor=NoPendingAdmin class=candidate-gated (no pending handover) |
+| F3-4R-anchor | behaviour | PASS | Observed authorization class of anchor (computed from outsider and attestor reverts and admin success) | outsider=Unauthorized attestor=ok class=attestor-gated |
+| F3-4R-note | method | NOTE | ABI alone does not establish gating. This classification comes from executed probes, so it is observation, not an inference from function names. | not an executed check |
+| F3-5R-a | behaviour | PASS | Outsider anchor is refused (Unauthorized). Source-level probe only; it does not simulate admin-key loss or attestor-key compromise. | Unauthorized |
+| F3-5R-b | source-reasoning | NOTE | Compound administrator-loss plus attestor-compromise conclusions are source reasoning, combining F3A/F3C (admin loss, no revocation) with the assumption that an attacker holds an attestor key. They are not executed as one scenario here. | not an executed check |
+| F2-6R | limitation-demo | PASS | LIMITATION DEMONSTRATED: the EVM lets a call originate from the burn address, so an accepted call here does not show whether anyone holds its key. This is a simulation property, not a contract vulnerability. (The original F2-6 expected a refusal and FAILED; see poc2 output.) | acceptAdmin from burn address ok=true; admin=0x000000000000000000000000000000000000dEaD |
 
 ---
 
@@ -333,79 +350,84 @@ Source: `independent-review-raw/poc2.cjs`. Output: `poc2-results.json` and `poc2
 | Item | Source | Reproduced by Arena? |
 |---|---|---|
 | Deployment tx `0x00e7d71f…`, block 340277748 | [OP] | NO |
-| Checkpoint 341827131 and hash `0xb17d2c88…` | [OP] | Number only (hex conversion); hash NO |
-| Tenderly historical state | [OP] archive | NO (archive not found) |
+| Checkpoint 341827131 and hash `0xb17d2c88…` | [OP] | Number only; hash NO |
+| Tenderly historical state | [OP] archive | NO |
 | Official RPC and PublicNode receipts and event sets | [OP] archive | NO |
-| Sourcify matchId 64041134 and minimal and full responses | [OP] | NO |
-| Manifest `sourceVerification: verified` | [OP] (manifest file) | NO |
+| Sourcify matchId 64041134 and responses | [OP] | NO |
+| Manifest `sourceVerification: verified` | [OP] | NO |
 | Handover claims | [OP] archive | NO |
-| Creation and runtime hashes | Operator file **and** Arena rebuild | YES (offline, §5) |
+| Creation and runtime hashes | Operator file and Arena rebuild | YES (offline) |
 | Runtime behaviour, role and sequence rules | Arena local EVM | YES (local only) |
-| Approval fingerprints | Repository | YES (offline, §5) |
+| Admin-loss recovery analysis (Cases A, B, C) | Arena local EVM and source reasoning | YES for observable behaviour; custody is ASSUMPTION |
+| Approval fingerprints | Repository | YES (offline) |
 
-Arena's results are not an independent human audit. They are offline reproductions and local executions only. Operator statements are not confirmed by any Arena retrieval.
+This assessment is AI-assisted. It is not independent human approval.
 
 ---
 
-## 10. Files created or modified in this revision
+## 10. Files changed in revision 3
 
 **Created**
-- `p1-evidence-packet/independent-review-raw/poc2.cjs`
-- `p1-evidence-packet/independent-review-raw/poc2.out`
-- `p1-evidence-packet/independent-review-raw/poc2-results.json`
+- `scripts/poc3.cjs`
+- `outputs/poc3.out`
+- `outputs/poc3-results.json`
 
 **Modified**
-- `p1-evidence-packet/P1_INDEPENDENT_TECHNICAL_REVIEW.md` (this document, fully rewritten)
+- `P1_INDEPENDENT_TECHNICAL_REVIEW.md` (this document)
+- `README.md`
+- `SHA256SUMS.txt`
 
-**Also present from the previous revision (unchanged in this revision)**
-- `p1-evidence-packet/independent-review-raw/` (`build.cjs`, `build.out`, `Registry.sol`, `poc.cjs`, `harness.cjs`, `abi.json`, `run.out`, `poc-results.json`)
+**Preserved unchanged**
+- `scripts/poc.cjs`, `scripts/poc2.cjs`, `scripts/harness.cjs`, `scripts/build.cjs`, `scripts/rebuild-registry.mjs`, `scripts/compare-and-derive.mjs`
+- `outputs/run.out`, `outputs/poc-results.json`, `outputs/poc2.out`, `outputs/poc2-results.json`, `outputs/build.out`
+- All `inputs/` files
 
-**Not modified:** repository source, `contracts/ponte-registry-p1-approval.json`, deployment records, gates. No commits, PRs, transactions, signatures or key access. No change to P1 (pending).
+**Not modified:** repository Solidity source, the deployment manifest, the build identity, the approval JSON, deployment records, and operational gates. P1 remains `pending`. No transaction was sent, nothing was signed, and no private key was accessed.
 
 ---
 
 ## 11. Limitations
 
-1. **The operator archive was not found in the sandbox.** Archive hash, internal checksums, handover content and every archive-dependent item remain NOT VERIFIED.
-2. **No live RPC, explorer or Sourcify access.** Deployment, state, event history and Sourcify status are NOT VERIFIED. External endpoints were not retried in this revision.
-3. **The local EVM is not Arbitrum Sepolia.** It does not model L2 gas, precompiles or any sequencer behaviour.
-4. **The harnesses are Arena's own.** They were not independently reviewed. Two checks are weak (§8.2) and one is a test-design error (F2-6).
-5. **Repository Solidity tests were not run.** No Foundry toolchain is present (TEST-1).
-6. **`solc` provenance** is recorded by hash only (BLD-2).
-7. **`origin/main` application code** (trusted reader, confirmation worker, gate) was not executed or reviewed. Main's gate is grep-observed only (EV-5).
-8. **Live attestor and admin sets are unknown.** The Solidity assessment assumes the manifest's one-admin, one-attestor configuration, which has not been confirmed on chain. If an admin has since added an attestor, SOL-F1 is no longer LOW.
-9. **The workspace contains other untracked and modified files** (including `docs-registry-deliverables/p1-evidence/`). They were not used as evidence in this revision.
-10. **This AI assessment is not an independent human audit and not approval.**
+1. **The operator archive was not available to Arena.** Nothing in it is verified or relied on.
+2. **No live RPC, explorer or Sourcify response.** Deployment, state, event history and source verification on chain are NOT VERIFIED.
+3. **The local EVM is not Arbitrum Sepolia.** It does not model L2 gas, precompiles or sequencer behaviour.
+4. **The EVM does not authenticate callers.** No simulation can show whether a private key is held or lost (§7.2, §7.3 Case C).
+5. **Case C is modelled, not proven.** The "candidate never calls" model is an assumption about custody.
+6. **Compound conclusions are source reasoning plus assumptions.** Admin loss combined with attestor compromise is not executed as one scenario (F3-5R-b).
+7. **Repository Solidity tests were not run.**
+8. **`solc` provenance** is checked only by recorded hash (BLD-2).
+9. **`origin/main` application code** (trusted reader, confirmation worker, gate) was not executed or reviewed (EV-5).
+10. **Live admin and attestor sets are unknown.** SOL-F1 and SOL-F3 assume the manifest configuration.
+11. **The PoC scripts use absolute paths from the working environment.** They are preserved unchanged and were run from that environment (see README §3.3).
+12. **This assessment is AI-assisted, not independent human approval.**
 
 ---
 
 ## 12. Conclusions
 
-### A. Solidity and Registry technical assessment
+### A. Solidity and registry technical assessment
 
-The contract is small (172 lines), makes no external calls, holds no funds, and has no upgrade path. Its stated invariants (role separation, admin and attestor non-overlap, per-ID sequence and hash continuity, chain-ID guard in the constructor) hold in local EVM execution across 50 checks (27 + 23, one of which is a test-design error). The runtime hash and build identity reproduce offline.
+The contract is small (172 lines), with no external calls, no value handling and no upgrade path. Its stated invariants hold in local-EVM execution: role separation, admin and attestor non-overlap, per-ID sequence and hash continuity, and the constructor chain guard. The runtime hash and build identity reproduce offline.
 
-Corrected findings:
+The three findings, as revised:
 
-- **SOL-F1 (first-claim by any attestor): LOW as deployed.** It requires a second attestor. With one attestor, no outsider and no other writer can pre-empt IDs. It rises to MEDIUM once a second attestor is authorised, unless IDs are namespaced per attestor. Revocation does not clear a squat, so the choice should be made before a second attestor is added.
-- **SOL-F2 (pending admin): LOW.** A pending candidate cannot be cleared to zero or self-cancelled, but it can be overwritten. The exposure is a compromised candidate that accepts before overwrite.
-- **SOL-F3 (admin-key loss): LOW for admin loss alone.** It permanently disables `setAttestor` and `proposeAdmin`, but existing attestors keep anchoring. The compound case (admin lost and attestor compromised) is a conditional MEDIUM that depends on key custody.
-
-Live state (deployment, admin and attestor sets, events) has not been established, so this assessment is conditional on the manifest configuration.
+- **SOL-F1 (first claim of an evidence ID): LOW as deployed.** Exact comparison shows a revoked squatter leaves the head unchanged (F1-4R). The risk requires a second attestor. It rises to MEDIUM if a second attestor is authorised and IDs are not bound to the attestor.
+- **SOL-F2 (pending administrator): LOW.** The pending slot can be overwritten but not cleared. The earlier FAIL (F2-6) reflects the simulator's inability to establish key status, not a contract defect.
+- **SOL-F3 (administrator-key loss): LOW, with a revised rationale.** The admin is recoverable only if a candidate was proposed before the loss and the candidate's key is available (Case B). Without a prior proposal (Case A), admin-gated functions are permanently unavailable. With a stuck candidate (Case C), they remain unavailable for as long as the candidate's key is unavailable, which is a custody fact. Existing attestors keep anchoring in all cases. Escalate to MEDIUM if an attestor key is also compromised or lost while the admin is unavailable.
 
 ### B. Confidence in the supplied operator evidence
 
-**Not assessable for the live evidence.** The archive was not found, so the operator's Tenderly, RPC, PublicNode, event, Sourcify and handover material cannot be checked, and no archive hash has been verified. The manifest's `sourceVerification: verified` is an operator claim. **Moderate confidence in the offline build artefacts**, which an independent rebuild reproduced exactly. The approval fingerprints are consistent with the pinned artefacts.
+**Not assessable for the live evidence.** The archive was not available, so the operator's Tenderly, RPC, PublicNode, event, Sourcify and handover material cannot be checked. The manifest's `sourceVerification: verified` is an operator claim. **Moderate confidence in the offline build artefacts**, which Arena reproduced exactly. Approval fingerprints are consistent with the pinned artefacts.
 
 ### C. Readiness for independent human review
 
-**Ready for offline review of the source, build and local-EVM behaviour. Not ready for an approval package.** A human reviewer can start from the pinned commit, the reproducible build (§5), the local harnesses and §7 findings. Before any approval package is assembled, these remain open:
+**Ready for offline review of the source, build, local-EVM behaviour and the revised admin-recovery analysis. Not ready for an approval package.** A human reviewer should start from the pinned commit, the reproducible build, the three harnesses, and §7. The reviewer should inspect the NOTE entries as source reasoning and assumptions, not as tests. Before any approval package is assembled, these remain open:
 
-1. Re-attach the operator archive or provide its path, and compute its SHA-256 against `b08d2d61…b423a` (TI-3, TI-4).
-2. Verify `SHA256SUMS.txt` and read the handover and JSON evidence (EV-4).
-3. Re-run deployment, historical state at 341827131, event history and Sourcify checks against raw responses (DEP-1, SRC-1, HIST-1, EVT-1, EV-1).
+1. Supply the operator archive, or its path, and verify its SHA-256 against `b08d2d61…b423a` (TI-3, TI-4).
+2. Verify `SHA256SUMS.txt` in the archive and read the handover and JSON evidence (EV-4).
+3. Re-run deployment, historical-state (block 341827131), event-history and Sourcify checks against raw responses (DEP-1, SRC-1, HIST-1, EVT-1, EV-1).
 4. Run the repository Solidity test suite at `3ee4da9` (TEST-1).
-5. Decide explicitly how SOL-F1 (namespacing before any second attestor) and SOL-F3 (key custody) are handled.
+5. Decide explicitly how SOL-F1 (attestor namespacing before a second attestor), and SOL-F3 (a standing pending candidate versus its exposure, and attestor key custody), are handled.
 6. Keep the pin at `3ee4da9` and state the reviewed tree in any record.
 
-No reviewer, decision, signature, or approval field has been filled, and P1 remains `pending`.
+This is an AI-assisted technical assessment, not independent human approval. No reviewer, decision, signature or approval field has been filled, and P1 remains `pending`.

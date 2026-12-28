@@ -1,0 +1,275 @@
+[
+ {
+  "id": "F1-4R-a",
+  "kind": "behaviour",
+  "claim": "Squatting attestor anchors sequence 1 on an unused ID",
+  "result": "PASS",
+  "detail": "ok=true"
+ },
+ {
+  "id": "F1-4R-b",
+  "kind": "behaviour",
+  "claim": "Head captured after first anchor equals (sequence 1, squatter payload) exactly",
+  "result": "PASS",
+  "detail": "latestSequence=1 latestPayloadHash=0xc250dcbeaa1c534e8ba1ce31ebdabb8596e5d8c2d83133ca548424d2e34d06bf"
+ },
+ {
+  "id": "F1-4R-c",
+  "kind": "behaviour",
+  "claim": "Squatting attestor revoked by admin",
+  "result": "PASS",
+  "detail": "ok=true"
+ },
+ {
+  "id": "F1-4R-d",
+  "kind": "behaviour",
+  "claim": "latestSequence identical before and after revocation (exact equality)",
+  "result": "PASS",
+  "detail": "before=1 after=1"
+ },
+ {
+  "id": "F1-4R-e",
+  "kind": "behaviour",
+  "claim": "latestPayloadHash identical before and after revocation (exact equality)",
+  "result": "PASS",
+  "detail": "before=0xc250dcbeaa1c534e8ba1ce31ebdabb8596e5d8c2d83133ca548424d2e34d06bf after=0xc250dcbeaa1c534e8ba1ce31ebdabb8596e5d8c2d83133ca548424d2e34d06bf"
+ },
+ {
+  "id": "F1-4R-f",
+  "kind": "behaviour",
+  "claim": "Complete returned head bytes identical before and after revocation",
+  "result": "PASS",
+  "detail": "bytes equal=true"
+ },
+ {
+  "id": "F1-4R-g",
+  "kind": "behaviour",
+  "claim": "Intended attestor still refused sequence 1 on the squatted ID after revocation (InvalidSequence)",
+  "result": "PASS",
+  "detail": "InvalidSequence"
+ },
+ {
+  "id": "F1-4R-h",
+  "kind": "behaviour",
+  "claim": "Revoked squatter cannot extend its head (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F3A-0",
+  "kind": "behaviour",
+  "claim": "Fresh deployment: pendingAdmin is zero",
+  "result": "PASS",
+  "detail": "0x0000000000000000000000000000000000000000"
+ },
+ {
+  "id": "F3A-1",
+  "kind": "behaviour",
+  "claim": "Ordinary attestor cannot initiate administrator replacement (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F3A-2",
+  "kind": "behaviour",
+  "claim": "Outsider cannot initiate administrator replacement (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F3A-3",
+  "kind": "behaviour",
+  "claim": "With no pending administrator, acceptAdmin reverts for the attestor (NoPendingAdmin)",
+  "result": "PASS",
+  "detail": "NoPendingAdmin"
+ },
+ {
+  "id": "F3A-4",
+  "kind": "behaviour",
+  "claim": "With no pending administrator, acceptAdmin reverts for an outsider (NoPendingAdmin)",
+  "result": "PASS",
+  "detail": "NoPendingAdmin"
+ },
+ {
+  "id": "F3A-5",
+  "kind": "behaviour",
+  "claim": "Ordinary attestor cannot change the attestor set (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F3A-6",
+  "kind": "behaviour",
+  "claim": "After all attempts: admin unchanged and pendingAdmin still zero",
+  "result": "PASS",
+  "detail": "admin=0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A pending=0x0000000000000000000000000000000000000000"
+ },
+ {
+  "id": "F3A-7",
+  "kind": "behaviour",
+  "claim": "Existing attestor can still anchor (no admin action needed)",
+  "result": "PASS",
+  "detail": "ok=true"
+ },
+ {
+  "id": "F3A-8",
+  "kind": "source-reasoning",
+  "claim": "Source-reasoning: no in-contract path changes admin without a prior pending proposal by the admin (proposeAdmin is the only writer of pendingAdmin and is admin-gated; acceptAdmin cannot run with pendingAdmin zero). Source-level claim; corroborated by F3A-1..F3A-4.",
+  "result": "NOTE",
+  "detail": "not an executed check"
+ },
+ {
+  "id": "F3B-1",
+  "kind": "behaviour",
+  "claim": "Admin proposes a valid candidate (not admin, not attestor) before the loss",
+  "result": "PASS",
+  "detail": "pending=0x0000000000000000000000000000000000000055"
+ },
+ {
+  "id": "F3B-2",
+  "kind": "behaviour",
+  "claim": "Pending candidate calls acceptAdmin and succeeds",
+  "result": "PASS",
+  "detail": "ok=true"
+ },
+ {
+  "id": "F3B-3",
+  "kind": "behaviour",
+  "claim": "Computed count of original-admin transactions after the proposal is zero",
+  "result": "PASS",
+  "detail": "adminCallsAfterProposal=0"
+ },
+ {
+  "id": "F3B-4",
+  "kind": "behaviour",
+  "claim": "Candidate becomes admin; pendingAdmin cleared to zero",
+  "result": "PASS",
+  "detail": "admin=0x0000000000000000000000000000000000000055 pending=0x0000000000000000000000000000000000000000"
+ },
+ {
+  "id": "F3B-5",
+  "kind": "behaviour",
+  "claim": "Former administrator is refused afterwards (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F3B-6",
+  "kind": "behaviour",
+  "claim": "New administrator can administer (setAttestor succeeds)",
+  "result": "PASS",
+  "detail": "ok=true"
+ },
+ {
+  "id": "F3B-7",
+  "kind": "source-reasoning",
+  "claim": "Source-reasoning: acceptAdmin checks pendingAdmin == msg.sender and not an attestor, with no admin signature, no time limit, and no expiry. The authorization is the admin's earlier proposal. Corroborated by F3B-2..F3B-4.",
+  "result": "NOTE",
+  "detail": "not an executed check"
+ },
+ {
+  "id": "F3C-1",
+  "kind": "behaviour",
+  "claim": "Attestor cannot accept the pending handover (NotPendingAdmin)",
+  "result": "PASS",
+  "detail": "NotPendingAdmin"
+ },
+ {
+  "id": "F3C-2",
+  "kind": "behaviour",
+  "claim": "Outsider cannot accept the pending handover (NotPendingAdmin)",
+  "result": "PASS",
+  "detail": "NotPendingAdmin"
+ },
+ {
+  "id": "F3C-3",
+  "kind": "behaviour",
+  "claim": "Nobody other than the lost administrator can overwrite the pending candidate (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized/Unauthorized"
+ },
+ {
+  "id": "F3C-4",
+  "kind": "behaviour",
+  "claim": "Pending candidate and admin are unchanged after refused attempts",
+  "result": "PASS",
+  "detail": "pending=0x0000000000000000000000000000000000000056 admin=0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A"
+ },
+ {
+  "id": "F3C-5",
+  "kind": "behaviour",
+  "claim": "Existing attestor can still anchor while the handover is stuck",
+  "result": "PASS",
+  "detail": "ok=true"
+ },
+ {
+  "id": "F3C-6",
+  "kind": "source-reasoning",
+  "claim": "Source-reasoning: no expiry, cancel or timeout path exists in the source. The stuck state persists indefinitely. The EVM run covers one execution and cannot demonstrate indefinite persistence; that part is source reasoning.",
+  "result": "NOTE",
+  "detail": "not an executed check"
+ },
+ {
+  "id": "F3C-7",
+  "kind": "assumption",
+  "claim": "Assumption (not EVM-provable): whether C's private key is lost, destroyed, or held by someone is a custody fact outside the EVM. Only the on-chain consequence (no caller can accept unless it is C) is observed here.",
+  "result": "NOTE",
+  "detail": "not an executed check"
+ },
+ {
+  "id": "F3-4R-setAttestor",
+  "kind": "behaviour",
+  "claim": "Observed authorization class of setAttestor (computed from outsider and attestor reverts and admin success)",
+  "result": "PASS",
+  "detail": "outsider=Unauthorized attestor=Unauthorized class=admin-gated"
+ },
+ {
+  "id": "F3-4R-proposeAdmin",
+  "kind": "behaviour",
+  "claim": "Observed authorization class of proposeAdmin (computed from outsider and attestor reverts and admin success)",
+  "result": "PASS",
+  "detail": "outsider=Unauthorized attestor=Unauthorized class=admin-gated"
+ },
+ {
+  "id": "F3-4R-acceptAdmin",
+  "kind": "behaviour",
+  "claim": "Observed authorization class of acceptAdmin (computed from outsider and attestor reverts and admin success)",
+  "result": "PASS",
+  "detail": "outsider=NoPendingAdmin attestor=NoPendingAdmin class=candidate-gated (no pending handover)"
+ },
+ {
+  "id": "F3-4R-anchor",
+  "kind": "behaviour",
+  "claim": "Observed authorization class of anchor (computed from outsider and attestor reverts and admin success)",
+  "result": "PASS",
+  "detail": "outsider=Unauthorized attestor=ok class=attestor-gated"
+ },
+ {
+  "id": "F3-4R-note",
+  "kind": "method",
+  "claim": "ABI alone does not establish gating. This classification comes from executed probes, so it is observation, not an inference from function names.",
+  "result": "NOTE",
+  "detail": "not an executed check"
+ },
+ {
+  "id": "F3-5R-a",
+  "kind": "behaviour",
+  "claim": "Outsider anchor is refused (Unauthorized). Source-level probe only; it does not simulate admin-key loss or attestor-key compromise.",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F3-5R-b",
+  "kind": "source-reasoning",
+  "claim": "Compound administrator-loss plus attestor-compromise conclusions are source reasoning, combining F3A/F3C (admin loss, no revocation) with the assumption that an attacker holds an attestor key. They are not executed as one scenario here.",
+  "result": "NOTE",
+  "detail": "not an executed check"
+ },
+ {
+  "id": "F2-6R",
+  "kind": "limitation-demo",
+  "claim": "LIMITATION DEMONSTRATED: the EVM lets a call originate from the burn address, so an accepted call here does not show whether anyone holds its key. This is a simulation property, not a contract vulnerability. (The original F2-6 expected a refusal and FAILED; see poc2 output.)",
+  "result": "PASS",
+  "detail": "acceptAdmin from burn address ok=true; admin=0x000000000000000000000000000000000000dEaD"
+ }
+]
