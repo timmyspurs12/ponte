@@ -1,0 +1,140 @@
+[
+ {
+  "id": "V-1",
+  "claim": "Runtime returned by pinned creation code hashes to manifest runtimeBytecodeHash",
+  "result": "PASS",
+  "detail": "keccak=0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345 bytes=2131"
+ },
+ {
+  "id": "V-2",
+  "claim": "Constructor emits AdminTransferred then AttestorSet (topic0 asserted)",
+  "result": "PASS",
+  "detail": "0xf8ccb027dfcd135e000e9d45e6cc2d662578a8825d4c45b5e32e0adf67e79ec6,0xef9cbc9f13d4031b15fee4cd02650f88f0bab30554090b9a72806036931cc393"
+ },
+ {
+  "id": "V-3",
+  "claim": "AdminTransferred newAdmin equals manifest administrator",
+  "result": "PASS",
+  "detail": "0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A"
+ },
+ {
+  "id": "V-4",
+  "claim": "Initial attestor anchors sequence 1 (baseline)",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "V-5",
+  "claim": "Admin revokes initial attestor (setAttestor false) succeeds",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "V-6",
+  "claim": "Revoked attestor cannot anchor (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "V-7",
+  "claim": "Admin re-adds the attestor and anchoring resumes at sequence 2",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "V-8",
+  "claim": "EvidenceAnchored emitted with correct topic0 and indexed payloadHash",
+  "result": "PASS",
+  "detail": "0x6bd4f5c02eeac0a08f35ca85bcbba051d66e48590784ae18eabfab4926a5e5ca"
+ },
+ {
+  "id": "F1-1",
+  "claim": "As deployed (one attestor): non-attestor cannot claim an unused evidence ID",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F1-2",
+  "claim": "Conditional: after admin adds a second attestor, it can claim an unused ID first",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "F1-3",
+  "claim": "Consequence: the intended attestor is then locked out of sequence 1 for that ID",
+  "result": "PASS",
+  "detail": "InvalidSequence"
+ },
+ {
+  "id": "F1-4",
+  "claim": "Revoking the squatting attestor does not clear the squatted head (no admin-level reset)",
+  "result": "PASS",
+  "detail": "latestPayloadHash unchanged"
+ },
+ {
+  "id": "F2-1",
+  "claim": "Admin replaces a pending candidate by proposing another address (overwrite works)",
+  "result": "PASS",
+  "detail": "0x0000000000000000000000000000000000000034"
+ },
+ {
+  "id": "F2-2",
+  "claim": "Cancel-by-zero is rejected (ZeroAddress)",
+  "result": "PASS",
+  "detail": "ZeroAddress"
+ },
+ {
+  "id": "F2-3",
+  "claim": "Cancel-by-proposing-self is rejected (AlreadyAdmin)",
+  "result": "PASS",
+  "detail": "AlreadyAdmin"
+ },
+ {
+  "id": "F2-4",
+  "claim": "Overwritten candidate c1 can no longer accept (NotPendingAdmin)",
+  "result": "PASS",
+  "detail": "NotPendingAdmin"
+ },
+ {
+  "id": "F2-5",
+  "claim": "Operational workaround: propose an unowned burn address to neutralise a stale candidate",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "F2-6",
+  "claim": "Burn address cannot be used to accept (no key), so the proposal is inert",
+  "result": "FAIL",
+  "detail": ""
+ },
+ {
+  "id": "F3-1",
+  "claim": "Admin-loss scenario: existing attestor keeps anchoring without any admin action",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "F3-2",
+  "claim": "Attestor cannot add or revoke attestors (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F3-3",
+  "claim": "Admin cannot be changed without the admin key (Unauthorized)",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "F3-4",
+  "claim": "Source ABI: admin-gated functions are exactly setAttestor and proposeAdmin",
+  "result": "PASS",
+  "detail": "abi check: acceptAdmin,admin,anchor,evidenceHead,isAttestor,pendingAdmin,proposeAdmin,setAttestor"
+ },
+ {
+  "id": "F3-5",
+  "claim": "Compound case: no admin and no attestor key means no further anchoring by anyone",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ }
+]

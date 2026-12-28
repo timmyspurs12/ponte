@@ -1,0 +1,22 @@
+# Live endpoint attempts (sandbox egress). Captured 2026-12-28T11:00:04Z
+## GET https://sepolia-rollup.arbitrum.io/rpc
+curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to sepolia-rollup.arbitrum.io:443 
+http_code=000 exit=35
+## GET https://public-en.sepolia.arbitrum.io
+curl: (6) Could not resolve host: public-en.sepolia.arbitrum.io
+http_code=000 exit=6
+## GET https://sepolia.arbiscan.io/api
+curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to sepolia.arbiscan.io:443 
+http_code=000 exit=35
+## GET https://sourcify.dev/server/v2/contract/421614/0xf35e06d6c1c93be386f130c20b7ee57300a32a4e?fields=all
+curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to sourcify.dev:443 
+http_code=000 exit=35
+## GET https://repo.sourcify.dev/421614/0xf35e06d6c1c93be386f130c20b7ee57300a32a4e/metadata.json
+curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to repo.sourcify.dev:443 
+http_code=000 exit=35
+## POST eth_chainId https://sepolia-rollup.arbitrum.io/rpc
+curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to sepolia-rollup.arbitrum.io:443 
+http_code=000 exit=35
+## POST eth_chainId https://public-en.sepolia.arbitrum.io
+curl: (6) Could not resolve host: public-en.sepolia.arbitrum.io
+http_code=000 exit=6

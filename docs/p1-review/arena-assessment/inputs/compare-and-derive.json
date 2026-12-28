@@ -1,0 +1,20 @@
+{
+  "rebuiltCreationEqualsFoundryArtifact": true,
+  "rebuiltRuntimeEqualsFoundryArtifact": true,
+  "creationBytes": 2593,
+  "runtimeBytes": 2131,
+  "foundryCreationKeccak": "0x940b3099535852d50430c006678e4d35aafd493e6659bda1250e5f6ea9d56573",
+  "foundryRuntimeKeccak": "0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345",
+  "runtimeKeccakMatchesManifest": true,
+  "manifestRuntimeBytecodeHash": "0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345",
+  "abiCanonicalEqualsFoundry": true,
+  "constructorArgs": {
+    "initialAdmin": "0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A",
+    "initialAttestor": "0x0DfF874A01a2CA7b95B534BAe649facb3C6AFFfF",
+    "abiEncoded": "0x000000000000000000000000bba605128ce1c3f0d2ed078b09e2330b6c9dfe4a0000000000000000000000000dff874a01a2ca7b95b534bae649facb3c6affff"
+  },
+  "constructorArgsBytes": 64,
+  "deploymentInputBytes": 2657,
+  "deploymentInputKeccak256": "0x676ebe27f861e65428c568229c64670881a252f9f200eb009b4d6d354d683fca",
+  "note": "Deployment input is derived offline from rebuilt creation bytecode plus manifest constructor args. It is NOT compared with the on-chain transaction input, which requires RPC (NOT VERIFIED)."
+}

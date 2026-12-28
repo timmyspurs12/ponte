@@ -1,0 +1,30 @@
+{
+  "compilerVersion": "0.8.28+commit.7893614a.Emscripten.clang",
+  "soljsSha256": "9ef37cc1d2597ed6d2f706a960f449e33eb9eee920936cea77b11e6f43861970",
+  "pinnedCommit": "3ee4da962517f7c6b5f6d8da68bf23fd25317bff",
+  "settings": {
+    "optimizer": {
+      "enabled": true,
+      "runs": 200
+    },
+    "evmVersion": "prague",
+    "viaIR": false,
+    "outputSelection": {
+      "*": {
+        "*": [
+          "abi",
+          "evm.bytecode.object",
+          "evm.deployedBytecode.object",
+          "metadata"
+        ]
+      }
+    }
+  },
+  "creationBytecodeBytes": 2593,
+  "runtimeBytecodeBytes": 2131,
+  "runtimeKeccak256": "0x4ee5b039c8cc55805c1b22d97eab5f3165693c3baa8bffb11d540c7fc0483345",
+  "creationKeccak256": "0x940b3099535852d50430c006678e4d35aafd493e6659bda1250e5f6ea9d56573",
+  "metadataHashIpfsEmbedded": "present",
+  "abiSha256": "19dfbbabbaa9f7e27c86a5cbff47c88f6d21ab27b5e321949c12500d725adef7",
+  "warningsCount": 0
+}

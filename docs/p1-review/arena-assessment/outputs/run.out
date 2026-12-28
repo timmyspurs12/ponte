@@ -1,0 +1,164 @@
+[
+ {
+  "id": "D-1",
+  "claim": "Constructor on chainid 421614 deploys",
+  "result": "PASS",
+  "detail": "0xec460241764b533aa75e6571fa3342b18f46f3c8"
+ },
+ {
+  "id": "D-2",
+  "claim": "Constructor emits exactly AdminTransferred(0,admin) and AttestorSet(attestor,true)",
+  "result": "PASS",
+  "detail": "log count=2; topics=[\"0xf8ccb027dfcd135e000e9d45e6cc2d662578a8825d4c45b5e32e0adf67e79ec6\",\"0xef9cbc9f13d4031b15fee4cd02650f88f0bab30554090b9a72806036931cc393\"]"
+ },
+ {
+  "id": "D-3",
+  "claim": "admin() equals manifest administrator at deployment",
+  "result": "PASS",
+  "detail": "0xbBa605128ce1C3f0D2ED078b09e2330B6c9DFe4A"
+ },
+ {
+  "id": "R-1",
+  "claim": "Non-attestor cannot anchor",
+  "result": "PASS",
+  "detail": "expected revert Unauthorized"
+ },
+ {
+  "id": "R-2",
+  "claim": "Non-admin cannot setAttestor",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "R-3",
+  "claim": "Admin cannot anchor (not attestor)",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "R-4",
+  "claim": "Admin cannot be added as attestor",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "R-5",
+  "claim": "Pending admin cannot be made attestor",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "S-1",
+  "claim": "First anchor (sequence 1, previous 0) succeeds",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "S-2",
+  "claim": "Sequence gap rejected (InvalidSequence)",
+  "result": "PASS",
+  "detail": "InvalidSequence"
+ },
+ {
+  "id": "S-3",
+  "claim": "Wrong previous payload hash rejected (PreviousHashMismatch)",
+  "result": "PASS",
+  "detail": "PreviousHashMismatch"
+ },
+ {
+  "id": "S-4",
+  "claim": "Zero evidenceId rejected",
+  "result": "PASS",
+  "detail": "ZeroEvidenceId"
+ },
+ {
+  "id": "S-5",
+  "claim": "Zero payloadHash rejected",
+  "result": "PASS",
+  "detail": "ZeroPayloadHash"
+ },
+ {
+  "id": "S-6",
+  "claim": "EvidenceKind None rejected",
+  "result": "PASS",
+  "detail": "InvalidEvidenceKind"
+ },
+ {
+  "id": "S-7",
+  "claim": "Correct continuation (sequence 2) succeeds",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "M2-0",
+  "claim": "Admin adds a second attestor",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "M2-1",
+  "claim": "Attestor B anchors sequence 1 on an ID first used by legitimate attestor A (no per-attestor ownership)",
+  "result": "PASS",
+  "detail": "squat succeeds: first claim wins"
+ },
+ {
+  "id": "M2-2",
+  "claim": "Legitimate attestor A is then unable to anchor sequence 1 for that ID",
+  "result": "PASS",
+  "detail": "InvalidSequence"
+ },
+ {
+  "id": "L1-1",
+  "claim": "Pending admin cannot be cleared to zero (no cancel path)",
+  "result": "PASS",
+  "detail": "ZeroAddress"
+ },
+ {
+  "id": "L1-2",
+  "claim": "Pending admin persists until accepted or overwritten",
+  "result": "PASS",
+  "detail": "0x0000000000000000000000000000000000000033"
+ },
+ {
+  "id": "L1-3",
+  "claim": "Stranger cannot accept pending admin",
+  "result": "PASS",
+  "detail": "NotPendingAdmin"
+ },
+ {
+  "id": "L1-4",
+  "claim": "Candidate accepts two-step handover",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "L1-5",
+  "claim": "Former admin loses admin rights after handover",
+  "result": "PASS",
+  "detail": "Unauthorized"
+ },
+ {
+  "id": "K-1",
+  "claim": "Admin can still act while holding the key (baseline)",
+  "result": "PASS",
+  "detail": ""
+ },
+ {
+  "id": "K-2",
+  "claim": "No recovery/renounce/pause function in ABI (admin key loss is unrecoverable)",
+  "result": "PASS",
+  "detail": "functions: acceptAdmin,admin,anchor,evidenceHead,isAttestor,pendingAdmin,proposeAdmin,setAttestor"
+ },
+ {
+  "id": "C-1",
+  "claim": "Constructor refuses a chain other than 421614",
+  "result": "PASS",
+  "detail": "revert"
+ },
+ {
+  "id": "C-2",
+  "claim": "Constructor refuses admin == initialAttestor",
+  "result": "PASS",
+  "detail": "revert"
+ }
+]
