@@ -625,8 +625,9 @@ The nine production-pipeline cases in `tests-backend/evidence-anchor-confirmatio
 (eight success paths and the non-finalized case) need a genuine `TrustedAnchorVerification`.
 They are skipped by `P1_APPROVAL_SKIP` while the approval is pending. Against a
 disposable PostgreSQL provisioned exactly as CI provisions it, they **passed at
-`3ee4da9`** (831 pass, 0 fail, 2 skip) and are skipped on this branch (822 pass, 0 fail,
-11 skip). A companion case, "while the P1 approval is pending, production trusted authority
+`3ee4da9`** (831 pass, 0 fail, 2 skip) and are skipped on this branch (823 pass, 0 fail,
+11 skipped leaf tests of 834; the companion case described below passes). Two further suite-level
+skips are environmental and unrelated to P1. A companion case, "while the P1 approval is pending, production trusted authority
 is refused", runs in their place and asserts `CONFIG_APPROVAL_PENDING` and a null operator
 reader. The production success path is therefore **not covered end to end** until an
 authenticated approval is committed. This is a stated limitation, not a passing result.
