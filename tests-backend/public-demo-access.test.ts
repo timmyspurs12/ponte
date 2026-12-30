@@ -442,7 +442,20 @@ test("anonymous API requests cannot read private records or create any account, 
   });
 
   const before = await pool.query(
-    "SELECT (SELECT count(*)::text FROM businesses) AS businesses,(SELECT count(*)::text FROM users) AS users,(SELECT count(*)::text FROM external_identities) AS external_identities,(SELECT count(*)::text FROM memberships) AS memberships,(SELECT count(*)::text FROM invoices) AS invoices,(SELECT count(*)::text FROM route_decision_evidence) AS evidence,(SELECT count(*)::text FROM evidence_outbox) AS outbox",
+    "SELECT
+      (SELECT count(*)::text FROM businesses) AS businesses,
+      (SELECT count(*)::text FROM users) AS users,
+      (SELECT count(*)::text FROM external_identities) AS external_identities,
+      (SELECT count(*)::text FROM memberships) AS memberships,
+      (SELECT count(*)::text FROM invoices) AS invoices,
+      (SELECT count(*)::text FROM payments) AS payments,
+      (SELECT count(*)::text FROM quotes) AS quotes,
+      (SELECT count(*)::text FROM settlements) AS settlements,
+      (SELECT count(*)::text FROM payment_events) AS payment_events,
+      (SELECT count(*)::text FROM idempotency) AS idempotency,
+      (SELECT count(*)::text FROM rate_limits) AS rate_limits,
+      (SELECT count(*)::text FROM route_decision_evidence) AS evidence,
+      (SELECT count(*)::text FROM evidence_outbox) AS outbox",
   );
 
   const { GET, POST, PATCH } = await import("../src/app/api/v1/[...path]/route");
@@ -485,7 +498,20 @@ test("anonymous API requests cannot read private records or create any account, 
   }
 
   const after = await pool.query(
-    "SELECT (SELECT count(*)::text FROM businesses) AS businesses,(SELECT count(*)::text FROM users) AS users,(SELECT count(*)::text FROM external_identities) AS external_identities,(SELECT count(*)::text FROM memberships) AS memberships,(SELECT count(*)::text FROM invoices) AS invoices,(SELECT count(*)::text FROM route_decision_evidence) AS evidence,(SELECT count(*)::text FROM evidence_outbox) AS outbox",
+    "SELECT
+      (SELECT count(*)::text FROM businesses) AS businesses,
+      (SELECT count(*)::text FROM users) AS users,
+      (SELECT count(*)::text FROM external_identities) AS external_identities,
+      (SELECT count(*)::text FROM memberships) AS memberships,
+      (SELECT count(*)::text FROM invoices) AS invoices,
+      (SELECT count(*)::text FROM payments) AS payments,
+      (SELECT count(*)::text FROM quotes) AS quotes,
+      (SELECT count(*)::text FROM settlements) AS settlements,
+      (SELECT count(*)::text FROM payment_events) AS payment_events,
+      (SELECT count(*)::text FROM idempotency) AS idempotency,
+      (SELECT count(*)::text FROM rate_limits) AS rate_limits,
+      (SELECT count(*)::text FROM route_decision_evidence) AS evidence,
+      (SELECT count(*)::text FROM evidence_outbox) AS outbox",
   );
   assert.deepEqual(after.rows, before.rows);
 });
