@@ -94,7 +94,7 @@ test("anonymous Portuguese mobile visitor can complete the walkthrough without h
 
   const [logoBox, languageBox, privateLinkBox] = await Promise.all([
     page.locator(".judge-header .logo").boundingBox(),
-    page.locator(".judge-header .language-selector").boundingBox(),
+    page.locator(".judge-header .judge-language-control").boundingBox(),
     page.locator(".judge-header .judge-private-link").boundingBox(),
   ]);
   expect(logoBox).not.toBeNull();
@@ -103,12 +103,56 @@ test("anonymous Portuguese mobile visitor can complete the walkthrough without h
   if (!logoBox || !languageBox || !privateLinkBox) {
     throw new Error("Mobile demo header controls must have visible layout boxes");
   }
-  expect(logoBox.x + logoBox.width).toBeLessThanOrEqual(languageBox.x);
-  expect(languageBox.x + languageBox.width).toBeLessThanOrEqual(privateLinkBox.x);
-  expect(privateLinkBox.x + privateLinkBox.width).toBeLessThanOrEqual(390);
+
+  // Keep all three header controls separated and comfortably inside the viewport.
+  expect(logoBox.x).toBeGreaterThanOrEqual(12);
+  expect(logoBox.x + logoBox.width + 8).toBeLessThanOrEqual(languageBox.x);
+  expect(languageBox.x + languageBox.width + 8).toBeLessThanOrEqual(privateLinkBox.x);
+  expect(privateLinkBox.x + privateLinkBox.width).toBeLessThanOrEqual(378);
+
+  const headerMetrics = await page.locator(".judge-header").evaluate((header) => ({
+    clientWidth: header.clientWidth,
+    scrollWidth: header.scrollWidth,
+  }));
+  expect(headerMetrics.scrollWidth).toBeLessThanOrEqual(headerMetrics.clientWidth);
+
+  // The visible compact labels must fit, while assistive technology retains the full names.
+  const compactLocale = page.locator(".judge-language-compact");
+  const compactSignIn = page.locator(".judge-private-compact");
+  await expect(compactLocale).toBeVisible();
+  await expect(compactLocale).toHaveText("PT-BR");
+  await expect(compactSignIn).toBeVisible();
+  await expect(compactSignIn).toHaveText("GitHub");
+
+  const [compactLocaleBox, compactSignInBox] = await Promise.all([
+    compactLocale.boundingBox(),
+    compactSignIn.boundingBox(),
+  ]);
+  expect(compactLocaleBox).not.toBeNull();
+  expect(compactSignInBox).not.toBeNull();
+  if (!compactLocaleBox || !compactSignInBox) {
+    throw new Error("Compact mobile header labels must be visible");
+  }
+  expect(compactLocaleBox.x).toBeGreaterThanOrEqual(languageBox.x);
+  expect(compactLocaleBox.x + compactLocaleBox.width).toBeLessThanOrEqual(
+    languageBox.x + languageBox.width,
+  );
+  expect(compactSignInBox.x).toBeGreaterThanOrEqual(privateLinkBox.x);
+  expect(compactSignInBox.x + compactSignInBox.width).toBeLessThanOrEqual(
+    privateLinkBox.x + privateLinkBox.width,
+  );
+
+  const languageSelect = page.locator(".judge-header .language-selector select");
+  await expect(languageSelect).toHaveAccessibleName("Idioma");
+  await expect(languageSelect.locator('option[value="pt-BR"]')).toHaveText("Português (Brasil)");
+  await expect(languageSelect.locator('option[value="en-US"]')).toHaveText("English");
+
   const privateSignInLink = page.locator('a[href="/sign-in"]');
   await expect(privateSignInLink).toBeVisible();
   await expect(privateSignInLink).toHaveAttribute("href", "/sign-in");
+  await expect(privateSignInLink).toHaveAccessibleName(
+    "Acesso com GitHub · ambiente privado",
+  );
   expect(apiRequests).toEqual([]);
   await page.screenshot({ path: "test-results/judge-demo-mobile-evidence.png", fullPage: true });
 });
