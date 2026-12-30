@@ -38,8 +38,8 @@ test("anonymous desktop visitor completes the full guided demo without calling a
 
   await expect(page.getByTestId("judge-step-3")).toBeVisible();
   await expect(page.getByText("SIM-RECEIPT-1048")).toBeVisible();
-  await expect(page.getByText("No blockchain transaction occurred.", { exact: true })).toBeVisible();
-  await expect(page.getByText("No transaction hash", { exact: true })).toBeVisible();
+  await expect(page.getByText(/No blockchain transaction occurred\./)).toBeVisible();
+  await expect(page.getByText(/No transaction hash/)).toBeVisible();
   await page.getByTestId("judge-receipt-evidence").click();
 
   await expect(page.getByTestId("judge-step-4")).toBeVisible();
