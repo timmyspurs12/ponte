@@ -441,7 +441,7 @@ test("anonymous API requests cannot read private records or create any account, 
     code: "UNAUTHENTICATED",
   });
 
-  const before = await pool.query(
+  const before = await operatorPool().query(
     "SELECT
       (SELECT count(*)::text FROM businesses) AS businesses,
       (SELECT count(*)::text FROM users) AS users,
@@ -466,13 +466,15 @@ test("anonymous API requests cannot read private records or create any account, 
   }[] = [
     { method: "GET", path: ["invoices"] },
     { method: "GET", path: ["invoices", privateInvoiceId] },
-    { method: "GET", path: ["invoices", randomUUID(), "evidence"] },
+    { method: "GET", path: ["invoices", privateInvoiceId, "evidence"] },
     { method: "GET", path: ["activity"] },
     { method: "POST", path: ["invoices"], body: { reference: "ANON-MUST-NOT-CREATE", supplier: "Anonymous" } },
     { method: "POST", path: ["invoices", privateInvoiceId, "payments"], body: {} },
     { method: "POST", path: ["invoices", privateInvoiceId, "quotes"], body: {} },
-    { method: "POST", path: ["invoices", randomUUID(), "transitions"], body: { status: "Funded" } },
-    { method: "PATCH", path: ["invoices", randomUUID()], body: { description: "anonymous mutation" } },
+    { method: "POST", path: ["invoices", privateInvoiceId, "transitions"], body: { status: "Funded" } },
+    { method: "POST", path: ["invoices", privateInvoiceId, "transitions"], body: { status: "Routing", route: "direct" } },
+    { method: "POST", path: ["invoices", privateInvoiceId, "transitions"], body: { status: "Settled" } },
+    { method: "PATCH", path: ["invoices", privateInvoiceId], body: { description: "anonymous mutation" } },
   ];
 
   for (const attempt of attempts) {
@@ -497,7 +499,7 @@ test("anonymous API requests cannot read private records or create any account, 
     assert.deepEqual((await response.json()).error, { code: "UNAUTHENTICATED" });
   }
 
-  const after = await pool.query(
+  const after = await operatorPool().query(
     "SELECT
       (SELECT count(*)::text FROM businesses) AS businesses,
       (SELECT count(*)::text FROM users) AS users,
