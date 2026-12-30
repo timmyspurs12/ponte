@@ -426,6 +426,12 @@ test("viewer sessions cannot reach the API route without a valid cookie", async 
 });
 
 test("anonymous API requests cannot read private records or create any account, invoice, evidence or outbox rows", async () => {
+  const privateBusiness = await business("Anonymous private-read boundary");
+  const privateInvoiceId = randomUUID();
+  await fixtures(
+    "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,250000,'Draft','{}'::jsonb)",
+    [privateInvoiceId, privateBusiness, `PRIVATE-${privateInvoiceId}`],
+  );
   const before = await pool.query(
     "SELECT (SELECT count(*)::text FROM businesses) AS businesses,(SELECT count(*)::text FROM users) AS users,(SELECT count(*)::text FROM external_identities) AS external_identities,(SELECT count(*)::text FROM memberships) AS memberships,(SELECT count(*)::text FROM invoices) AS invoices,(SELECT count(*)::text FROM route_decision_evidence) AS evidence,(SELECT count(*)::text FROM evidence_outbox) AS outbox",
   );
@@ -437,7 +443,7 @@ test("anonymous API requests cannot read private records or create any account, 
     body?: unknown;
   }[] = [
     { method: "GET", path: ["invoices"] },
-    { method: "GET", path: ["invoices", randomUUID()] },
+    { method: "GET", path: ["invoices", privateInvoiceId] },
     { method: "GET", path: ["invoices", randomUUID(), "evidence"] },
     { method: "GET", path: ["activity"] },
     { method: "POST", path: ["invoices"], body: { reference: "ANON-MUST-NOT-CREATE", supplier: "Anonymous" } },
