@@ -18,7 +18,7 @@ import {
 import { bootstrapPublicDemo } from "../scripts/production-demo-bootstrap";
 import { resetSyntheticDemo } from "./public-demo-fixture";
 import { operatorPool } from "./helpers/operator-pool";
-import { fixtures } from "./helpers/fixtures";
+import { fixtures, fixturesRead } from "./helpers/fixtures";
 
 after(async () => {
   await pool.end();
@@ -459,7 +459,7 @@ test("anonymous API requests cannot read private records or create any account, 
     code: "UNAUTHENTICATED",
   });
 
-  const before = await operatorPool().query(
+  const before = await fixturesRead(
     `SELECT
       (SELECT count(*)::text FROM businesses) AS businesses,
       (SELECT count(*)::text FROM users) AS users,
@@ -517,7 +517,7 @@ test("anonymous API requests cannot read private records or create any account, 
     assert.deepEqual((await response.json()).error, { code: "UNAUTHENTICATED" });
   }
 
-  const after = await operatorPool().query(
+  const after = await fixturesRead(
     `SELECT
       (SELECT count(*)::text FROM businesses) AS businesses,
       (SELECT count(*)::text FROM users) AS users,
