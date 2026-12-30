@@ -1,4 +1,10 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+async function hideNextDevIndicator(page: Page) {
+  await page.addStyleTag({
+    content: "nextjs-portal { display: none !important; }",
+  });
+}
 
 test("anonymous desktop visitor completes the full guided demo without calling an API", async ({
   page,
@@ -16,6 +22,7 @@ test("anonymous desktop visitor completes the full guided demo without calling a
   });
 
   await page.goto("/demo");
+  await hideNextDevIndicator(page);
   await expect(page.getByRole("heading", { name: "A complete payment journey, without a login." })).toBeVisible();
   await expect(page.getByText("Synthetic demonstration only", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/Every amount, Pix event, FX rate, route, USDG output and settlement shown here is synthetic/)).toBeVisible();
@@ -69,6 +76,7 @@ test("anonymous Portuguese mobile visitor can complete the walkthrough without h
   });
 
   await page.goto("/demo");
+  await hideNextDevIndicator(page);
   await expect(page.getByRole("heading", { name: "Uma jornada de pagamento completa, sem precisar entrar." })).toBeVisible();
   await expect(page.getByText("Somente demonstração sintética", { exact: true }).first()).toBeVisible();
   await page.getByTestId("judge-next-pix").click();
@@ -83,6 +91,22 @@ test("anonymous Portuguese mobile visitor can complete the walkthrough without h
 
   const width = await page.evaluate(() => document.documentElement.scrollWidth);
   expect(width).toBeLessThanOrEqual(390);
+
+  const [logoBox, languageBox, privateLinkBox] = await Promise.all([
+    page.locator(".judge-header .logo").boundingBox(),
+    page.locator(".judge-header .language-selector").boundingBox(),
+    page.locator(".judge-header .judge-private-link").boundingBox(),
+  ]);
+  expect(logoBox).not.toBeNull();
+  expect(languageBox).not.toBeNull();
+  expect(privateLinkBox).not.toBeNull();
+  if (!logoBox || !languageBox || !privateLinkBox) {
+    throw new Error("Mobile demo header controls must have visible layout boxes");
+  }
+  expect(logoBox.x + logoBox.width).toBeLessThanOrEqual(languageBox.x);
+  expect(languageBox.x + languageBox.width).toBeLessThanOrEqual(privateLinkBox.x);
+  expect(privateLinkBox.x + privateLinkBox.width).toBeLessThanOrEqual(390);
+  await expect(page.getByRole("link", { name: "GitHub sign-in · private workspace" })).toHaveAttribute("href", "/sign-in");
   expect(apiRequests).toEqual([]);
   await page.screenshot({ path: "test-results/judge-demo-mobile-evidence.png", fullPage: true });
 });
