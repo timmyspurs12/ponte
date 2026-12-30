@@ -3905,22 +3905,58 @@ html[lang="pt-BR"] .hero h1 {
 }
 
 
-@media (max-width: 560px) {
-  .judge-header { padding: 0 12px; }
-  .judge-header .language-selector select { max-width: 88px; font-size: 9px; }
-  .judge-private-link { max-width: 92px; }
-  .judge-header-actions { gap: 8px; }
-}
-
-
-/* Keep the anonymous demo header balanced at narrow mobile widths. */
+/* Compact visual labels keep the native controls' full accessible names. */
+.judge-language-compact,
 .judge-private-compact {
   display: none;
 }
 @media (max-width: 560px) {
-  .judge-private-link {
-    max-width: none;
+  .judge-header {
+    padding: 0 16px;
+    gap: 16px;
+  }
+  .judge-header > .logo {
+    flex: 0 0 auto;
+  }
+  .judge-header-actions {
+    flex: 0 0 auto;
+    gap: 12px;
+  }
+  .judge-language-control {
+    position: relative;
+    flex: 0 0 auto;
+  }
+  .judge-language-control .language-selector select {
+    width: 70px;
+    min-width: 70px;
+    max-width: 70px;
+    padding: 8px 14px 8px 4px;
+    color: transparent;
+    font-size: 9px;
+  }
+  .judge-language-compact {
+    position: absolute;
+    top: 50%;
+    left: 18px;
+    display: inline-block;
+    transform: translateY(-50%);
+    color: var(--slate);
+    font-size: 9px;
+    line-height: 1;
     white-space: nowrap;
+    pointer-events: none;
+  }
+  .judge-private-link {
+    flex: 0 0 auto;
+    max-width: none;
+    min-height: 38px;
+    gap: 6px;
+    padding: 0 2px;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+  .judge-private-link svg:last-child {
+    display: none;
   }
   .judge-private-full {
     display: none;
