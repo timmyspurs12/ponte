@@ -49,7 +49,7 @@ type RouteId = (typeof ROUTES)[number]["id"];
 const STEP_ICONS = [FileText, WalletCards, GitBranch, ReceiptText, ShieldCheck];
 
 export default function JudgeDemo() {
-  const { t, money, number, date } = useLocale();
+  const { locale, t, money, number, date } = useLocale();
   const [step, setStep] = useState(0);
   const [selectedRoute, setSelectedRoute] = useState<RouteId>("direct");
   const route = ROUTES.find((candidate) => candidate.id === selectedRoute) ?? ROUTES[0];
@@ -72,7 +72,12 @@ export default function JudgeDemo() {
       <header className="judge-header">
         <Logo />
         <div className="judge-header-actions">
-          <LanguageSelector />
+          <div className="judge-language-control">
+            <LanguageSelector />
+            <span className="judge-language-compact" aria-hidden="true">
+              {locale === "pt-BR" ? "PT-BR" : "EN"}
+            </span>
+          </div>
           <Link
             className="judge-private-link"
             href="/sign-in"
