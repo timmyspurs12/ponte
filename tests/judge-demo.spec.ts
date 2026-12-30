@@ -5,6 +5,9 @@ test("anonymous desktop visitor completes the full guided demo without calling a
   context,
 }) => {
   await context.clearCookies();
+  await context.addCookies([
+    { name: "ponte-locale", value: "en-US", domain: "localhost", path: "/" },
+  ]);
   await page.setViewportSize({ width: 1440, height: 1000 });
   const apiRequests: string[] = [];
   page.on("request", (request) => {
@@ -14,7 +17,7 @@ test("anonymous desktop visitor completes the full guided demo without calling a
 
   await page.goto("/demo");
   await expect(page.getByRole("heading", { name: "A complete payment journey, without a login." })).toBeVisible();
-  await expect(page.getByText("Synthetic demonstration only", { exact: true })).toBeVisible();
+  await expect(page.getByText("Synthetic demonstration only", { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/Every amount, Pix event, FX rate, route, USDG output and settlement shown here is synthetic/)).toBeVisible();
   await expect(page.getByRole("link", { name: /GitHub sign-in · private workspace/ })).toHaveAttribute("href", "/sign-in");
   await expect(page.getByTestId("judge-step-0")).toBeVisible();
@@ -67,7 +70,7 @@ test("anonymous Portuguese mobile visitor can complete the walkthrough without h
 
   await page.goto("/demo");
   await expect(page.getByRole("heading", { name: "Uma jornada de pagamento completa, sem precisar entrar." })).toBeVisible();
-  await expect(page.getByText("Somente demonstração sintética", { exact: true })).toBeVisible();
+  await expect(page.getByText("Somente demonstração sintética", { exact: true }).first()).toBeVisible();
   await page.getByTestId("judge-next-pix").click();
   await expect(page.getByTestId("judge-step-1")).toBeVisible();
   await page.getByTestId("judge-pix-confirm").click();
