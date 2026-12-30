@@ -3911,3 +3911,21 @@ html[lang="pt-BR"] .hero h1 {
   .judge-private-link { max-width: 92px; }
   .judge-header-actions { gap: 8px; }
 }
+
+
+/* Keep the anonymous demo header balanced at narrow mobile widths. */
+.judge-private-compact {
+  display: none;
+}
+@media (max-width: 560px) {
+  .judge-private-link {
+    max-width: none;
+    white-space: nowrap;
+  }
+  .judge-private-full {
+    display: none;
+  }
+  .judge-private-compact {
+    display: inline;
+  }
+}
