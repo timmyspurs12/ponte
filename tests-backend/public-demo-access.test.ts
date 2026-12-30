@@ -428,9 +428,27 @@ test("viewer sessions cannot reach the API route without a valid cookie", async 
 test("anonymous API requests cannot read private records or create any account, invoice, evidence or outbox rows", async () => {
   const privateBusiness = await business("Anonymous private-read boundary");
   const privateInvoiceId = randomUUID();
+  const privateReference = `PRIVATE-${privateInvoiceId}`;
   await fixtures(
-    "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,250000,'Draft','{}'::jsonb)",
-    [privateInvoiceId, privateBusiness, `PRIVATE-${privateInvoiceId}`],
+    "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,250000,'Draft',$4)",
+    [
+      privateInvoiceId,
+      privateBusiness,
+      privateReference,
+      JSON.stringify({
+        id: privateInvoiceId,
+        reference: privateReference,
+        supplier: "Private tenant invoice must stay inaccessible",
+        wallet: `0x${"c".repeat(40)}`,
+        fundingCurrency: "BRL",
+        settlementCurrency: "USDG",
+        fundingMinor: "250000",
+        amount: 2500,
+        due: "2027-12-20",
+        description: "Private record",
+        status: "Draft",
+      }),
+    ],
   );
   const { GET: getAuthContext } = await import("../src/app/api/auth/context/route");
   const authContextResponse = await getAuthContext(
