@@ -73,9 +73,14 @@ export default function JudgeDemo() {
         <Logo />
         <div className="judge-header-actions">
           <LanguageSelector />
-          <Link className="judge-private-link" href="/sign-in">
+          <Link
+            className="judge-private-link"
+            href="/sign-in"
+            aria-label={t("GitHub sign-in · private workspace")}
+          >
             <LockKeyhole size={14} aria-hidden="true" />
-            {t("GitHub sign-in · private workspace")}
+            <span className="judge-private-full">{t("GitHub sign-in · private workspace")}</span>
+            <span className="judge-private-compact" aria-hidden="true">GitHub</span>
             <ArrowUpRight size={14} aria-hidden="true" />
           </Link>
         </div>
