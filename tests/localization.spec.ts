@@ -55,9 +55,10 @@ test("Portuguese is default; locale survives navigation, reload, form errors and
       name: "Pagamentos locais. Possibilidades globais.",
     }),
   ).toBeVisible();
-  await page
-    .getByRole("link", { name: "Criar uma fatura", exact: true })
-    .click();
+  // Marketing demo CTAs now stay anonymous and lead to /demo. This
+  // lifecycle test covers the authenticated private workspace, so enter its
+  // invoice route directly rather than using a public landing-page CTA.
+  await page.goto("/app/invoices/new");
   await page
     .getByRole("button", { name: "Criar fatura de demonstração" })
     .click();

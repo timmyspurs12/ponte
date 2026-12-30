@@ -18,7 +18,7 @@ import {
 import { bootstrapPublicDemo } from "../scripts/production-demo-bootstrap";
 import { resetSyntheticDemo } from "./public-demo-fixture";
 import { operatorPool } from "./helpers/operator-pool";
-import { fixtures } from "./helpers/fixtures";
+import { fixtures, fixturesRead } from "./helpers/fixtures";
 
 after(async () => {
   await pool.end();
@@ -423,4 +423,115 @@ test("viewer sessions cannot reach the API route without a valid cookie", async 
   assert.deepEqual((await response.json()).error, {
     code: "UNAUTHENTICATED",
   });
+});
+
+test("anonymous API requests cannot read private records or create any account, invoice, evidence or outbox rows", async () => {
+  const privateBusiness = await business("Anonymous private-read boundary");
+  const privateInvoiceId = randomUUID();
+  const privateReference = `PRIVATE-${privateInvoiceId}`;
+  await fixtures(
+    "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,250000,'Draft',$4)",
+    [
+      privateInvoiceId,
+      privateBusiness,
+      privateReference,
+      JSON.stringify({
+        id: privateInvoiceId,
+        reference: privateReference,
+        supplier: "Private tenant invoice must stay inaccessible",
+        wallet: `0x${"c".repeat(40)}`,
+        fundingCurrency: "BRL",
+        settlementCurrency: "USDG",
+        fundingMinor: "250000",
+        amount: 2500,
+        due: "2027-12-20",
+        description: "Private record",
+        status: "Draft",
+      }),
+    ],
+  );
+  const { GET: getAuthContext } = await import("../src/app/api/auth/context/route");
+  const authContextResponse = await getAuthContext(
+    new NextRequest("http://localhost/api/auth/context"),
+  );
+  assert.equal(authContextResponse.status, 401);
+  assert.deepEqual((await authContextResponse.json()).error, {
+    code: "UNAUTHENTICATED",
+  });
+
+  const before = await fixturesRead(
+    `SELECT
+      (SELECT count(*)::text FROM businesses) AS businesses,
+      (SELECT count(*)::text FROM users) AS users,
+      (SELECT count(*)::text FROM external_identities) AS external_identities,
+      (SELECT count(*)::text FROM memberships) AS memberships,
+      (SELECT count(*)::text FROM invoices) AS invoices,
+      (SELECT count(*)::text FROM payments) AS payments,
+      (SELECT count(*)::text FROM quotes) AS quotes,
+      (SELECT count(*)::text FROM settlements) AS settlements,
+      (SELECT count(*)::text FROM payment_events) AS payment_events,
+      (SELECT count(*)::text FROM idempotency) AS idempotency,
+      (SELECT count(*)::text FROM rate_limits) AS rate_limits,
+      (SELECT count(*)::text FROM route_decision_evidence) AS evidence,
+      (SELECT count(*)::text FROM evidence_outbox) AS outbox`,
+  );
+
+  const { GET, POST, PATCH } = await import("../src/app/api/v1/[...path]/route");
+  const attempts: {
+    method: "GET" | "POST" | "PATCH";
+    path: string[];
+    body?: unknown;
+  }[] = [
+    { method: "GET", path: ["invoices"] },
+    { method: "GET", path: ["invoices", privateInvoiceId] },
+    { method: "GET", path: ["invoices", privateInvoiceId, "evidence"] },
+    { method: "GET", path: ["activity"] },
+    { method: "POST", path: ["invoices"], body: { reference: "ANON-MUST-NOT-CREATE", supplier: "Anonymous" } },
+    { method: "POST", path: ["invoices", privateInvoiceId, "payments"], body: {} },
+    { method: "POST", path: ["invoices", privateInvoiceId, "quotes"], body: {} },
+    { method: "POST", path: ["invoices", privateInvoiceId, "transitions"], body: { status: "Funded" } },
+    { method: "POST", path: ["invoices", privateInvoiceId, "transitions"], body: { status: "Routing", route: "direct" } },
+    { method: "POST", path: ["invoices", privateInvoiceId, "transitions"], body: { status: "Settled" } },
+    { method: "PATCH", path: ["invoices", privateInvoiceId], body: { description: "anonymous mutation" } },
+  ];
+
+  for (const attempt of attempts) {
+    const handler = attempt.method === "GET" ? GET : attempt.method === "POST" ? POST : PATCH;
+    const url = `http://localhost/api/v1/${attempt.path.join("/")}`;
+    const request = new NextRequest(url, {
+      method: attempt.method,
+      headers:
+        attempt.method === "GET"
+          ? undefined
+          : {
+              origin: "http://localhost",
+              "content-type": "application/json",
+              "idempotency-key": randomUUID(),
+            },
+      body: attempt.method === "GET" ? undefined : JSON.stringify(attempt.body ?? {}),
+    });
+    const response = await handler(request, {
+      params: Promise.resolve({ path: attempt.path }),
+    });
+    assert.equal(response.status, 401, `${attempt.method} /api/v1/${attempt.path.join("/")}`);
+    assert.deepEqual((await response.json()).error, { code: "UNAUTHENTICATED" });
+  }
+
+  const after = await fixturesRead(
+    `SELECT
+      (SELECT count(*)::text FROM businesses) AS businesses,
+      (SELECT count(*)::text FROM users) AS users,
+      (SELECT count(*)::text FROM external_identities) AS external_identities,
+      (SELECT count(*)::text FROM memberships) AS memberships,
+      (SELECT count(*)::text FROM invoices) AS invoices,
+      (SELECT count(*)::text FROM payments) AS payments,
+      (SELECT count(*)::text FROM quotes) AS quotes,
+      (SELECT count(*)::text FROM settlements) AS settlements,
+      (SELECT count(*)::text FROM payment_events) AS payment_events,
+      (SELECT count(*)::text FROM idempotency) AS idempotency,
+      (SELECT count(*)::text FROM rate_limits) AS rate_limits,
+      (SELECT count(*)::text FROM route_decision_evidence) AS evidence,
+      (SELECT count(*)::text FROM evidence_outbox) AS outbox`,
+  );
+  assert.deepEqual(after.rows, before.rows);
 });
