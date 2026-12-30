@@ -3903,3 +3903,11 @@ html[lang="pt-BR"] .hero h1 {
   .judge-local-note { width: 100%; order: 2; }
   .judge-footer { flex-direction: column; gap: 5px; }
 }
+
+
+@media (max-width: 560px) {
+  .judge-header { padding: 0 12px; }
+  .judge-header .language-selector select { max-width: 88px; font-size: 9px; }
+  .judge-private-link { max-width: 92px; }
+  .judge-header-actions { gap: 8px; }
+}
