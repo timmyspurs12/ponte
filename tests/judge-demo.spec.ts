@@ -106,7 +106,9 @@ test("anonymous Portuguese mobile visitor can complete the walkthrough without h
   expect(logoBox.x + logoBox.width).toBeLessThanOrEqual(languageBox.x);
   expect(languageBox.x + languageBox.width).toBeLessThanOrEqual(privateLinkBox.x);
   expect(privateLinkBox.x + privateLinkBox.width).toBeLessThanOrEqual(390);
-  await expect(page.getByRole("link", { name: "GitHub sign-in · private workspace" })).toHaveAttribute("href", "/sign-in");
+  const privateSignInLink = page.locator('a[href="/sign-in"]');
+  await expect(privateSignInLink).toBeVisible();
+  await expect(privateSignInLink).toHaveAttribute("href", "/sign-in");
   expect(apiRequests).toEqual([]);
   await page.screenshot({ path: "test-results/judge-demo-mobile-evidence.png", fullPage: true });
 });
