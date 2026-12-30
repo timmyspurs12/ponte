@@ -54,7 +54,6 @@ export const ptBR: Record<string, string> = {
   "Check evidence status": "Verifique o status das evidências",
   "Review the synthetic invoice": "Confira a fatura sintética",
   "Funding details": "Detalhes do aporte",
-  "Supplier": "Fornecedor",
   "Synthetic sample — not a real invoice.": "Exemplo sintético — não é uma fatura real.",
   "Continue to simulated Pix": "Continuar para o Pix simulado",
   "Simulated Pix funding": "Aporte Pix simulado",
