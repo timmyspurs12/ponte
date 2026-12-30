@@ -460,7 +460,7 @@ test("anonymous API requests cannot read private records or create any account, 
   });
 
   const before = await operatorPool().query(
-    "SELECT
+    `SELECT
       (SELECT count(*)::text FROM businesses) AS businesses,
       (SELECT count(*)::text FROM users) AS users,
       (SELECT count(*)::text FROM external_identities) AS external_identities,
@@ -473,7 +473,7 @@ test("anonymous API requests cannot read private records or create any account, 
       (SELECT count(*)::text FROM idempotency) AS idempotency,
       (SELECT count(*)::text FROM rate_limits) AS rate_limits,
       (SELECT count(*)::text FROM route_decision_evidence) AS evidence,
-      (SELECT count(*)::text FROM evidence_outbox) AS outbox",
+      (SELECT count(*)::text FROM evidence_outbox) AS outbox`,
   );
 
   const { GET, POST, PATCH } = await import("../src/app/api/v1/[...path]/route");
@@ -518,7 +518,7 @@ test("anonymous API requests cannot read private records or create any account, 
   }
 
   const after = await operatorPool().query(
-    "SELECT
+    `SELECT
       (SELECT count(*)::text FROM businesses) AS businesses,
       (SELECT count(*)::text FROM users) AS users,
       (SELECT count(*)::text FROM external_identities) AS external_identities,
@@ -531,7 +531,7 @@ test("anonymous API requests cannot read private records or create any account, 
       (SELECT count(*)::text FROM idempotency) AS idempotency,
       (SELECT count(*)::text FROM rate_limits) AS rate_limits,
       (SELECT count(*)::text FROM route_decision_evidence) AS evidence,
-      (SELECT count(*)::text FROM evidence_outbox) AS outbox",
+      (SELECT count(*)::text FROM evidence_outbox) AS outbox`,
   );
   assert.deepEqual(after.rows, before.rows);
 });
