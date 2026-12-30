@@ -189,7 +189,7 @@ export function Marketing() {
             {" "}
             {t("Sign in")} <ArrowUpRight size={14} />
           </Link>
-          <Cta href="/app">{t("Get started")}</Cta>
+          <Cta href="/demo">{t("Explore guided demo")}</Cta>
           <button
             className="icon-button mobile-menu"
             aria-label={open ? t("Close navigation") : t("Open navigation")}
@@ -232,7 +232,7 @@ export function Marketing() {
               )}{" "}
             </p>
             <div className="hero-actions">
-              <Cta href="/app/invoices/new">{t("Create an invoice")}</Cta>
+              <Cta href="/demo">{t("Explore guided demo")}</Cta>
               <a className="text-link" href="#how-it-works">
                 {" "}
                 {t("See how it works")} <ArrowRight size={16} />
@@ -353,7 +353,7 @@ export function Marketing() {
                   <Check /> {t("Track every step in one workspace")}{" "}
                 </li>
               </ul>
-              <Cta href="/app/invoices">{t("Explore a demo payment")}</Cta>
+              <Cta href="/demo">{t("Try the complete demo")}</Cta>
             </div>
             <div className="routing-preview">
               <div className="row">
@@ -448,9 +448,9 @@ export function Marketing() {
                 "Know what was paid, how it was routed, and what your supplier receives. Every demo settlement ends with a detailed, exportable receipt.",
               )}{" "}
             </p>
-            <Link href="/app" className="text-link">
+            <Link href="/sign-in" className="text-link">
               {" "}
-              {t("Step inside the workspace")} <ArrowRight size={16} />
+              {t("Sign in to private workspace")} <ArrowRight size={16} />
             </Link>
           </div>
         </Reveal>
@@ -556,8 +556,8 @@ export function Marketing() {
             </span>
             <h2>{t("Make the connection.")}</h2>
           </div>
-          <Cta href="/app/invoices/new">
-            {t("Create your first demo invoice")}
+          <Cta href="/demo">
+            {t("Start the guided demo")}
           </Cta>
         </section>
       </main>
@@ -567,7 +567,7 @@ export function Marketing() {
           <p>{t("A better way across borders.")}</p>
         </div>
         <div>
-          <Link href="/app">{t("Explore the demo")}</Link>
+          <Link href="/demo">{t("Explore guided demo")}</Link>
           <Link href="/developers">{t("Developer overview")}</Link>
           <a href="#security">{t("Security approach")}</a>
         </div>
