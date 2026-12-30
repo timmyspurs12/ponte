@@ -432,6 +432,15 @@ test("anonymous API requests cannot read private records or create any account, 
     "INSERT INTO invoices(id,business_id,reference,funding_minor,status,data) VALUES($1,$2,$3,250000,'Draft','{}'::jsonb)",
     [privateInvoiceId, privateBusiness, `PRIVATE-${privateInvoiceId}`],
   );
+  const { GET: getAuthContext } = await import("../src/app/api/auth/context/route");
+  const authContextResponse = await getAuthContext(
+    new NextRequest("http://localhost/api/auth/context"),
+  );
+  assert.equal(authContextResponse.status, 401);
+  assert.deepEqual((await authContextResponse.json()).error, {
+    code: "UNAUTHENTICATED",
+  });
+
   const before = await pool.query(
     "SELECT (SELECT count(*)::text FROM businesses) AS businesses,(SELECT count(*)::text FROM users) AS users,(SELECT count(*)::text FROM external_identities) AS external_identities,(SELECT count(*)::text FROM memberships) AS memberships,(SELECT count(*)::text FROM invoices) AS invoices,(SELECT count(*)::text FROM route_decision_evidence) AS evidence,(SELECT count(*)::text FROM evidence_outbox) AS outbox",
   );
@@ -447,6 +456,8 @@ test("anonymous API requests cannot read private records or create any account, 
     { method: "GET", path: ["invoices", randomUUID(), "evidence"] },
     { method: "GET", path: ["activity"] },
     { method: "POST", path: ["invoices"], body: { reference: "ANON-MUST-NOT-CREATE", supplier: "Anonymous" } },
+    { method: "POST", path: ["invoices", privateInvoiceId, "payments"], body: {} },
+    { method: "POST", path: ["invoices", privateInvoiceId, "quotes"], body: {} },
     { method: "POST", path: ["invoices", randomUUID(), "transitions"], body: { status: "Funded" } },
     { method: "PATCH", path: ["invoices", randomUUID()], body: { description: "anonymous mutation" } },
   ];
