@@ -93,6 +93,7 @@ export const ptBR: Record<string, string> = {
   "Only browser state": "Somente estado do navegador"
 
   "Not selected yet": "Ainda não selecionada",
+  "Fictional": "Fictício",
   "Simulated settlement": "Liquidação simulada",
   "A receipt for the simulated flow—not proof of a payment.": "Um comprovante do fluxo simulado — não é prova de pagamento.",
   "Blockchain transaction": "Transação em blockchain",
