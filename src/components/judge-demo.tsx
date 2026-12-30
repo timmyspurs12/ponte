@@ -49,7 +49,7 @@ type RouteId = (typeof ROUTES)[number]["id"];
 const STEP_ICONS = [FileText, WalletCards, GitBranch, ReceiptText, ShieldCheck];
 
 export default function JudgeDemo() {
-  const { t, money, number } = useLocale();
+  const { t, money, number, date } = useLocale();
   const [step, setStep] = useState(0);
   const [selectedRoute, setSelectedRoute] = useState<RouteId>("direct");
   const route = ROUTES.find((candidate) => candidate.id === selectedRoute) ?? ROUTES[0];
@@ -163,17 +163,17 @@ export default function JudgeDemo() {
                 </div>
                 <div className="judge-amount-block">
                   <small>{t("Funding amount")}</small>
-                  <strong className="mono">{money(250000, "BRL")}</strong>
+                  <strong className="mono">{money(2500, "BRL")}</strong>
                   <span>BRL · {t("Synthetic sample data")}</span>
                 </div>
                 <div className="judge-detail-grid">
                   <div className="judge-detail-item">
                     <small>{t("Supplier")}</small>
-                    <strong>Meridian Supply Co. <em>(fictional)</em></strong>
+                    <strong>Meridian Supply Co. <em>({t("Fictional")})</em></strong>
                   </div>
                   <div className="judge-detail-item">
                     <small>{t("Due date")}</small>
-                    <strong>15 Jan 2027</strong>
+                    <strong>{date("2027-01-15")}</strong>
                   </div>
                   <div className="judge-detail-item">
                     <small>{t("Settlement asset")}</small>
@@ -214,7 +214,7 @@ export default function JudgeDemo() {
                 </div>
                 <div className="judge-detail-item">
                   <small>{t("Funding amount")}</small>
-                  <strong className="mono">{money(250000, "BRL")}</strong>
+                  <strong className="mono">{money(2500, "BRL")}</strong>
                 </div>
               </div>
               <div className="judge-warning">
