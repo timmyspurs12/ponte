@@ -90,7 +90,7 @@ export const ptBR: Record<string, string> = {
   "Synthetic route": "Rota sintética",
   "Synthetic FX": "Câmbio sintético",
   "Simulated Pix": "Pix simulado",
-  "Only browser state": "Somente estado do navegador"
+  "Only browser state": "Somente estado do navegador",
 
   "Not selected yet": "Ainda não selecionada",
   "Fictional": "Fictício",
