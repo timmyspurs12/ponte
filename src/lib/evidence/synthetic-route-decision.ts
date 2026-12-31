@@ -34,6 +34,7 @@ export interface SyntheticRouteDecisionPayload {
   quote: {
     source: "simulation-fixed-525";
     simulated: true;
+    fundingMinor: SyntheticMinorUnits;
     expiresAtUnixMs: SyntheticMinorUnits;
     asset: "USDG";
     assetDecimals: 2;
@@ -96,13 +97,20 @@ function exactKeys(
   expected: readonly string[],
   field: string,
 ): void {
-  const actual = Object.keys(value).sort();
+  const actual = Object.getOwnPropertyNames(value).sort();
   const allowed = [...expected].sort();
   if (
+    Object.getOwnPropertySymbols(value).length > 0 ||
     actual.length !== allowed.length ||
     actual.some((key, index) => key !== allowed[index])
   ) {
     return fail(field + " must contain exactly: " + allowed.join(", "));
+  }
+  for (const key of actual) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
+      fail(field + "." + key + " must be an enumerable data property");
+    }
   }
 }
 
@@ -208,6 +216,7 @@ export function validateSyntheticRouteDecisionPayload(
     [
       "source",
       "simulated",
+      "fundingMinor",
       "expiresAtUnixMs",
       "asset",
       "assetDecimals",
@@ -225,6 +234,14 @@ export function validateSyntheticRouteDecisionPayload(
   ) {
     fail("quote must use the fixed synthetic BRL-to-USDG simulation profile");
   }
+  const quoteFundingMinor = unsignedIntegerString(
+    quote.fundingMinor,
+    "quote.fundingMinor",
+    false,
+  );
+  if (quoteFundingMinor !== funding.amountMinor) {
+    fail("quote.fundingMinor must match funding.amountMinor");
+  }
   unsignedIntegerString(
     quote.expiresAtUnixMs,
     "quote.expiresAtUnixMs",
@@ -241,6 +258,12 @@ export function validateSyntheticRouteDecisionPayload(
   exactKeys(rate, ["numerator", "denominator"], "quote.rate");
   unsignedIntegerString(rate.numerator, "quote.rate.numerator", false);
   unsignedIntegerString(rate.denominator, "quote.rate.denominator", false);
+  if (rate.numerator !== "525" || rate.denominator !== "100") {
+    fail("quote.rate must equal the fixed synthetic 525/100 rate");
+  }
+  if (quote.executionCostMinor !== "2") {
+    fail("quote.executionCostMinor must equal the fixed synthetic value 2");
+  }
 
   if (!Array.isArray(quote.routes) || quote.routes.length !== 3) {
     fail("quote.routes must contain exactly direct, split, multi");
@@ -266,13 +289,13 @@ export function validateSyntheticRouteDecisionPayload(
 function canonicalJson(value: unknown, field = "payload"): string {
   if (value === null) return "null";
   if (typeof value === "string" || typeof value === "boolean") {
-    return JSON.stringify(value);
+    return JSON.stringify(value) as string;
   }
   if (typeof value === "number") {
     if (!Number.isSafeInteger(value)) {
       return fail(field + " contains a non-integer or unsafe number");
     }
-    return JSON.stringify(value);
+    return JSON.stringify(value) as string;
   }
   if (Array.isArray(value)) {
     if (Object.keys(value).length !== value.length) {
@@ -294,7 +317,7 @@ function canonicalJson(value: unknown, field = "payload"): string {
       if (!descriptor || !("value" in descriptor)) {
         return fail(field + "." + key + " must not be an accessor");
       }
-      return JSON.stringify(key) + ":" + canonicalJson(descriptor.value, field + "." + key);
+      return (JSON.stringify(key) as string) + ":" + canonicalJson(descriptor.value, field + "." + key);
     });
     return "{" + members.join(",") + "}";
   }
