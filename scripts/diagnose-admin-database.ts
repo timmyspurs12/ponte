@@ -34,6 +34,9 @@ export type AdminDatabaseDiagnostic = {
   runtimeAdminPortMatch: boolean;
   runtimeAdminDatabaseMatch: boolean;
   runtimeAdminUsernamesDistinct: boolean;
+  runtimeUrlParsingSuccessful: boolean;
+  poolingModeValid: boolean;
+  aivenDirectMode: boolean;
   failure: AdminTransportFailure | null;
 };
 
@@ -124,11 +127,11 @@ export function diagnoseAdminDatabaseUrls(
 
   const sslModes = adminUrl?.searchParams.getAll("sslmode") ?? [];
   const adminUser =
-    mode === "aiven-direct" && explicit !== undefined
+    explicit !== undefined
       ? withoutWarnings(() => canonicaliseUsername(explicit))
       : null;
   const runtimeUser =
-    mode === "aiven-direct" && runtime !== undefined
+    runtime !== undefined
       ? withoutWarnings(() => canonicaliseUsername(runtime))
       : null;
 
@@ -158,29 +161,30 @@ export function diagnoseAdminDatabaseUrls(
       sslModes.length === 1 &&
       sslModes[0] === "verify-full",
     aivenHostnamePolicySatisfied:
-      mode === "aiven-direct" &&
-      adminUrl !== null &&
-      isAivenHostname(adminUrl.hostname),
+      adminUrl !== null && isAivenHostname(adminUrl.hostname),
     runtimeAdminHostnameMatch:
-      mode === "aiven-direct" &&
       adminUrl !== null &&
       runtimeUrl !== null &&
+      adminUrl.hostname.length > 0 &&
+      runtimeUrl.hostname.length > 0 &&
       adminUrl.hostname === runtimeUrl.hostname,
     runtimeAdminPortMatch:
-      mode === "aiven-direct" &&
       adminUrl !== null &&
       runtimeUrl !== null &&
+      adminUrl.hostname.length > 0 &&
+      runtimeUrl.hostname.length > 0 &&
       portNumber(adminUrl) === portNumber(runtimeUrl),
     runtimeAdminDatabaseMatch:
-      mode === "aiven-direct" &&
       adminUrl !== null &&
       runtimeUrl !== null &&
+      databaseName(adminUrl).length > 0 &&
+      databaseName(runtimeUrl).length > 0 &&
       databaseName(adminUrl) === databaseName(runtimeUrl),
     runtimeAdminUsernamesDistinct:
-      mode === "aiven-direct" &&
-      adminUser !== null &&
-      runtimeUser !== null &&
-      adminUser !== runtimeUser,
+      adminUser !== null && runtimeUser !== null && adminUser !== runtimeUser,
+    runtimeUrlParsingSuccessful: runtimeUrl !== null,
+    poolingModeValid: pooling.ok,
+    aivenDirectMode: mode === "aiven-direct",
     failure,
   };
 }

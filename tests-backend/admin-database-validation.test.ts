@@ -302,12 +302,29 @@ test("diagnostic reports every requested check without disclosing values", () =>
     "runtimeAdminPortMatch",
     "runtimeAdminDatabaseMatch",
     "runtimeAdminUsernamesDistinct",
+    "runtimeUrlParsingSuccessful",
+    "poolingModeValid",
+    "aivenDirectMode",
   ] as const;
 
   for (const check of requiredChecks) {
     assert.equal(diagnostic[check], true, check);
   }
   assert.equal(diagnostic.failure, null);
+
+  // These are URL facts, not mode-gated policy results. A Neon-mode run must
+  // still reveal that the synthetic Aiven URLs match each other.
+  const neonDiagnostic = diagnoseAdminDatabaseUrls({
+    ...environment,
+    PONTE_DATABASE_POOLING: "neon-pooler",
+  });
+  assert.equal(neonDiagnostic.aivenHostnamePolicySatisfied, true);
+  assert.equal(neonDiagnostic.runtimeAdminHostnameMatch, true);
+  assert.equal(neonDiagnostic.runtimeAdminPortMatch, true);
+  assert.equal(neonDiagnostic.runtimeAdminDatabaseMatch, true);
+  assert.equal(neonDiagnostic.runtimeAdminUsernamesDistinct, true);
+  assert.equal(neonDiagnostic.poolingModeValid, true);
+  assert.equal(neonDiagnostic.aivenDirectMode, false);
 
   const serialized = JSON.stringify(diagnostic);
   const forbiddenValues = [
@@ -402,6 +419,17 @@ test("diagnostic identifies structural and whitespace failures safely", () => {
   });
   assert.equal(missingPassword.passwordPresent, false);
   assert.equal(missingPassword.failure, "ADMIN_DATABASE_URL_PASSWORD_MISSING");
+
+  const malformedRuntime = diagnoseAdminDatabaseUrls({
+    PONTE_ADMIN_DATABASE_URL: syntheticUrl(),
+    DATABASE_URL: "not a URL",
+    PONTE_DATABASE_POOLING: "aiven-direct",
+  });
+  assert.equal(malformedRuntime.runtimeUrlParsingSuccessful, false);
+  assert.equal(
+    malformedRuntime.failure,
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
 
   const padded = diagnoseAdminDatabaseUrls({
     PONTE_ADMIN_DATABASE_URL: ` ${syntheticUrl()} `,
