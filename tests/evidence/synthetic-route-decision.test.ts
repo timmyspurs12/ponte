@@ -238,10 +238,11 @@ test("rejects missing, unknown, and wrongly ordered payload fields", () => {
   rejectsValidation(() => validateSyntheticRouteDecisionPayload(extra));
 
   const wrongOrder = copyFixture();
-  [wrongOrder.quote.routes[0], wrongOrder.quote.routes[1]] = [
+  wrongOrder.quote.routes = [
     wrongOrder.quote.routes[1],
     wrongOrder.quote.routes[0],
-  ];
+    wrongOrder.quote.routes[2],
+  ] as unknown as typeof wrongOrder.quote.routes;
   rejectsValidation(() => validateSyntheticRouteDecisionPayload(wrongOrder));
 });
 
