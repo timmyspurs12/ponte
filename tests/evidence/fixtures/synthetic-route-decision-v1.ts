@@ -13,6 +13,7 @@ export const SYNTHETIC_ROUTE_DECISION_V1: SyntheticRouteDecisionPayload = {
   quote: {
     source: "simulation-fixed-525",
     simulated: true,
+    fundingMinor: "2500000",
     expiresAtUnixMs: "1803859140000",
     asset: "USDG",
     assetDecimals: 2,
@@ -58,7 +59,7 @@ export const SYNTHETIC_ROUTE_DECISION_V1: SyntheticRouteDecisionPayload = {
 
 export const SYNTHETIC_ROUTE_DECISION_V1_EXPECTED = {
   payloadHash:
-    "0xfad514f11b8bcaaf791013ce5c39f7ef2dea7ff346277de2a896bea362e01955",
+    "0xa49a03e951fdc504c758b658b798c0d3e8364988076e7b290f02e58523b6fab3",
   evidenceId:
-    "0x4f7ad6fc8b89232580feccad1e916d381ef8cfd37443c04b9e38bb9fc4d6968f",
+    "0x094253c459d531c710a547a91e858844acc5a14abc53ed1a24ab6760ef7cf84e",
 } as const;
