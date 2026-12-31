@@ -12,6 +12,7 @@ import {
 import {
   DATABASE_READINESS_TIMEOUT_MS,
   databaseReadinessResponse,
+  safeDatabaseErrorDetails,
 } from "../src/server/health";
 import { pool } from "../src/server/repository";
 
@@ -79,6 +80,8 @@ test("readiness returns a bounded 503 and logs a structured timeout for a stalle
     assert.equal(event.event, "health.database_readiness");
     assert.equal(event.outcome, "unavailable");
     assert.equal(event.reason, "probe_timeout");
+    assert.equal(event.error_class, "DatabaseReadinessTimeoutError");
+    assert.equal(event.error_code, "probe_timeout");
     assert.equal(event.timeout_ms, 25);
     assert.equal(typeof event.duration_ms, "number");
   } finally {
@@ -116,6 +119,109 @@ test("readiness reports database failure without leaking the driver error", asyn
   assert.equal(event.event, "health.database_readiness");
   assert.equal(event.outcome, "unavailable");
   assert.equal(event.reason, "probe_failed");
+  assert.equal(event.error_class, "Error");
+  assert.equal(event.error_code, "unknown");
   assert.equal(event.timeout_ms, DATABASE_READINESS_TIMEOUT_MS);
   assert.equal(typeof event.duration_ms, "number");
+});
+
+
+class DatabaseError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+test("readiness diagnostics preserve an allow-listed PostgreSQL authentication code only", () => {
+  const diagnostic = safeDatabaseErrorDetails(
+    new DatabaseError(
+      "28P01",
+      "password authentication failed for postgresql://private-user:private-password@db.example.invalid/private",
+    ),
+  );
+
+  assert.deepEqual(diagnostic, {
+    errorClass: "DatabaseError",
+    errorCode: "28P01",
+  });
+  assert.doesNotMatch(JSON.stringify(diagnostic), /private|password|postgresql|example/i);
+});
+
+test("readiness diagnostics preserve allow-listed Node network codes only", () => {
+  const error = Object.assign(new Error("lookup failed for private-db.internal"), {
+    code: "ENOTFOUND",
+  });
+
+  assert.deepEqual(safeDatabaseErrorDetails(error), {
+    errorClass: "Error",
+    errorCode: "ENOTFOUND",
+  });
+});
+
+test("readiness diagnostics map the fixed TLS configuration failure to ssl_required", () => {
+  const error = new Error(
+    "PONTE database configuration is invalid: DATABASE_URL_SSL_NOT_VERIFIED — the connection URL must use verified TLS",
+  );
+
+  assert.deepEqual(safeDatabaseErrorDetails(error), {
+    errorClass: "Error",
+    errorCode: "ssl_required",
+  });
+});
+
+test("readiness diagnostics discard unrecognized error codes and arbitrary messages", () => {
+  const error = Object.assign(
+    new Error("private-password at postgresql://user:secret@private-db.internal/app"),
+    { code: "private-password" },
+  );
+
+  assert.deepEqual(safeDatabaseErrorDetails(error), {
+    errorClass: "Error",
+    errorCode: "unknown",
+  });
+});
+
+
+test("readiness emits an allow-listed PostgreSQL code without logging its message", async () => {
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (message?: unknown) => {
+    warnings.push(String(message));
+  };
+
+  const sensitiveMessage =
+    "password authentication failed for postgresql://private-user:private-password@db.example.invalid/private";
+  let response: Response;
+  try {
+    response = await databaseReadinessResponse(async () => {
+      throw new DatabaseError("28P01", sensitiveMessage);
+    });
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(response.status, 503);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /private-user|private-password|db\.example|postgresql/i);
+
+  const event = JSON.parse(warnings[0]) as Record<string, unknown>;
+  assert.equal(event.reason, "probe_failed");
+  assert.equal(event.error_class, "DatabaseError");
+  assert.equal(event.error_code, "28P01");
+});
+
+test("diagnostics recognise missing-database, DNS, refused connection and timeout codes", () => {
+  const cases = [
+    [new DatabaseError("3D000", "database name must not be copied"), "3D000"],
+    [Object.assign(new Error("DNS private-db.internal"), { code: "ENOTFOUND" }), "ENOTFOUND"],
+    [Object.assign(new Error("private host refused"), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
+    [Object.assign(new Error("private socket timed out"), { code: "ETIMEDOUT" }), "ETIMEDOUT"],
+  ] as const;
+
+  for (const [error, expectedCode] of cases) {
+    assert.equal(safeDatabaseErrorDetails(error).errorCode, expectedCode);
+  }
 });
