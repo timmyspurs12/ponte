@@ -7,6 +7,7 @@ import {
   type AdminDatabaseFailure,
 } from "../src/server/admin-database";
 import {
+  canonicaliseUsername,
   resolveAdminTransport,
   type AdminTransportFailure,
 } from "../scripts/admin-transport";
@@ -416,6 +417,25 @@ test("diagnostic identifies structural and whitespace failures safely", () => {
   assert.equal(blank.secretPresent, true);
   assert.equal(blank.surroundingWhitespaceAbsent, false);
   assert.equal(blank.failure, "ADMIN_DATABASE_URL_UNCONFIGURED");
+
+  // The driver parser reads sslrootcert files. The diagnostic must reject
+  // that parameter before canonicalising either username, even though this
+  // synthetic path is readable on the test runner.
+  const fileLoadingRuntime = runtimeUrl().replace(
+    VERIFIED_QUERY,
+    `${VERIFIED_QUERY}&sslrootcert=%2Fdev%2Fnull`,
+  );
+  assert.equal(canonicaliseUsername(fileLoadingRuntime), null);
+  const fileLoadingDiagnostic = diagnoseAdminDatabaseUrls({
+    PONTE_ADMIN_DATABASE_URL: syntheticUrl(),
+    DATABASE_URL: fileLoadingRuntime,
+    PONTE_DATABASE_POOLING: "aiven-direct",
+  });
+  assert.equal(
+    fileLoadingDiagnostic.failure,
+    "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH",
+  );
+  assert.equal(fileLoadingDiagnostic.runtimeAdminUsernamesDistinct, false);
 });
 
 test("diagnostic workflow is dispatch-only and contains no database operation", () => {
