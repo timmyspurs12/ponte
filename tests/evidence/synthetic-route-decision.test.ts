@@ -180,6 +180,26 @@ test("money amounts are canonical integer minor-unit strings, never floats", () 
   rejectsValidation(() => validateSyntheticRouteDecisionPayload(tooLarge));
 });
 
+test("quote funding, rate and fixed execution cost must match the synthetic profile", () => {
+  const fundingMismatch = copyFixture();
+  fundingMismatch.quote.fundingMinor = "2500001";
+  rejectsValidation(() =>
+    validateSyntheticRouteDecisionPayload(fundingMismatch),
+  );
+
+  const changedRate = copyFixture();
+  changedRate.quote.rate.numerator = "526";
+  rejectsValidation(() =>
+    validateSyntheticRouteDecisionPayload(changedRate),
+  );
+
+  const changedExecutionCost = copyFixture();
+  changedExecutionCost.quote.executionCostMinor = "3";
+  rejectsValidation(() =>
+    validateSyntheticRouteDecisionPayload(changedExecutionCost),
+  );
+});
+
 test("rejects invalid fee and output amounts", () => {
   const fractionalFee = copyFixture();
   (fractionalFee.quote.routes[0] as unknown as { feeMinor: unknown }).feeMinor =
