@@ -183,3 +183,45 @@ test("readiness diagnostics discard unrecognized error codes and arbitrary messa
     errorCode: "unknown",
   });
 });
+
+
+test("readiness emits an allow-listed PostgreSQL code without logging its message", async () => {
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (message?: unknown) => {
+    warnings.push(String(message));
+  };
+
+  const sensitiveMessage =
+    "password authentication failed for postgresql://private-user:private-password@db.example.invalid/private";
+  let response: Response;
+  try {
+    response = await databaseReadinessResponse(async () => {
+      throw new DatabaseError("28P01", sensitiveMessage);
+    });
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(response.status, 503);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /private-user|private-password|db\\.example|postgresql/i);
+
+  const event = JSON.parse(warnings[0]) as Record<string, unknown>;
+  assert.equal(event.reason, "probe_failed");
+  assert.equal(event.error_class, "DatabaseError");
+  assert.equal(event.error_code, "28P01");
+});
+
+test("diagnostics recognise missing-database, DNS, refused connection and timeout codes", () => {
+  const cases = [
+    [new DatabaseError("3D000", "database name must not be copied"), "3D000"],
+    [Object.assign(new Error("DNS private-db.internal"), { code: "ENOTFOUND" }), "ENOTFOUND"],
+    [Object.assign(new Error("private host refused"), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
+    [Object.assign(new Error("private socket timed out"), { code: "ETIMEDOUT" }), "ETIMEDOUT"],
+  ] as const;
+
+  for (const [error, expectedCode] of cases) {
+    assert.equal(safeDatabaseErrorDetails(error).errorCode, expectedCode);
+  }
+});
