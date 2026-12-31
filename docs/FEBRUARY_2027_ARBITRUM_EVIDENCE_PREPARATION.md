@@ -26,7 +26,7 @@ The V1 shape is implemented in:
 - `tests/evidence/fixtures/synthetic-route-decision-v1.ts`
 - `tests/evidence/synthetic-route-decision.test.ts`
 
-The payload identifies itself as `ponte-synthetic-route-decision/v1`, carries the `SIMULATED_ROUTE_DECISION` kind and an explicit `synthetic: true` marker, and contains BRL funding, the fixed synthetic BRL-to-USDG quote profile, all three route candidates, and one selected route.
+The payload repeats the funding minor-unit string in both the funding snapshot and quote snapshot; validation requires exact equality. The fixed simulation profile requires the 525/100 rate and execution cost of 2 minor units. The payload identifies itself as `ponte-synthetic-route-decision/v1`, carries the `SIMULATED_ROUTE_DECISION` kind and an explicit `synthetic: true` marker, and contains BRL funding, the fixed synthetic BRL-to-USDG quote profile, all three route candidates, and one selected route.
 
 ### Canonical JSON rules
 
@@ -51,9 +51,9 @@ For the checked-in synthetic vector:
 | Funding | BRL `2500000` minor units |
 | Quote | Fixed synthetic rate `525/100` |
 | Selected route | `direct` |
-| Canonical JSON length | 818 UTF-8 bytes |
-| Synthetic JSON payload hash | `0xfad514f11b8bcaaf791013ce5c39f7ef2dea7ff346277de2a896bea362e01955` |
-| Synthetic content-derived evidence ID | `0x4f7ad6fc8b89232580feccad1e916d381ef8cfd37443c04b9e38bb9fc4d6968f` |
+| Canonical JSON length | 843 UTF-8 bytes |
+| Synthetic JSON payload hash | `0xa49a03e951fdc504c758b658b798c0d3e8364988076e7b290f02e58523b6fab3` |
+| Synthetic content-derived evidence ID | `0x094253c459d531c710a547a91e858844acc5a14abc53ed1a24ab6760ef7cf84e` |
 
 These values are public, deterministic test fixtures. They do not contain customer data, secret material or live chain evidence.
 
