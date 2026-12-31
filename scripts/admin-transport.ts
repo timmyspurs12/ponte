@@ -71,7 +71,10 @@ const LOCAL_DEV_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1"]);
 const LOCAL_DEV_PORT = 54329;
 const LOCAL_DEV_DATABASE = "ponte";
 
-export type AdminTransportProfile = "ci-test" | "local-dev" | "remote";
+export type AdminTransportProfile =
+  | "ci-test"
+  | "local-dev"
+  | "remote";
 
 export type AdminTransportFailure =
   | "ADMIN_DATABASE_URL_UNCONFIGURED"
@@ -88,11 +91,7 @@ export type AdminTransportConfig = Omit<AdminDatabaseTransport, "ssl"> & {
 };
 
 export type AdminTransportResult =
-  | {
-      ok: true;
-      transport: AdminTransportConfig;
-      profile: AdminTransportProfile;
-    }
+  | { ok: true; transport: AdminTransportConfig; profile: AdminTransportProfile }
   | { ok: false; failure: AdminTransportFailure };
 
 /**
@@ -290,9 +289,7 @@ export function checkRuntimeAdminMatch(
  */
 export function resolveAdminConnectionString(
   environment: Record<string, string | undefined>,
-):
-  | { ok: true; connectionString: string }
-  | { ok: false; failure: AdminTransportFailure } {
+): { ok: true; connectionString: string } | { ok: false; failure: AdminTransportFailure } {
   const explicit = environment[ADMIN_DATABASE_URL_VARIABLE];
   if (explicit !== undefined && explicit.trim().length > 0) {
     if (explicit.trim() !== explicit) {
@@ -417,9 +414,7 @@ export function resolveAdminTransport(
  * For all other cases, `connectionString` is used (Neon pooled, local dev,
  * CI test — none of which carry TLS-bypassing query parameters).
  */
-export function adminPoolOptions(
-  transport: AdminTransportConfig,
-): Record<string, unknown> {
+export function adminPoolOptions(transport: AdminTransportConfig): Record<string, unknown> {
   // For Aiven direct mode, the transport carries explicit fields and the
   // caller must not pass connectionString to the Pool.
   // We detect this by checking if the mode is aiven-direct via the
@@ -465,15 +460,14 @@ export function adminPoolOptions(
 }
 
 /** One sentence per failure, safe to print in a workflow log. */
-export const adminTransportFailureText: Record<AdminTransportFailure, string> =
-  {
-    ...adminDatabaseFailureText,
-    ADMIN_DATABASE_URL_UNCONFIGURED:
-      "The administrative database URL is not set. Set PONTE_ADMIN_DATABASE_URL, or use a recognised local development or CI test endpoint.",
-    ADMIN_DATABASE_URL_WHITESPACE:
-      "The administrative database URL has leading or trailing whitespace. Set PONTE_ADMIN_DATABASE_URL without surrounding whitespace.",
-    ADMIN_DATABASE_URL_ENDPOINT_MISMATCH:
-      "In aiven-direct mode, a runtime endpoint (DATABASE_URL) must be provided, and the administrative URL must match it on hostname, port, and database name, with a distinct administrative username.",
-    ADMIN_DATABASE_POOLING_MODE_INVALID:
-      "The administrative database pooling mode is invalid. Set PONTE_DATABASE_POOLING to aiven-direct or neon-pooler.",
-  };
+export const adminTransportFailureText: Record<AdminTransportFailure, string> = {
+  ...adminDatabaseFailureText,
+  ADMIN_DATABASE_URL_UNCONFIGURED:
+    "The administrative database URL is not set. Set PONTE_ADMIN_DATABASE_URL, or use a recognised local development or CI test endpoint.",
+  ADMIN_DATABASE_URL_WHITESPACE:
+    "The administrative database URL has leading or trailing whitespace. Set PONTE_ADMIN_DATABASE_URL without surrounding whitespace.",
+  ADMIN_DATABASE_URL_ENDPOINT_MISMATCH:
+    "In aiven-direct mode, a runtime endpoint (DATABASE_URL) must be provided, and the administrative URL must match it on hostname, port, and database name, with a distinct administrative username.",
+  ADMIN_DATABASE_POOLING_MODE_INVALID:
+    "The administrative database pooling mode is invalid. Set PONTE_DATABASE_POOLING to aiven-direct or neon-pooler.",
+};
