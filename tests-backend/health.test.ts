@@ -205,7 +205,7 @@ test("readiness emits an allow-listed PostgreSQL code without logging its messag
 
   assert.equal(response.status, 503);
   assert.equal(warnings.length, 1);
-  assert.doesNotMatch(warnings[0], /private-user|private-password|db\\.example|postgresql/i);
+  assert.doesNotMatch(warnings[0], /private-user|private-password|db\.example|postgresql/i);
 
   const event = JSON.parse(warnings[0]) as Record<string, unknown>;
   assert.equal(event.reason, "probe_failed");
