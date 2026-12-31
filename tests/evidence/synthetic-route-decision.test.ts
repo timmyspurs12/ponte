@@ -50,6 +50,7 @@ test("canonical JSON recursively sorts object keys and preserves canonical route
       asset: payload.quote.asset,
       expiresAtUnixMs: payload.quote.expiresAtUnixMs,
       simulated: payload.quote.simulated,
+      fundingMinor: payload.quote.fundingMinor,
       source: payload.quote.source,
     },
     funding: {
@@ -124,6 +125,7 @@ test("object insertion order does not change payload hash or deterministic evide
       asset: normal.quote.asset,
       expiresAtUnixMs: normal.quote.expiresAtUnixMs,
       simulated: normal.quote.simulated,
+      fundingMinor: normal.quote.fundingMinor,
       source: normal.quote.source,
     },
     decision: { selectedRouteId: normal.decision.selectedRouteId },
@@ -141,6 +143,7 @@ test("object insertion order does not change payload hash or deterministic evide
 test("a changed valid field is detected against the expected fingerprint", () => {
   const changed = copyFixture();
   changed.funding.amountMinor = "2500001";
+  changed.quote.fundingMinor = "2500001";
   assert.notEqual(
     syntheticRouteDecisionPayloadHash(changed),
     SYNTHETIC_ROUTE_DECISION_V1_EXPECTED.payloadHash,
