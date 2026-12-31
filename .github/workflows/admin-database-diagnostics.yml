@@ -1,0 +1,43 @@
+# Read-only administrative URL diagnostics.
+#
+# This workflow never creates a Pool, loads a CA file, or runs a database
+# operation. It is dispatchable only from main after this workflow is merged.
+# Database URLs are scoped to the single diagnostic step and the command emits
+# only fixed boolean fields and sanitized reason codes.
+
+name: Admin database URL diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ponte-admin-database-diagnostics
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    name: Inspect administrative URL structure
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    timeout-minutes: 5
+    steps:
+      # actions/checkout v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+
+      # actions/setup-node v5.0.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Report sanitized URL diagnostics
+        env:
+          PONTE_ADMIN_DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL_DIRECT }}
+          DATABASE_URL: ${{ secrets.PONTE_DATABASE_URL }}
+          PONTE_DATABASE_POOLING: ${{ vars.PONTE_DATABASE_POOLING || 'neon-pooler' }}
+        run: node --import tsx scripts/diagnose-admin-database.ts

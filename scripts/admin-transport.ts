@@ -82,6 +82,7 @@ export type AdminTransportFailure =
   | "ADMIN_DATABASE_URL_INVALID"
   | "ADMIN_DATABASE_URL_CA_LOAD_FAILED"
   | "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH"
+  | "ADMIN_DATABASE_POOLING_MODE_INVALID"
   | AdminDatabaseFailure;
 
 export type AdminTransportConfig = Omit<AdminDatabaseTransport, "ssl"> & {
@@ -145,6 +146,24 @@ export function classifyAdminEndpoint(
   return "remote";
 }
 
+const driverParserSafeQueryParameters = new Set(["sslmode", "channel_binding"]);
+
+/**
+ * pg-connection-string reads files for sslcert, sslkey, and sslrootcert.
+ * Endpoint matching must only invoke it after the URL query has been confined
+ * to the application's non-file-loading allowlist.
+ */
+function canUseDriverParser(connectionString: string): boolean {
+  try {
+    const parsed = new URL(connectionString);
+    return Array.from(parsed.searchParams.keys()).every((name) =>
+      driverParserSafeQueryParameters.has(name),
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Canonicalises a username from a PostgreSQL connection string using the
  * same parser (`pg-connection-string`) that the Pool builder uses.
@@ -155,9 +174,11 @@ export function classifyAdminEndpoint(
  * ensures the matching check and the Pool builder agree on the identity.
  *
  * Returns `null` when the username cannot be determined (malformed URL,
- * missing or empty user) — the caller must treat that as a mismatch.
+ * missing or empty user, or a query that could make the parser read a file)
+ * — the caller must treat that as a mismatch.
  */
-function canonicaliseUsername(connectionString: string): string | null {
+export function canonicaliseUsername(connectionString: string): string | null {
+  if (!canUseDriverParser(connectionString)) return null;
   try {
     const parsed = parseConnectionString(connectionString) as {
       user?: string;
@@ -207,12 +228,19 @@ export function checkRuntimeAdminMatch(
   }
 
   let adminUrl: URL;
-  let runtimeUrl: URL;
   try {
     adminUrl = new URL(adminConnectionString);
+  } catch {
+    return "ADMIN_DATABASE_URL_PARSE_FAILED";
+  }
+
+  let runtimeUrl: URL;
+  try {
     runtimeUrl = new URL(runtimeConnectionString);
   } catch {
-    return "ADMIN_DATABASE_URL_INVALID";
+    // A malformed runtime URL cannot establish an endpoint match. This is a
+    // matching failure, not a claim about the administrative URL's syntax.
+    return "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH";
   }
 
   if (adminUrl.hostname !== runtimeUrl.hostname) {
@@ -325,10 +353,17 @@ export function resolveAdminTransport(
     };
   }
 
-  // Remote: strict adminDatabaseTransport validation.
+  // Remote: strict adminDatabaseTransport validation. Validate the
+  // administrative URL before runtime matching or CA loading so a structural
+  // error cannot be masked by an endpoint mismatch or a missing CA file.
   const poolingMode = parseDatabasePoolingMode(environment);
   if (!poolingMode.ok) {
-    return { ok: false, failure: "ADMIN_DATABASE_URL_INVALID" };
+    return { ok: false, failure: "ADMIN_DATABASE_POOLING_MODE_INVALID" };
+  }
+
+  const validated = adminDatabaseTransport(connectionString, poolingMode.mode);
+  if (!validated.ok) {
+    return { ok: false, failure: validated.failure };
   }
 
   // Provider-specific runtime/admin endpoint matching.
@@ -357,16 +392,17 @@ export function resolveAdminTransport(
     ca = caResult.ca;
   }
 
-  const resolved_transport = adminDatabaseTransport(
-    connectionString,
-    poolingMode.mode,
-    ca,
-  );
-  if (!resolved_transport.ok) {
-    return { ok: false, failure: resolved_transport.failure };
-  }
-
-  return { ok: true, profile, transport: resolved_transport.transport };
+  return {
+    ok: true,
+    profile,
+    transport: {
+      ...validated.transport,
+      ssl:
+        ca === undefined
+          ? validated.transport.ssl
+          : { rejectUnauthorized: true, ca },
+    },
+  };
 }
 
 /**
@@ -432,4 +468,6 @@ export const adminTransportFailureText: Record<AdminTransportFailure, string> = 
     "The administrative database URL has leading or trailing whitespace. Set PONTE_ADMIN_DATABASE_URL without surrounding whitespace.",
   ADMIN_DATABASE_URL_ENDPOINT_MISMATCH:
     "In aiven-direct mode, a runtime endpoint (DATABASE_URL) must be provided, and the administrative URL must match it on hostname, port, and database name, with a distinct administrative username.",
+  ADMIN_DATABASE_POOLING_MODE_INVALID:
+    "The administrative database pooling mode is invalid. Set PONTE_DATABASE_POOLING to aiven-direct or neon-pooler.",
 };

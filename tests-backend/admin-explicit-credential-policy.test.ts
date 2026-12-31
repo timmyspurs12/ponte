@@ -174,6 +174,6 @@ test("malformed explicit URL fails validation instead of using a fallback", () =
       NODE_ENV: "development",
       PONTE_DEV_AUTH: "1",
     }),
-    "ADMIN_DATABASE_URL_INVALID",
+    "ADMIN_DATABASE_URL_HOSTNAME_MISSING",
   );
 });
