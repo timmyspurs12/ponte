@@ -42,8 +42,8 @@ function expectFallback(
   assert.equal(result.profile, expectedProfile);
 }
 
-test("missing and empty explicit URLs remain unconfigured without a fallback", () => {
-  for (const explicit of [undefined, ""]) {
+test("missing, empty and whitespace-only explicit URLs remain unconfigured without a fallback", () => {
+  for (const explicit of [undefined, "", " \t\n "]) {
     assert.equal(
       failure({ PONTE_ADMIN_DATABASE_URL: explicit }),
       "ADMIN_DATABASE_URL_UNCONFIGURED",
@@ -51,8 +51,8 @@ test("missing and empty explicit URLs remain unconfigured without a fallback", (
   }
 });
 
-test("missing and empty explicit URLs cannot use a remote runtime credential", () => {
-  for (const explicit of [undefined, ""]) {
+test("missing, empty and whitespace-only explicit URLs cannot use a remote runtime credential", () => {
+  for (const explicit of [undefined, "", " \t\n "]) {
     assert.equal(
       failure({
         PONTE_ADMIN_DATABASE_URL: explicit,
@@ -107,15 +107,27 @@ test("missing and empty explicit URLs preserve local development and CI fallback
   );
 });
 
-test("whitespace-only explicit URL is distinct and cannot fall back", () => {
-  assert.equal(
-    failure({
+test("whitespace-only explicit URL retains local development and CI fallback semantics", () => {
+  expectFallback(
+    {
       PONTE_ADMIN_DATABASE_URL: " \t\n ",
       DATABASE_URL: LOCAL_DEV_URL,
       NODE_ENV: "development",
       PONTE_DEV_AUTH: "1",
-    }),
-    "ADMIN_DATABASE_URL_WHITESPACE",
+    },
+    LOCAL_DEV_URL,
+    "local-dev",
+  );
+  expectFallback(
+    {
+      PONTE_ADMIN_DATABASE_URL: " \t\n ",
+      DATABASE_URL: CI_URL,
+      GITHUB_ACTIONS: "true",
+      PONTE_TEST_DATABASE: "1",
+      NODE_ENV: "test",
+    },
+    CI_URL,
+    "ci-test",
   );
 });
 

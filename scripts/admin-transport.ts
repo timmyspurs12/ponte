@@ -27,12 +27,13 @@
  * Credential selection:
  *
  * - `PONTE_ADMIN_DATABASE_URL` is the explicit administrative connection
- *   variable. A non-empty value without surrounding whitespace is used
- *   directly. Leading or trailing whitespace fails closed with a distinct
- *   error instead of falling back.
- * - When `PONTE_ADMIN_DATABASE_URL` is missing or empty, the helper falls back
- *   to `DATABASE_URL` **only** for recognised local dev or CI test profiles.
- *   A remote `DATABASE_URL` never falls back — it fails closed.
+ *   variable. Missing, empty, and whitespace-only values retain their unset
+ *   semantics. A non-empty URL without surrounding whitespace is used directly;
+ *   leading or trailing whitespace around a non-empty URL fails closed with a
+ *   distinct error instead of falling back.
+ * - When `PONTE_ADMIN_DATABASE_URL` is missing, empty, or whitespace-only, the
+ *   helper falls back to `DATABASE_URL` **only** for recognised local dev or CI
+ *   test profiles. A remote `DATABASE_URL` never falls back — it fails closed.
  *
  * Deliberately *not* marked `server-only`: this module is imported by CLI
  * scripts that run under plain Node in GitHub Actions.
@@ -247,10 +248,11 @@ export function checkRuntimeAdminMatch(
  *
  * Priority:
  * 1. `PONTE_ADMIN_DATABASE_URL` — the explicit administrative variable. A
- *    non-empty value with leading or trailing whitespace is rejected and
- *    never falls through to `DATABASE_URL`.
- * 2. `DATABASE_URL` — only when the explicit variable is missing or empty,
- *    and only for recognised local dev or CI test profiles.
+ *    non-empty URL with leading or trailing whitespace is rejected and never
+ *    falls through to `DATABASE_URL`. Missing, empty, and whitespace-only
+ *    values retain their unset semantics.
+ * 2. `DATABASE_URL` — only when the explicit variable is missing, empty, or
+ *    whitespace-only, and only for recognised local dev or CI test profiles.
  * 3. Fail closed for remote endpoints when no explicit administrative URL is
  *    available.
  *
@@ -261,7 +263,7 @@ export function resolveAdminConnectionString(
   environment: Record<string, string | undefined>,
 ): { ok: true; connectionString: string } | { ok: false; failure: AdminTransportFailure } {
   const explicit = environment[ADMIN_DATABASE_URL_VARIABLE];
-  if (explicit) {
+  if (explicit !== undefined && explicit.trim().length > 0) {
     if (explicit.trim() !== explicit) {
       return { ok: false, failure: "ADMIN_DATABASE_URL_WHITESPACE" };
     }
