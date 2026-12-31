@@ -296,8 +296,8 @@ test("the administrative transport refuses weak TLS and local hosts (neon-pooler
   const cases: Array<[string | undefined, string]> = [
     [undefined, "ADMIN_DATABASE_URL_UNCONFIGURED"],
     [" ", "ADMIN_DATABASE_URL_UNCONFIGURED"],
-    ["nope", "ADMIN_DATABASE_URL_INVALID"],
-    ["mysql://u:p@example.com/db", "ADMIN_DATABASE_URL_INVALID"],
+    ["nope", "ADMIN_DATABASE_URL_PARSE_FAILED"],
+    ["mysql://u:p@example.com/db", "ADMIN_DATABASE_URL_SCHEME_INVALID"],
     ["postgresql://u:p@localhost:5432/ponte", "ADMIN_DATABASE_URL_LOCAL_HOST"],
     ["postgresql://u:p@127.0.0.1:5432/ponte", "ADMIN_DATABASE_URL_LOCAL_HOST"],
     [
@@ -310,7 +310,7 @@ test("the administrative transport refuses weak TLS and local hosts (neon-pooler
       url(DIRECT, "?statement_timeout=1"),
       "ADMIN_DATABASE_URL_UNSUPPORTED_PARAMETER",
     ],
-    [`postgresql://ponte_app@${DIRECT}/ponte`, "ADMIN_DATABASE_URL_INVALID"],
+    [`postgresql://ponte_app@${DIRECT}/ponte`, "ADMIN_DATABASE_URL_PASSWORD_MISSING"],
   ];
   for (const [connectionString, expected] of cases) {
     const result = adminDatabaseTransport(connectionString, "neon-pooler");
@@ -525,7 +525,11 @@ test("the provider selector fails closed on invalid values", () => {
 // ---------------------------------------------------------------------------
 
 test("the administrative transport accepts Aiven direct in aiven-direct mode", () => {
-  const result = adminDatabaseTransport(aivenUrl(), "aiven-direct", "ca-content");
+  const result = adminDatabaseTransport(
+    aivenUrl("?sslmode=verify-full"),
+    "aiven-direct",
+    "ca-content",
+  );
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.transport.max, 1);
