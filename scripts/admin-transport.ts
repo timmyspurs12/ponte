@@ -27,10 +27,13 @@
  * Credential selection:
  *
  * - `PONTE_ADMIN_DATABASE_URL` is the explicit administrative connection
- *   variable. When set, it is used directly.
- * - When `PONTE_ADMIN_DATABASE_URL` is not set, the helper falls back to
- *   `DATABASE_URL` **only** for recognised local dev or CI test profiles.
- *   A remote `DATABASE_URL` never falls back — it fails closed.
+ *   variable. Missing, empty, and whitespace-only values retain their unset
+ *   semantics. A non-empty URL without surrounding whitespace is used directly;
+ *   leading or trailing whitespace around a non-empty URL fails closed with a
+ *   distinct error instead of falling back.
+ * - When `PONTE_ADMIN_DATABASE_URL` is missing, empty, or whitespace-only, the
+ *   helper falls back to `DATABASE_URL` **only** for recognised local dev or CI
+ *   test profiles. A remote `DATABASE_URL` never falls back — it fails closed.
  *
  * Deliberately *not* marked `server-only`: this module is imported by CLI
  * scripts that run under plain Node in GitHub Actions.
@@ -75,6 +78,7 @@ export type AdminTransportProfile =
 
 export type AdminTransportFailure =
   | "ADMIN_DATABASE_URL_UNCONFIGURED"
+  | "ADMIN_DATABASE_URL_WHITESPACE"
   | "ADMIN_DATABASE_URL_INVALID"
   | "ADMIN_DATABASE_URL_CA_LOAD_FAILED"
   | "ADMIN_DATABASE_URL_ENDPOINT_MISMATCH"
@@ -243,19 +247,26 @@ export function checkRuntimeAdminMatch(
  * Resolves the administrative connection string.
  *
  * Priority:
- * 1. `PONTE_ADMIN_DATABASE_URL` — the explicit administrative variable.
- * 2. `DATABASE_URL` — only for recognised local dev or CI test profiles.
- * 3. Fail closed for remote endpoints when `PONTE_ADMIN_DATABASE_URL` is
- *    unset.
+ * 1. `PONTE_ADMIN_DATABASE_URL` — the explicit administrative variable. A
+ *    non-empty URL with leading or trailing whitespace is rejected and never
+ *    falls through to `DATABASE_URL`. Missing, empty, and whitespace-only
+ *    values retain their unset semantics.
+ * 2. `DATABASE_URL` — only when the explicit variable is missing, empty, or
+ *    whitespace-only, and only for recognised local dev or CI test profiles.
+ * 3. Fail closed for remote endpoints when no explicit administrative URL is
+ *    available.
  *
  * Returns the connection string or a failure. Never falls back to
- * `DATABASE_URL` for a remote endpoint.
+ * `DATABASE_URL` for a remote endpoint or a padded explicit URL.
  */
 export function resolveAdminConnectionString(
   environment: Record<string, string | undefined>,
 ): { ok: true; connectionString: string } | { ok: false; failure: AdminTransportFailure } {
   const explicit = environment[ADMIN_DATABASE_URL_VARIABLE];
-  if (explicit && explicit.trim() === explicit && explicit.length > 0) {
+  if (explicit !== undefined && explicit.trim().length > 0) {
+    if (explicit.trim() !== explicit) {
+      return { ok: false, failure: "ADMIN_DATABASE_URL_WHITESPACE" };
+    }
     return { ok: true, connectionString: explicit };
   }
 
@@ -417,6 +428,8 @@ export const adminTransportFailureText: Record<AdminTransportFailure, string> = 
   ...adminDatabaseFailureText,
   ADMIN_DATABASE_URL_UNCONFIGURED:
     "The administrative database URL is not set. Set PONTE_ADMIN_DATABASE_URL, or use a recognised local development or CI test endpoint.",
+  ADMIN_DATABASE_URL_WHITESPACE:
+    "The administrative database URL has leading or trailing whitespace. Set PONTE_ADMIN_DATABASE_URL without surrounding whitespace.",
   ADMIN_DATABASE_URL_ENDPOINT_MISMATCH:
     "In aiven-direct mode, a runtime endpoint (DATABASE_URL) must be provided, and the administrative URL must match it on hostname, port, and database name, with a distinct administrative username.",
 };
