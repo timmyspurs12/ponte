@@ -1052,6 +1052,10 @@ export function createRoleStatement(
     sql: `
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN
+    -- Aiven may enable an additional INHERIT/SET self-grant. Disable it
+    -- only for the current transaction; PostgreSQL's automatic ADMIN-only
+    -- membership is preserved.
+    PERFORM set_config('createrole_self_grant', '', true);
     CREATE ROLE ${role} ${attributes};
   END IF;
 END $$;`,
