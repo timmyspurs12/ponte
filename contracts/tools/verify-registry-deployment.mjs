@@ -596,14 +596,14 @@ async function getBlock(rpcCall, tag) {
   return { number, hash };
 }
 
-async function readBoolean(rpcCall, address, blockTag) {
+async function readBoolean(rpcCall, registryAddress, account, blockTag) {
   return decodeAbiBoolean(
     await rpcCall(
       "eth_call",
       [
         {
-          to: address,
-          data: encodeAddressArgument(address),
+          to: registryAddress,
+          data: encodeAddressArgument(account),
         },
         blockTag,
       ],
@@ -642,7 +642,7 @@ async function verifyPinnedState(rpcCall, manifest, replayed, blockTag) {
   const attestors = [];
   for (const account of [...roleAccounts].filter((value) => value !== ZERO_ADDRESS).sort()) {
     const expected = replayed.attestors.get(account) === true;
-    const actual = await readBoolean(rpcCall, account, blockTag);
+    const actual = await readBoolean(rpcCall, registry, account, blockTag);
     expect(actual === expected, "STATE_ATTESTOR_HISTORY_MISMATCH");
     if (actual) attestors.push(account);
   }
