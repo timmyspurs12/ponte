@@ -954,7 +954,7 @@ export async function verifyRegistryDeployment(
     result.status = "checks_passed";
     return result;
   } catch (error) {
-    return setFailed(result, error, "VERIFICATION_FAILED");
+    return setFailed(result, error, "RPC_REQUEST_FAILED");
   }
 }
 
