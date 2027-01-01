@@ -496,7 +496,7 @@ test("verification rejects a missing or invalid canonical block hash", async () 
     const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
     assert.equal(result.status, "failed");
     assert.equal(result.errorCode, "BLOCK_METADATA_INVALID");
-    assert.equal(result.checks.deploymentReceipt.canonicalBlockHash.ok, null);
+    assert.equal(result.checks.deploymentReceipt, undefined);
   }
 });
 
