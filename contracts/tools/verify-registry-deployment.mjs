@@ -329,10 +329,15 @@ async function fetchCompleteHistory(
 
   allLogs.sort(compareLogs);
   const seen = new Set();
+  const seenBlockIndices = new Set();
   for (const log of allLogs) {
     const identity = logIdentity(log);
-    if (seen.has(identity)) verifyFail("HISTORY_DUPLICATE_LOG");
+    const blockIndex = log.blockHash + ":" + log.logIndex;
+    if (seen.has(identity) || seenBlockIndices.has(blockIndex)) {
+      verifyFail("HISTORY_DUPLICATE_LOG");
+    }
     seen.add(identity);
+    seenBlockIndices.add(blockIndex);
   }
   return allLogs;
 }
@@ -343,6 +348,10 @@ function replayRegistryHistory(logs, manifest) {
     pendingAdmin: ZERO_ADDRESS,
     attestors: new Map(),
     evidenceHeads: new Map(),
+    roleAccounts: new Set([
+      manifest.roles.administrator,
+      manifest.roles.initialAttestor,
+    ]),
     counts: {
       AdminTransferred: 0,
       AdminTransferProposed: 0,
@@ -369,6 +378,8 @@ function replayRegistryHistory(logs, manifest) {
         log.topics[2],
         "HISTORY_ADMIN_TRANSFERRED_EVENT_INVALID",
       );
+      state.roleAccounts.add(previousAdmin);
+      state.roleAccounts.add(nextAdmin);
       expect(nextAdmin !== ZERO_ADDRESS, "HISTORY_ADMIN_TRANSFERRED_ZERO_ADMIN");
       if (state.admin === null) {
         expect(
@@ -402,6 +413,7 @@ function replayRegistryHistory(logs, manifest) {
         log.topics[1],
         "HISTORY_ATTESTOR_SET_EVENT_INVALID",
       );
+      state.roleAccounts.add(account);
       const allowedValue = decodeWordUint(
         log.data,
         8,
@@ -437,6 +449,8 @@ function replayRegistryHistory(logs, manifest) {
         log.topics[2],
         "HISTORY_ADMIN_PROPOSAL_EVENT_INVALID",
       );
+      state.roleAccounts.add(currentAdmin);
+      state.roleAccounts.add(candidate);
       expect(
         currentAdmin === state.admin &&
           candidate !== ZERO_ADDRESS &&
@@ -457,6 +471,7 @@ function replayRegistryHistory(logs, manifest) {
         log.topics[3],
         "HISTORY_EVIDENCE_EVENT_INVALID",
       );
+      state.roleAccounts.add(attestor);
       expect(
         evidenceId !== ZERO_BYTES32 && payloadHash !== ZERO_BYTES32,
         "HISTORY_EVIDENCE_ZERO_COMMITMENT",
@@ -616,11 +631,10 @@ async function verifyPinnedState(rpcCall, manifest, replayed, blockTag) {
   );
 
   const roleAccounts = new Set([
+    ...replayed.roleAccounts,
     ...replayed.attestors.keys(),
     actualAdmin,
     actualPendingAdmin,
-    manifest.roles.administrator,
-    manifest.roles.initialAttestor,
   ]);
   const attestors = [];
   for (const account of [...roleAccounts].filter((value) => value !== ZERO_ADDRESS).sort()) {
@@ -696,9 +710,11 @@ export async function verifyRegistryDeployment(
   const result = baseResult(manifest);
 
   try {
-    const creationBytecode = normalizeRpcHex(
-      options.creationBytecode,
+    expect(
+      typeof options.creationBytecode === "string",
+      "CREATION_BYTECODE_MISSING",
     );
+    const creationBytecode = normalizeRpcHex(options.creationBytecode);
     expect(creationBytecode !== "0x", "CREATION_BYTECODE_MISSING");
     const chunkSize = BigInt(options.logChunkSize ?? DEFAULT_LOG_CHUNK_SIZE);
 
@@ -855,7 +871,14 @@ export async function verifyRegistryDeployment(
     }
 
     const eventBlocks = new Map();
-    for (const log of logs) eventBlocks.set(log.blockNumber, log.blockHash);
+    for (const log of logs) {
+      const previousHash = eventBlocks.get(log.blockNumber);
+      expect(
+        previousHash === undefined || previousHash === log.blockHash,
+        "HISTORY_LOG_BLOCK_HASH_CONFLICT",
+      );
+      eventBlocks.set(log.blockNumber, log.blockHash);
+    }
     for (const [blockNumber, expectedHash] of eventBlocks.entries()) {
       const header =
         blockNumber === manifest.deployment.blockNumber
@@ -884,10 +907,15 @@ export async function verifyRegistryDeployment(
       "FINALIZED_BLOCK_CHANGED_DURING_VERIFICATION",
     );
 
-    result.checks.historyReplay = check(
-      historyFingerprint(logs),
-      historyFingerprint(logs),
-    );
+    result.checks.historyReplay = {
+      expected: "all Registry events replay to a valid state",
+      actual: {
+        totalLogs: logs.length,
+        counts: replayed.counts,
+        fingerprint: historyFingerprint(logs),
+      },
+      ok: true,
+    };
     result.checks.currentState = {
       administrator: check(replayed.admin, pinnedState.admin),
       pendingAdministrator: check(replayed.pendingAdmin, pinnedState.pendingAdmin),
@@ -1100,7 +1128,11 @@ async function main() {
         );
         const comparison = compareRegistryVerificationResults(primary, secondary);
         result.scope.endpointCount = 2;
-        result.scope.endpointComparison = comparison;
+        result.scope.endpointComparison = {
+          ...comparison,
+          secondaryStatus: secondary.status,
+          secondaryErrorCode: secondary.errorCode,
+        };
         if (!comparison.matched) {
           result.status = "failed";
           result.errorCode = comparison.reason;
