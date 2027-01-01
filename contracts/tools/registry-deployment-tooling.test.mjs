@@ -804,3 +804,27 @@ test("verification refuses to call two endpoints with different pinned snapshots
   assert.equal(compared.matched, false);
   assert.equal(compared.reason, "RPC_ENDPOINT_DISAGREEMENT");
 });
+
+
+test("verification rejects a zero deployment block hash", async () => {
+  const { rpc } = successfulRpc({
+    receiptBlockHash: "0x" + "0".repeat(64),
+    canonicalBlockHash: "0x" + "0".repeat(64),
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_BLOCK_HASH_INVALID");
+});
+
+test("verification refreshes the finalized head after history replay", async () => {
+  const { rpc, calls } = successfulRpc();
+  await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(
+    calls.filter(
+      (call) =>
+        call.method === "eth_getBlockByNumber" &&
+        call.params[0] === "finalized",
+    ).length,
+    2,
+  );
+});
