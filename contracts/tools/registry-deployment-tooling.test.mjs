@@ -17,18 +17,24 @@ import {
 } from "./registry-deployment-manifest.mjs";
 import {
   createFetchRpcClient,
+  REGISTRY_EVENT_TOPICS,
   REGISTRY_INTERFACE_SELECTORS,
   RegistryRpcError,
+  compareRegistryVerificationResults,
   verifyRegistryDeployment,
 } from "./verify-registry-deployment.mjs";
 
 const ADMINISTRATOR = "0x1111111111111111111111111111111111111111";
 const INITIAL_ATTESTOR = "0x2222222222222222222222222222222222222222";
 const REGISTRY_ADDRESS = "0x3333333333333333333333333333333333333333";
-const TRANSACTION_HASH = `0x${"4".repeat(64)}`;
-const DEPLOYMENT_BLOCK_HASH = `0x${"6".repeat(64)}`;
-const ABI_HASH = `0x${"5".repeat(64)}`;
+const TRANSACTION_HASH = "0x" + "4".repeat(64);
+const DEPLOYMENT_BLOCK_HASH = "0x" + "6".repeat(64);
+const FINALIZED_BLOCK_HASH = "0x" + "7".repeat(64);
+const ABI_HASH = "0x" + "5".repeat(64);
 const DEMO_RUNTIME_BYTECODE = "0x6001600055";
+const CREATION_BYTECODE = "0x60006000";
+const FINALIZED_BLOCK_NUMBER = "13000";
+const VERIFY_OPTIONS = { creationBytecode: CREATION_BYTECODE };
 
 function fixtureManifest(
   runtimeBytecodeHash = keccak256Hex(
@@ -74,18 +80,61 @@ function fixtureManifest(
 }
 
 function abiAddress(address) {
-  return `0x${"0".repeat(24)}${address.slice(2)}`;
+  return "0x" + "0".repeat(24) + address.slice(2).toLowerCase();
 }
 
 function abiBoolean(value) {
-  return `0x${"0".repeat(63)}${value ? "1" : "0"}`;
+  return "0x" + "0".repeat(63) + (value ? "1" : "0");
+}
+
+function topicAddress(address) {
+  return abiAddress(address);
+}
+
+function makeConstructorLogs(overrides = {}) {
+  const adminLog = {
+    address: REGISTRY_ADDRESS,
+    topics: [
+      REGISTRY_EVENT_TOPICS.adminTransferred,
+      topicAddress("0x" + "0".repeat(40)),
+      topicAddress(ADMINISTRATOR),
+    ],
+    data: "0x",
+    blockNumber: "0x3039",
+    transactionIndex: "0x0",
+    logIndex: "0x0",
+    blockHash: DEPLOYMENT_BLOCK_HASH,
+    transactionHash: TRANSACTION_HASH,
+  };
+  const attestorLog = {
+    address: REGISTRY_ADDRESS,
+    topics: [
+      REGISTRY_EVENT_TOPICS.attestorSet,
+      topicAddress(INITIAL_ATTESTOR),
+    ],
+    data: abiBoolean(true),
+    blockNumber: "0x3039",
+    transactionIndex: "0x0",
+    logIndex: "0x1",
+    blockHash: DEPLOYMENT_BLOCK_HASH,
+    transactionHash: TRANSACTION_HASH,
+  };
+  return overrides.constructorLogs ?? [adminLog, attestorLog];
 }
 
 function successfulRpc(overrides = {}) {
   const calls = [];
+  const constructorLogs = makeConstructorLogs(overrides);
+  const historyLogs = overrides.historyLogs ?? constructorLogs;
+  const expectedInput =
+    CREATION_BYTECODE +
+    abiAddress(ADMINISTRATOR).slice(2) +
+    abiAddress(INITIAL_ATTESTOR).slice(2);
+
   const rpc = async (method, params) => {
     calls.push({ method, params });
     if (method === "eth_chainId") return overrides.chainId ?? "0x66eee";
+
     if (method === "eth_getTransactionReceipt") {
       if (Object.hasOwn(overrides, "receipt")) return overrides.receipt;
       return {
@@ -96,42 +145,87 @@ function successfulRpc(overrides = {}) {
         blockHash: Object.hasOwn(overrides, "receiptBlockHash")
           ? overrides.receiptBlockHash
           : DEPLOYMENT_BLOCK_HASH,
+        logs: overrides.receiptLogs ?? constructorLogs,
       };
     }
-    if (method === "eth_getBlockByNumber") {
-      if (Object.hasOwn(overrides, "canonicalBlock")) {
-        return overrides.canonicalBlock;
-      }
+
+    if (method === "eth_getTransactionByHash") {
+      if (Object.hasOwn(overrides, "transaction")) return overrides.transaction;
       return {
-        number: overrides.canonicalBlockNumber ?? "0x3039",
-        hash: Object.hasOwn(overrides, "canonicalBlockHash")
-          ? overrides.canonicalBlockHash
-          : DEPLOYMENT_BLOCK_HASH,
+        hash: overrides.transactionHash ?? TRANSACTION_HASH,
+        from: "0x" + "8".repeat(40),
+        to: Object.hasOwn(overrides, "transactionTo")
+          ? overrides.transactionTo
+          : null,
+        input: overrides.transactionInput ?? expectedInput,
+        blockNumber: overrides.transactionBlockNumber ?? "0x3039",
+        blockHash: overrides.transactionBlockHash ?? DEPLOYMENT_BLOCK_HASH,
       };
     }
-    if (method === "eth_getCode")
+
+    if (method === "eth_getBlockByNumber") {
+      const tag = params[0];
+      if (tag === "finalized") {
+        return overrides.finalizedBlock ?? {
+          number: "0x32c8",
+          hash: FINALIZED_BLOCK_HASH,
+        };
+      }
+      if (tag === "0x3039") {
+        if (Object.hasOwn(overrides, "canonicalBlock")) {
+          return overrides.canonicalBlock;
+        }
+        return {
+          number: overrides.canonicalBlockNumber ?? "0x3039",
+          hash: Object.hasOwn(overrides, "canonicalBlockHash")
+            ? overrides.canonicalBlockHash
+            : DEPLOYMENT_BLOCK_HASH,
+        };
+      }
+      if (tag === "0x32c8") {
+        return {
+          number: "0x32c8",
+          hash: overrides.pinnedBlockHash ?? FINALIZED_BLOCK_HASH,
+        };
+      }
+      throw new Error("unexpected test block tag: " + tag);
+    }
+
+    if (method === "eth_getCode") {
       return overrides.code ?? DEMO_RUNTIME_BYTECODE;
+    }
+
+    if (method === "eth_getLogs") {
+      return historyLogs;
+    }
+
     if (method === "eth_call") {
       const data = params[0].data;
       if (data === REGISTRY_INTERFACE_SELECTORS.admin) {
         return overrides.administrator ?? abiAddress(ADMINISTRATOR);
       }
+      if (data === REGISTRY_INTERFACE_SELECTORS.pendingAdmin) {
+        return overrides.pendingAdmin ?? abiAddress("0x" + "0".repeat(40));
+      }
       if (data.startsWith(REGISTRY_INTERFACE_SELECTORS.isAttestor)) {
-        const account = `0x${data.slice(-40)}`;
+        const account = "0x" + data.slice(-40);
         if (account === ADMINISTRATOR) {
           return overrides.administratorAttestor ?? abiBoolean(false);
         }
         if (account === INITIAL_ATTESTOR) {
           return overrides.attestor ?? abiBoolean(true);
         }
-        throw new Error("unexpected test attestor address");
+        if (account === overrides.extraAttestorAddress) {
+          return abiBoolean(overrides.extraAttestorValue ?? false);
+        }
+        return abiBoolean(false);
       }
       if (data.startsWith(REGISTRY_INTERFACE_SELECTORS.evidenceHead)) {
-        return overrides.evidenceHead ?? `0x${"0".repeat(128)}`;
+        return overrides.evidenceHead ?? "0x" + "0".repeat(128);
       }
       throw new Error("unexpected test calldata");
     }
-    throw new Error("unexpected test method");
+    throw new Error("unexpected test method: " + method);
   };
   return { rpc, calls };
 }
@@ -281,36 +375,42 @@ test("manifest rejects noncanonical source verification metadata", () => {
 
 test("verification reports a fixed successful result from controlled RPC responses", async () => {
   const { rpc, calls } = successfulRpc();
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
-  assert.equal(result.status, "verified");
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "checks_passed");
   assert.equal(result.errorCode, null);
   assert.equal(result.checks.chainId.ok, true);
   assert.equal(result.checks.deploymentReceipt.ok, true);
-  assert.equal(result.checks.runtimeBytecode.ok, true);
-  assert.equal(result.checks.administrator.ok, true);
-  assert.equal(result.checks.administrator.attestorStatus.ok, true);
-  assert.equal(result.checks.initialAttestor.ok, true);
-  assert.equal(result.checks.interface.ok, true);
-  assert.deepEqual(
-    calls.map((call) => call.method),
-    [
-      "eth_chainId",
-      "eth_getTransactionReceipt",
-      "eth_getBlockByNumber",
-      "eth_getCode",
-      "eth_call",
-      "eth_call",
-      "eth_call",
-      "eth_call",
-    ],
+  assert.equal(result.checks.runtimeBytecode.deploymentBlock.ok, true);
+  assert.equal(result.checks.runtimeBytecode.finalizedBlock.ok, true);
+  assert.equal(result.checks.currentState.administrator.ok, true);
+  assert.equal(result.checks.currentState.pendingAdministrator.ok, true);
+  assert.equal(result.checks.constructorEvents.ok, true);
+  assert.equal(result.checks.historyReplay.ok, true);
+  assert.equal(result.snapshot.history.totalLogs, 2);
+  assert.equal(result.snapshot.currentState.pendingAdmin, "0x" + "0".repeat(40));
+  assert.equal(result.scope.finalizedBlock.number, FINALIZED_BLOCK_NUMBER);
+  assert.ok(result.scope.notChecked.includes("second_rpc_endpoint_corroboration"));
+  const methods = calls.map((call) => call.method);
+  assert.ok(methods.includes("eth_getTransactionByHash"));
+  assert.ok(methods.includes("eth_getLogs"));
+  assert.ok(methods.includes("eth_chainId"));
+  assert.equal(
+    calls.filter((call) =>
+      call.method === "eth_getCode" ||
+      call.method === "eth_call"
+    ).some((call) => call.params.at(-1) === "latest"),
+    false,
   );
   assert.deepEqual(calls[1].params, [TRANSACTION_HASH]);
-  assert.deepEqual(calls[2].params, ["0x3039", false]);
+  assert.ok(calls.some((call) =>
+    call.method === "eth_getBlockByNumber" &&
+    call.params[0] === "finalized"
+  ));
 });
 
 test("verification stops before bytecode access on the wrong chain", async () => {
   const { rpc, calls } = successfulRpc({ chainId: "0x1" });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "CHAIN_ID_MISMATCH");
   assert.equal(result.checks.chainId.ok, false);
@@ -324,7 +424,7 @@ test("verification stops before bytecode access on the wrong chain", async () =>
 
 test("verification rejects a missing deployment receipt before block or code access", async () => {
   const { rpc, calls } = successfulRpc({ receipt: null });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_MISSING");
   assert.equal(result.checks.deploymentReceipt.transactionHash.ok, null);
@@ -336,7 +436,7 @@ test("verification rejects a missing deployment receipt before block or code acc
 
 test("verification rejects a failed deployment receipt", async () => {
   const { rpc, calls } = successfulRpc({ receiptStatus: "0x0" });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_FAILED");
   assert.equal(result.checks.deploymentReceipt.status.actual, "0x0");
@@ -351,7 +451,7 @@ test("verification rejects a receipt for a different transaction", async () => {
   const { rpc } = successfulRpc({
     receiptTransactionHash: `0x${"7".repeat(64)}`,
   });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(
     result.errorCode,
@@ -364,7 +464,7 @@ test("verification rejects a receipt with another contract address", async () =>
   const { rpc } = successfulRpc({
     receiptContractAddress: "0x4444444444444444444444444444444444444444",
   });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(
     result.errorCode,
@@ -375,7 +475,7 @@ test("verification rejects a receipt with another contract address", async () =>
 
 test("verification rejects a receipt from another deployment block", async () => {
   const { rpc } = successfulRpc({ receiptBlockNumber: "0x303a" });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_BLOCK_NUMBER_MISMATCH");
   assert.equal(result.checks.deploymentReceipt.blockNumber.actual, "12346");
@@ -385,7 +485,7 @@ test("verification rejects a receipt from another deployment block", async () =>
 test("verification rejects a missing or invalid receipt block hash", async () => {
   for (const receiptBlockHash of [null, "0x"]) {
     const { rpc } = successfulRpc({ receiptBlockHash });
-    const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+    const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
     assert.equal(result.status, "failed");
     assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_BLOCK_HASH_INVALID");
     assert.equal(result.checks.deploymentReceipt.blockHash.ok, null);
@@ -395,7 +495,7 @@ test("verification rejects a missing or invalid receipt block hash", async () =>
 test("verification rejects a missing or invalid canonical block hash", async () => {
   for (const canonicalBlockHash of [null, "0x"]) {
     const { rpc } = successfulRpc({ canonicalBlockHash });
-    const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+    const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
     assert.equal(result.status, "failed");
     assert.equal(result.errorCode, "DEPLOYMENT_CANONICAL_BLOCK_HASH_INVALID");
     assert.equal(result.checks.deploymentReceipt.canonicalBlockHash.ok, null);
@@ -406,7 +506,7 @@ test("verification rejects a canonical block hash mismatch", async () => {
   const { rpc } = successfulRpc({
     canonicalBlockHash: `0x${"8".repeat(64)}`,
   });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "DEPLOYMENT_CANONICAL_BLOCK_HASH_MISMATCH");
   assert.equal(result.checks.deploymentReceipt.canonicalBlockHash.ok, false);
@@ -414,47 +514,35 @@ test("verification rejects a canonical block hash mismatch", async () => {
 
 test("verification rejects a runtime bytecode hash mismatch before role calls", async () => {
   const { rpc, calls } = successfulRpc({ code: "0x6002600055" });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
-  assert.equal(result.errorCode, "RUNTIME_BYTECODE_HASH_MISMATCH");
+  assert.equal(result.errorCode, "DEPLOYMENT_BLOCK_RUNTIME_HASH_MISMATCH");
   assert.equal(result.checks.deploymentReceipt.ok, true);
-  assert.equal(result.checks.runtimeBytecode.ok, false);
-  assert.equal(result.checks.administrator.ok, null);
-  assert.deepEqual(
-    calls.map((call) => call.method),
-    [
-      "eth_chainId",
-      "eth_getTransactionReceipt",
-      "eth_getBlockByNumber",
-      "eth_getCode",
-    ],
-  );
+  assert.equal(result.checks.runtimeBytecode, undefined);
+  assert.ok(calls.some((call) => call.method === "eth_getTransactionByHash"));
+  assert.equal(calls.filter((call) => call.method === "eth_getCode").length, 1);
 });
 
 test("verification reports role mismatch while retaining interface inspection", async () => {
   const { rpc } = successfulRpc({
     administrator: abiAddress(INITIAL_ATTESTOR),
   });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
-  assert.equal(result.checks.administrator.ok, false);
-  assert.equal(result.checks.initialAttestor.ok, true);
-  assert.equal(result.checks.interface.ok, true);
+  assert.equal(result.errorCode, "STATE_ADMIN_HISTORY_MISMATCH");
 });
 
 test("verification rejects an administrator that is also an attestor", async () => {
   const { rpc } = successfulRpc({ administratorAttestor: abiBoolean(true) });
-  const result = await verifyRegistryDeployment(fixtureManifest(), rpc);
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
-  assert.equal(result.checks.administrator.ok, true);
-  assert.equal(result.checks.administrator.attestorStatus.ok, false);
-  assert.equal(result.checks.initialAttestor.ok, true);
+  assert.equal(result.errorCode, "STATE_ATTESTOR_HISTORY_MISMATCH");
 });
 
 test("verification returns a sanitized machine-readable RPC failure", async () => {
   const result = await verifyRegistryDeployment(fixtureManifest(), async () => {
     throw new Error("controlled transport details must not escape");
-  });
+  }, VERIFY_OPTIONS);
   assert.equal(result.status, "rpc_error");
   assert.equal(result.errorCode, "RPC_REQUEST_FAILED");
   assert.equal(result.checks.chainId.ok, null);
@@ -483,4 +571,102 @@ test("RPC client accepts HTTPS without making a network request at construction"
   const rpcCall = createFetchRpcClient("https://rpc.example/v1");
 
   assert.equal(typeof rpcCall, "function");
+});
+
+
+test("verification rejects deployment input that does not match rebuilt creation bytecode and constructor args", async () => {
+  const { rpc } = successfulRpc({ transactionInput: "0x60006000" });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "DEPLOYMENT_CONSTRUCTOR_INPUT_MISMATCH");
+});
+
+test("verification rejects a pending administrator not represented by replayed events", async () => {
+  const pending = "0x4444444444444444444444444444444444444444";
+  const { rpc } = successfulRpc({ pendingAdmin: abiAddress(pending) });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "STATE_PENDING_ADMIN_HISTORY_MISMATCH");
+});
+
+test("history replay detects a role granted in logs but absent from getter state", async () => {
+  const extra = "0x5555555555555555555555555555555555555555";
+  const grant = {
+    address: REGISTRY_ADDRESS,
+    topics: [
+      REGISTRY_EVENT_TOPICS.attestorSet,
+      topicAddress(extra),
+    ],
+    data: abiBoolean(true),
+    blockNumber: "0x3039",
+    transactionIndex: "0x1",
+    logIndex: "0x2",
+    blockHash: DEPLOYMENT_BLOCK_HASH,
+    transactionHash: "0x" + "9".repeat(64),
+  };
+  const { rpc } = successfulRpc({
+    historyLogs: [...makeConstructorLogs(), grant],
+    extraAttestorAddress: extra,
+    extraAttestorValue: false,
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "STATE_ATTESTOR_HISTORY_MISMATCH");
+});
+
+test("history replay rejects logs returned outside the requested block chunk", async () => {
+  const badLog = {
+    ...makeConstructorLogs()[0],
+    blockNumber: "0x3038",
+  };
+  const { rpc } = successfulRpc({ historyLogs: [badLog, makeConstructorLogs()[1]] });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, {
+    ...VERIFY_OPTIONS,
+    logChunkSize: 1000,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "HISTORY_LOG_OUT_OF_RANGE");
+});
+
+test("receipt constructor logs must contain exactly the two expected deployment events", async () => {
+  const { rpc } = successfulRpc({ receiptLogs: [makeConstructorLogs()[0]] });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "DEPLOYMENT_CONSTRUCTOR_LOG_COUNT_MISMATCH");
+});
+
+test("two endpoint comparison requires the same pinned block and identical snapshots", () => {
+  const left = {
+    status: "checks_passed",
+    scope: { finalizedBlock: { number: "13000", hash: FINALIZED_BLOCK_HASH } },
+    snapshot: {
+      deploymentTransaction: { hash: TRANSACTION_HASH },
+      runtimeBytecode: { finalizedBlockHash: "0xabc" },
+      currentState: { admin: ADMINISTRATOR },
+      history: { totalLogs: 2, fingerprint: "0xdef" },
+    },
+  };
+  const right = structuredClone(left);
+  assert.equal(compareRegistryVerificationResults(left, right).matched, true);
+
+  right.snapshot.history.totalLogs = 3;
+  assert.equal(
+    compareRegistryVerificationResults(left, right).reason,
+    "RPC_ENDPOINT_DISAGREEMENT",
+  );
+
+  const otherBlock = structuredClone(left);
+  otherBlock.scope.finalizedBlock.number = "13001";
+  assert.equal(
+    compareRegistryVerificationResults(left, otherBlock).reason,
+    "FINALIZED_BLOCK_DISAGREEMENT",
+  );
+});
+
+test("verification result never calls a one-endpoint success fully verified", async () => {
+  const { rpc } = successfulRpc();
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "checks_passed");
+  assert.ok(result.scope.notChecked.includes("second_rpc_endpoint_corroboration"));
+  assert.ok(result.scope.notChecked.includes("independent_human_review_and_sign_off"));
 });
