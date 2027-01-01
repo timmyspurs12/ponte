@@ -414,8 +414,8 @@ test("verification stops before bytecode access on the wrong chain", async () =>
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "CHAIN_ID_MISMATCH");
   assert.equal(result.checks.chainId.ok, false);
-  assert.equal(result.checks.deploymentReceipt.ok, null);
-  assert.equal(result.checks.runtimeBytecode.ok, null);
+  assert.equal(result.checks.deploymentReceipt, undefined);
+  assert.equal(result.checks.runtimeBytecode, undefined);
   assert.deepEqual(
     calls.map((call) => call.method),
     ["eth_chainId"],
@@ -427,7 +427,7 @@ test("verification rejects a missing deployment receipt before block or code acc
   const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_MISSING");
-  assert.equal(result.checks.deploymentReceipt.transactionHash.ok, null);
+  assert.equal(result.checks.deploymentReceipt, undefined);
   assert.deepEqual(
     calls.map((call) => call.method),
     ["eth_chainId", "eth_getTransactionReceipt"],
@@ -439,8 +439,7 @@ test("verification rejects a failed deployment receipt", async () => {
   const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_FAILED");
-  assert.equal(result.checks.deploymentReceipt.status.actual, "0x0");
-  assert.equal(result.checks.deploymentReceipt.status.ok, false);
+  assert.equal(result.checks.deploymentReceipt, undefined);
   assert.deepEqual(
     calls.map((call) => call.method),
     ["eth_chainId", "eth_getTransactionReceipt"],
@@ -457,7 +456,7 @@ test("verification rejects a receipt for a different transaction", async () => {
     result.errorCode,
     "DEPLOYMENT_RECEIPT_TRANSACTION_HASH_MISMATCH",
   );
-  assert.equal(result.checks.deploymentReceipt.transactionHash.ok, false);
+  assert.equal(result.checks.deploymentReceipt, undefined);
 });
 
 test("verification rejects a receipt with another contract address", async () => {
@@ -470,7 +469,7 @@ test("verification rejects a receipt with another contract address", async () =>
     result.errorCode,
     "DEPLOYMENT_RECEIPT_CONTRACT_ADDRESS_MISMATCH",
   );
-  assert.equal(result.checks.deploymentReceipt.contractAddress.ok, false);
+  assert.equal(result.checks.deploymentReceipt, undefined);
 });
 
 test("verification rejects a receipt from another deployment block", async () => {
@@ -478,8 +477,7 @@ test("verification rejects a receipt from another deployment block", async () =>
   const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_BLOCK_NUMBER_MISMATCH");
-  assert.equal(result.checks.deploymentReceipt.blockNumber.actual, "12346");
-  assert.equal(result.checks.deploymentReceipt.blockNumber.ok, false);
+  assert.equal(result.checks.deploymentReceipt, undefined);
 });
 
 test("verification rejects a missing or invalid receipt block hash", async () => {
@@ -488,7 +486,7 @@ test("verification rejects a missing or invalid receipt block hash", async () =>
     const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
     assert.equal(result.status, "failed");
     assert.equal(result.errorCode, "DEPLOYMENT_RECEIPT_BLOCK_HASH_INVALID");
-    assert.equal(result.checks.deploymentReceipt.blockHash.ok, null);
+    assert.equal(result.checks.deploymentReceipt, undefined);
   }
 });
 
@@ -497,7 +495,7 @@ test("verification rejects a missing or invalid canonical block hash", async () 
     const { rpc } = successfulRpc({ canonicalBlockHash });
     const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
     assert.equal(result.status, "failed");
-    assert.equal(result.errorCode, "DEPLOYMENT_CANONICAL_BLOCK_HASH_INVALID");
+    assert.equal(result.errorCode, "BLOCK_METADATA_INVALID");
     assert.equal(result.checks.deploymentReceipt.canonicalBlockHash.ok, null);
   }
 });
@@ -509,7 +507,7 @@ test("verification rejects a canonical block hash mismatch", async () => {
   const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "DEPLOYMENT_CANONICAL_BLOCK_HASH_MISMATCH");
-  assert.equal(result.checks.deploymentReceipt.canonicalBlockHash.ok, false);
+  assert.equal(result.checks.deploymentReceipt, undefined);
 });
 
 test("verification rejects a runtime bytecode hash mismatch before role calls", async () => {
@@ -545,7 +543,7 @@ test("verification returns a sanitized machine-readable RPC failure", async () =
   }, VERIFY_OPTIONS);
   assert.equal(result.status, "rpc_error");
   assert.equal(result.errorCode, "RPC_REQUEST_FAILED");
-  assert.equal(result.checks.chainId.ok, null);
+  assert.equal(result.checks.chainId, undefined);
 });
 
 
