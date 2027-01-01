@@ -192,7 +192,10 @@ function successfulRpc(overrides = {}) {
     }
 
     if (method === "eth_getCode") {
-      return overrides.code ?? DEMO_RUNTIME_BYTECODE;
+      if (params[1] === "0x3039") {
+        return overrides.codeAtDeployment ?? overrides.code ?? DEMO_RUNTIME_BYTECODE;
+      }
+      return overrides.codeAtFinalized ?? overrides.code ?? DEMO_RUNTIME_BYTECODE;
     }
 
     if (method === "eth_getLogs") {
@@ -667,4 +670,125 @@ test("verification result never calls a one-endpoint success fully verified", as
   assert.equal(result.status, "checks_passed");
   assert.ok(result.scope.notChecked.includes("second_rpc_endpoint_corroboration"));
   assert.ok(result.scope.notChecked.includes("independent_human_review_and_sign_off"));
+});
+
+
+test("history replay reconciles a valid evidence anchor with its public evidence head", async () => {
+  const evidenceId = "0x" + "9".repeat(64);
+  const payloadHash = "0x" + "a".repeat(64);
+  const zeroHash = "0x" + "0".repeat(64);
+  const word = (value) => BigInt(value).toString(16).padStart(64, "0");
+  const anchor = {
+    address: REGISTRY_ADDRESS,
+    topics: [
+      REGISTRY_EVENT_TOPICS.evidenceAnchored,
+      evidenceId,
+      payloadHash,
+      topicAddress(INITIAL_ATTESTOR),
+    ],
+    data: "0x" + word(1) + word(1) + zeroHash.slice(2),
+    blockNumber: "0x3039",
+    transactionIndex: "0x1",
+    logIndex: "0x2",
+    blockHash: DEPLOYMENT_BLOCK_HASH,
+    transactionHash: "0x" + "b".repeat(64),
+  };
+  const { rpc } = successfulRpc({
+    historyLogs: [...makeConstructorLogs(), anchor],
+    evidenceHead: "0x" + word(1) + payloadHash.slice(2),
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "checks_passed");
+  assert.equal(result.snapshot.history.totalLogs, 3);
+  assert.equal(result.snapshot.currentState.evidenceHeads.length, 1);
+  assert.equal(result.snapshot.currentState.evidenceHeads[0].evidenceId, evidenceId);
+  assert.equal(result.snapshot.currentState.evidenceHeads[0].payloadHash, payloadHash);
+});
+
+test("history replay rejects noncanonical boolean values in AttestorSet", async () => {
+  const malformed = {
+    ...makeConstructorLogs()[1],
+    data: "0x" + "0".repeat(63) + "2",
+  };
+  const { rpc } = successfulRpc({
+    historyLogs: [makeConstructorLogs()[0], malformed],
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "HISTORY_ATTESTOR_SET_EVENT_INVALID");
+});
+
+test("history replay rejects logs from a different emitter", async () => {
+  const wrongEmitter = {
+    ...makeConstructorLogs()[0],
+    address: "0x" + "d".repeat(40),
+  };
+  const { rpc } = successfulRpc({
+    historyLogs: [wrongEmitter, makeConstructorLogs()[1]],
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "HISTORY_LOG_WRONG_EMITTER");
+});
+
+test("verification rejects code that matches only at the finalized block but not deployment", async () => {
+  const { rpc } = successfulRpc({
+    codeAtDeployment: "0x6002600055",
+    codeAtFinalized: DEMO_RUNTIME_BYTECODE,
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "DEPLOYMENT_BLOCK_RUNTIME_HASH_MISMATCH");
+});
+
+test("verification rejects code that matches at deployment but changes by finalized block", async () => {
+  const { rpc } = successfulRpc({
+    codeAtDeployment: DEMO_RUNTIME_BYTECODE,
+    codeAtFinalized: "0x6002600055",
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "FINALIZED_RUNTIME_HASH_MISMATCH");
+});
+
+test("verification rejects a receipt whose block hash does not match its canonical block", async () => {
+  const { rpc } = successfulRpc({
+    receiptBlockHash: "0x" + "8".repeat(64),
+    canonicalBlockHash: DEPLOYMENT_BLOCK_HASH,
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "DEPLOYMENT_CANONICAL_BLOCK_HASH_MISMATCH");
+});
+
+test("verification rejects duplicate log indices within a block", async () => {
+  const constructorLogs = makeConstructorLogs();
+  const duplicate = {
+    ...constructorLogs[1],
+    transactionHash: "0x" + "c".repeat(64),
+  };
+  const { rpc } = successfulRpc({
+    historyLogs: [...constructorLogs, duplicate],
+  });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "HISTORY_DUPLICATE_LOG");
+});
+
+test("verification refuses to call two endpoints with different pinned snapshots equivalent", () => {
+  const left = {
+    status: "checks_passed",
+    scope: { finalizedBlock: { number: "13000", hash: FINALIZED_BLOCK_HASH } },
+    snapshot: {
+      deploymentTransaction: { hash: TRANSACTION_HASH },
+      runtimeBytecode: { finalizedBlockHash: "0xabc" },
+      currentState: { admin: ADMINISTRATOR },
+      history: { totalLogs: 2, fingerprint: "0xdef" },
+    },
+  };
+  const different = structuredClone(left);
+  different.snapshot.currentState.admin = INITIAL_ATTESTOR;
+  const compared = compareRegistryVerificationResults(left, different);
+  assert.equal(compared.matched, false);
+  assert.equal(compared.reason, "RPC_ENDPOINT_DISAGREEMENT");
 });
