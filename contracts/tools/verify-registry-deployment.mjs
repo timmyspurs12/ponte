@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -417,6 +416,10 @@ function replayRegistryHistory(logs, manifest) {
       const allowedValue = decodeWordUint(
         log.data,
         8,
+        "HISTORY_ATTESTOR_SET_EVENT_INVALID",
+      );
+      expect(
+        allowedValue === 0n || allowedValue === 1n,
         "HISTORY_ATTESTOR_SET_EVENT_INVALID",
       );
       expect(account !== ZERO_ADDRESS, "HISTORY_ATTESTOR_ZERO_ADDRESS");
