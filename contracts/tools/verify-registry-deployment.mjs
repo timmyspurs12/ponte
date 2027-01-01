@@ -102,14 +102,16 @@ function receiptBytes32(value) {
   if (typeof value !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(value)) {
     return null;
   }
-  return value.toLowerCase();
+  const normalized = value.toLowerCase();
+  return normalized === ZERO_BYTES32 ? null : normalized;
 }
 
 function receiptAddress(value) {
   if (typeof value !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(value)) {
     return null;
   }
-  return value.toLowerCase();
+  const normalized = value.toLowerCase();
+  return normalized === ZERO_ADDRESS ? null : normalized;
 }
 
 function receiptQuantity(value) {
@@ -901,6 +903,11 @@ export async function verifyRegistryDeployment(
       decimalQuantity(pinnedBlock.number),
     );
 
+    const finalizedHeadAgain = await getBlock(rpcCall, "finalized");
+    expect(
+      BigInt(finalizedHeadAgain.number) >= BigInt(pinnedBlock.number),
+      "FINALIZED_HEAD_REGRESSION_DURING_VERIFICATION",
+    );
     const pinnedBlockAgain = await getBlock(
       rpcCall,
       decimalQuantity(pinnedBlock.number),
