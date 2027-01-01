@@ -521,7 +521,7 @@ test("verification rejects a runtime bytecode hash mismatch before role calls", 
   assert.equal(result.checks.deploymentReceipt.ok, true);
   assert.equal(result.checks.runtimeBytecode, undefined);
   assert.ok(calls.some((call) => call.method === "eth_getTransactionByHash"));
-  assert.equal(calls.filter((call) => call.method === "eth_getCode").length, 1);
+  assert.equal(calls.filter((call) => call.method === "eth_getCode").length, 2);
 });
 
 test("verification reports role mismatch while retaining interface inspection", async () => {
@@ -707,11 +707,20 @@ test("history replay reconciles a valid evidence anchor with its public evidence
 
 test("history replay rejects noncanonical boolean values in AttestorSet", async () => {
   const malformed = {
-    ...makeConstructorLogs()[1],
+    address: REGISTRY_ADDRESS,
+    topics: [
+      REGISTRY_EVENT_TOPICS.attestorSet,
+      topicAddress("0x" + "6".repeat(40)),
+    ],
     data: "0x" + "0".repeat(63) + "2",
+    blockNumber: "0x3039",
+    transactionIndex: "0x1",
+    logIndex: "0x2",
+    blockHash: DEPLOYMENT_BLOCK_HASH,
+    transactionHash: "0x" + "e".repeat(64),
   };
   const { rpc } = successfulRpc({
-    historyLogs: [makeConstructorLogs()[0], malformed],
+    historyLogs: [...makeConstructorLogs(), malformed],
   });
   const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "failed");
