@@ -775,9 +775,15 @@ export async function verifyRegistryDeployment(
     expect(transactionBlockNumber === manifest.deployment.blockNumber, "DEPLOYMENT_TRANSACTION_BLOCK_NUMBER_MISMATCH");
     expect(transactionBlockHash === receiptBlockHash, "DEPLOYMENT_TRANSACTION_BLOCK_HASH_MISMATCH");
     expect(transactionInput === expectedInput, "DEPLOYMENT_CONSTRUCTOR_INPUT_MISMATCH");
+    const actualInputHash = keccak256Hex(
+      Buffer.from(transactionInput.slice(2), "hex"),
+    );
+    const expectedInputHash = keccak256Hex(
+      Buffer.from(expectedInput.slice(2), "hex"),
+    );
     result.checks.deploymentTransaction = check(
-      keccak256(transactionInput),
-      keccak256(expectedInput),
+      expectedInputHash,
+      actualInputHash,
     );
 
     const constructorLogs = decodeConstructorReceiptLogs(
@@ -942,7 +948,7 @@ export async function verifyRegistryDeployment(
       deploymentTransaction: {
         hash: transactionHash,
         from: receiptAddress(transaction.from),
-        inputHash: "0x" + keccak256(transactionInput),
+        inputHash: actualInputHash,
         blockNumber: transactionBlockNumber,
         blockHash: transactionBlockHash,
       },
