@@ -203,6 +203,9 @@ function successfulRpc(overrides = {}) {
     }
 
     if (method === "eth_call") {
+      if (params[0].to !== REGISTRY_ADDRESS) {
+        throw new Error("eth_call must target the Registry contract");
+      }
       const data = params[0].data;
       if (data === REGISTRY_INTERFACE_SELECTORS.admin) {
         return overrides.administrator ?? abiAddress(ADMINISTRATOR);
