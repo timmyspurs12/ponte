@@ -1065,6 +1065,96 @@ test("RPC client reports safe HTTP status and method diagnostics without reading
   }
 });
 
+test("RPC client retries HTTP 429 with bounded exponential backoff and honors Retry-After", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalTimeout = globalThis.setTimeout;
+  const delays = [];
+  let calls = 0;
+  globalThis.setTimeout = (callback, ms) => {
+    delays.push(ms);
+    queueMicrotask(callback);
+    return 0;
+  };
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: (name) => name === "retry-after" ? "2" : null },
+        json: async () => {
+          throw new Error("429 response body must not be read");
+        },
+      };
+    }
+    if (calls === 2) {
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: (name) => name === "retry-after" ? null : null },
+        json: async () => {
+          throw new Error("429 response body must not be read");
+        },
+      };
+    }
+    return {
+      ok: true,
+      headers: { get: () => null },
+      json: async () => ({ jsonrpc: "2.0", id: 3, result: "0x66eee" }),
+    };
+  };
+
+  try {
+    const rpc = createFetchRpcClient("https://rpc.example/v1");
+    assert.equal(await rpc("eth_chainId", []), "0x66eee");
+    assert.equal(calls, 3);
+    assert.equal(delays[0], 2000);
+    assert.ok(delays[1] >= 2000 && delays[1] <= 3000);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalTimeout;
+  }
+});
+
+test("RPC client stops retrying HTTP 429 after the bounded retry budget", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalTimeout = globalThis.setTimeout;
+  let calls = 0;
+  globalThis.setTimeout = (callback) => {
+    queueMicrotask(callback);
+    return 0;
+  };
+  globalThis.fetch = async () => {
+    calls += 1;
+    return {
+      ok: false,
+      status: 429,
+      headers: { get: () => null },
+      json: async () => {
+        throw new Error("429 response body must not be read");
+      },
+    };
+  };
+
+  try {
+    const rpc = createFetchRpcClient("https://rpc.example/v1");
+    await assert.rejects(
+      () => rpc("eth_getLogs", []),
+      (error) => {
+        assert.equal(error.code, "RPC_HTTP_FAILURE");
+        assert.equal(error.providerDiagnostic.category, "rate_limited");
+        assert.equal(error.providerDiagnostic.httpStatus, 429);
+        assert.equal(error.providerDiagnostic.method, "eth_getLogs");
+        return true;
+      },
+    );
+    assert.equal(calls, 6);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalTimeout;
+  }
+});
+
 test("RPC client sanitizes archive errors and never returns raw provider messages", async () => {
   const originalFetch = globalThis.fetch;
   const secret = "provider-secret-token";

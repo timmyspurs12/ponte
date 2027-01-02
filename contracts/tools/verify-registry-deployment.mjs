@@ -100,6 +100,29 @@ function sanitizeProviderError(error) {
   };
 }
 
+function parseRetryAfterMs(value, nowMs = Date.now()) {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const trimmed = value.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds < 0) return null;
+    return Math.min(seconds * 1000, 60000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isFinite(dateMs)) return null;
+  return Math.min(Math.max(0, dateMs - nowMs), 60000);
+}
+
+function retryDelayMs(attempt, retryAfterMs = null, random = Math.random) {
+  if (retryAfterMs !== null) return Math.min(Math.max(0, retryAfterMs), 60000);
+  const base = Math.min(1000 * 2 ** Math.max(0, attempt - 1), 16000);
+  return Math.min(base + Math.floor(random() * 1000), 17000);
+}
+
+async function sleep(ms) {
+  await new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
 function sanitizeHttpFailure(status, method) {
   const safeStatus =
     Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
@@ -1220,38 +1243,52 @@ export function createFetchRpcClient(
 
   let requestId = 0;
   return async function rpcCall(method, params) {
-    requestId += 1;
-    let response;
-    try {
-      response = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
-      });
-    } catch {
-      rpcFail("RPC_REQUEST_FAILED");
+    const maxRateLimitRetries = 5;
+    for (let attempt = 0; ; attempt += 1) {
+      requestId += 1;
+      let response;
+      try {
+        response = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
+        });
+      } catch {
+        rpcFail("RPC_REQUEST_FAILED");
+      }
+
+      if (response.status === 429 && attempt < maxRateLimitRetries) {
+        const retryAfterMs = parseRetryAfterMs(
+          response.headers?.get?.("retry-after") ?? null,
+        );
+        await sleep(retryDelayMs(attempt + 1, retryAfterMs));
+        continue;
+      }
+      if (!response.ok) {
+        rpcFail("RPC_HTTP_FAILURE", sanitizeHttpFailure(response.status, method));
+      }
+
+      let payload;
+      try {
+        payload = await response.json();
+      } catch {
+        rpcFail("RPC_INVALID_JSON");
+      }
+      if (!payload || payload.jsonrpc !== "2.0" || payload.id !== requestId) {
+        rpcFail("RPC_INVALID_RESPONSE");
+      }
+      if (payload.error) {
+        const providerDiagnostic = sanitizeProviderError(payload.error);
+        rpcFail(
+          providerDiagnostic.category === "archive_state_unavailable"
+            ? "RPC_ARCHIVE_STATE_UNAVAILABLE"
+            : "RPC_ERROR_RESPONSE",
+          providerDiagnostic,
+        );
+      }
+      if (!("result" in payload)) rpcFail("RPC_INVALID_RESPONSE");
+      return payload.result;
     }
-    if (!response.ok) rpcFail("RPC_HTTP_FAILURE", sanitizeHttpFailure(response.status, method));
-    let payload;
-    try {
-      payload = await response.json();
-    } catch {
-      rpcFail("RPC_INVALID_JSON");
-    }
-    if (!payload || payload.jsonrpc !== "2.0" || payload.id !== requestId) {
-      rpcFail("RPC_INVALID_RESPONSE");
-    }
-    if (payload.error) {
-      const providerDiagnostic = sanitizeProviderError(payload.error);
-      rpcFail(
-        providerDiagnostic.category === "archive_state_unavailable"
-          ? "RPC_ARCHIVE_STATE_UNAVAILABLE"
-          : "RPC_ERROR_RESPONSE",
-        providerDiagnostic,
-      );
-    }
-    if (!("result" in payload)) rpcFail("RPC_INVALID_RESPONSE");
-    return payload.result;
   };
 }
 
