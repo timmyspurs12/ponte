@@ -440,8 +440,9 @@ async function fetchCompleteHistory(
         },
       ]);
     } catch (error) {
-      // Retry only explicit provider range/response-size errors. Authentication,
-      // archive-state, generic HTTP, and transport failures must fail closed.
+      // Retry explicit JSON-RPC range-limit errors, or HTTP 400/413 from
+      // eth_getLogs (the response body is deliberately never read). All other
+      // HTTP statuses, authentication, archive-state, and transport failures fail closed.
       const diagnostic = error?.providerDiagnostic;
       const explicitRpcRangeLimit =
         error instanceof RegistryRpcError &&
