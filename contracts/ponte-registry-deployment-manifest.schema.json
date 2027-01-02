@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:ponte:registry-deployment-manifest:v1",
+  "$comment": "Structural schema only. Consumers must also run tools/registry-deployment-manifest.mjs, which enforces nonzero addresses and hashes, role separation, and manifest/build identity consistency. This schema alone is not deployment verification.",
   "title": "PONTE Route-Decision Evidence Registry deployment manifest v1",
   "type": "object",
   "additionalProperties": false,
@@ -36,12 +37,12 @@
         "runtimeBytecodeHash"
       ],
       "properties": {
-        "registryAddress": { "type": "string", "pattern": "^0x[0-9a-f]{40}$" },
-        "transactionHash": { "type": "string", "pattern": "^0x[0-9a-f]{64}$" },
+        "registryAddress": { "type": "string", "pattern": "^(?!0x0{40}$)0x[0-9a-f]{40}$" },
+        "transactionHash": { "type": "string", "pattern": "^(?!0x0{64}$)0x[0-9a-f]{64}$" },
         "blockNumber": { "type": "string", "pattern": "^[1-9][0-9]*$" },
         "runtimeBytecodeHash": {
           "type": "string",
-          "pattern": "^0x[0-9a-f]{64}$"
+          "pattern": "^(?!0x0{64}$)0x[0-9a-f]{64}$"
         }
       }
     },
@@ -50,8 +51,8 @@
       "additionalProperties": false,
       "required": ["administrator", "initialAttestor"],
       "properties": {
-        "administrator": { "type": "string", "pattern": "^0x[0-9a-f]{40}$" },
-        "initialAttestor": { "type": "string", "pattern": "^0x[0-9a-f]{40}$" }
+        "administrator": { "type": "string", "pattern": "^(?!0x0{40}$)0x[0-9a-f]{40}$" },
+        "initialAttestor": { "type": "string", "pattern": "^(?!0x0{40}$)0x[0-9a-f]{40}$" }
       }
     },
     "build": {
@@ -81,7 +82,7 @@
         "runtimeBytecodeHashAlgorithm": { "const": "keccak256" },
         "runtimeBytecodeHash": {
           "type": "string",
-          "pattern": "^0x[0-9a-f]{64}$"
+          "pattern": "^(?!0x0{64}$)0x[0-9a-f]{64}$"
         }
       }
     },
@@ -92,7 +93,7 @@
       "properties": {
         "version": { "const": 1 },
         "hashAlgorithm": { "const": "sha256" },
-        "hash": { "type": "string", "pattern": "^0x[0-9a-f]{64}$" }
+        "hash": { "type": "string", "pattern": "^(?!0x0{64}$)0x[0-9a-f]{64}$" }
       }
     },
     "sourceVerification": {

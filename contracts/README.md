@@ -50,3 +50,26 @@ The successful deployment tests set the simulated EVM chain ID to `421614` with 
 The registry is an append-only attestation registry for **simulated route-decision commitments**. It is non-payable, has no token or asset handling, makes no external contract calls, has no upgradeability mechanism, and stores no invoice, supplier, customer, wallet, payment-reference, salt, or quote-preimage data.
 
 See `../docs/PHASE0_1_ROUTE_DECISION_EVIDENCE_REGISTRY.md` for the frozen product, commitment, privacy, and operational specification.
+
+## Read-only deployment verification
+
+The deployment verifier is read-only. It requires the locally rebuilt Foundry artifact and verifies the deployment transaction input against the artifact's creation bytecode plus the manifest's ABI-encoded constructor addresses. It validates the receipt and constructor events, pins bytecode and state reads to explicit deployment/finalized block numbers, and replays the Registry's complete event history in bounded log ranges before reconciling role and evidence-head getters.
+
+Both endpoints must be **archive-capable**: verification reads runtime code at the deployment block and scans logs from deployment through the pinned finalized block. A standard/free endpoint that prunes historical state may fail with `RPC_ARCHIVE_STATE_UNAVAILABLE` and a sanitised `providerDiagnostic.category = "archive_state_unavailable"`; use an archive-capable endpoint instead. Both endpoints should be independently operated providers, not merely different URLs owned by the same provider.
+
+For the approval-grade two-endpoint comparison, configure two HTTPS RPC endpoints from distinct providers:
+
+```bash
+npm run verify:deployment -- \
+  --manifest ponte-registry-deployment-manifest.json \
+  --rpc-url https://<primary-provider-endpoint> \
+  --rpc-url-secondary https://<secondary-provider-endpoint>
+```
+
+The verifier resolves the primary endpoint's `finalized` block once, pins both endpoints to that block number/hash, and compares the deployment transaction, runtime hashes, replayed state, and event-history fingerprint. The tool rejects two URLs with the same origin. Different origins do not by themselves prove provider independence; the operator must ensure the providers are independently operated.
+
+A result of `checks_passed` means the implemented read-only checks passed. It is not a human audit, an independent sign-off, or approval to enable the confirmation worker. With only one endpoint the command exits with code `2` and explicitly reports that second-endpoint corroboration is missing. With two endpoints it exits `0` only when both checks pass and the pinned snapshots agree. RPC endpoint comparison still cannot prove that the providers are independently operated or replace independent human review.
+
+The verifier reports any checks it did not perform in `scope.notChecked`. When a provider rejects a read, the result may include a sanitised `providerDiagnostic` with a safe category and provider numeric error code; raw provider messages, URLs and credentials are never copied into the result.
+
+RPC URLs are passed as process arguments and may be visible to other processes running under the same host account. Prefer keyless endpoints where possible and run the command in a restricted operator session. Do not place credentials in URL user-info or expose API-key-bearing URLs in shell history, logs, tickets or screenshots. The verifier never broadcasts transactions or creates a signer.

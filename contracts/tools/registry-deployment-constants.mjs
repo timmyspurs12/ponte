@@ -15,5 +15,5 @@ export const EXPECTED_BUILD_CONFIGURATION = Object.freeze({
   runtimeBytecodeHashAlgorithm: RUNTIME_BYTECODE_HASH_ALGORITHM,
 });
 
-export const DEPLOYMENT_VERIFICATION_RESULT_VERSION = 1;
+export const DEPLOYMENT_VERIFICATION_RESULT_VERSION = 2;
 export const DEPLOYMENT_VERIFIER_NAME = "ponte-registry-deployment-verifier";
