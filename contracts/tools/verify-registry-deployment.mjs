@@ -23,7 +23,7 @@ const { keccak256 } = sha3;
 const ZERO_ADDRESS = "0x" + "0".repeat(40);
 const ZERO_BYTES32 = "0x" + "0".repeat(64);
 const MAX_UINT64 = (1n << 64n) - 1n;
-const DEFAULT_LOG_CHUNK_SIZE = 50000n;
+const DEFAULT_LOG_CHUNK_SIZE = 5000n;
 
 export const REGISTRY_INTERFACE_SELECTORS = Object.freeze({
   admin: "0x" + keccak256("admin()").slice(0, 8),
@@ -412,15 +412,41 @@ async function fetchCompleteHistory(
 
   const allLogs = [];
   let cursor = from;
+  let effectiveChunkSize = chunkSize;
   while (cursor <= to) {
-    const end = cursor + chunkSize - 1n > to ? to : cursor + chunkSize - 1n;
-    const response = await rpcCall("eth_getLogs", [
-      {
-        address: manifest.deployment.registryAddress,
-        fromBlock: decimalQuantity(cursor),
-        toBlock: decimalQuantity(end),
-      },
-    ]);
+    const end =
+      cursor + effectiveChunkSize - 1n > to
+        ? to
+        : cursor + effectiveChunkSize - 1n;
+    let response;
+    try {
+      response = await rpcCall("eth_getLogs", [
+        {
+          address: manifest.deployment.registryAddress,
+          fromBlock: decimalQuantity(cursor),
+          toBlock: decimalQuantity(end),
+        },
+      ]);
+    } catch (error) {
+      // Retry only explicit provider range/response-size errors. Authentication,
+      // archive-state, generic HTTP, and transport failures must fail closed.
+      const rangeLimited =
+        error instanceof RegistryRpcError &&
+        ["RPC_ERROR_RESPONSE", "RPC_HTTP_FAILURE"].includes(error.code) &&
+        /block range|range limit|too many blocks|query returned more than|response size|more than [0-9,]+ (?:blocks|logs)|exceed(?:s|ed)? (?:the )?(?:block )?range/i.test(
+          error.providerDiagnostic?.message ?? "",
+        );
+
+      if (!rangeLimited || effectiveChunkSize <= 1n) throw error;
+
+      effectiveChunkSize =
+        effectiveChunkSize > 1000n
+          ? effectiveChunkSize / 2n
+          : effectiveChunkSize - 1n;
+      if (effectiveChunkSize < 1n) effectiveChunkSize = 1n;
+      continue;
+    }
+
     if (!Array.isArray(response)) verifyFail("HISTORY_LOGS_RESPONSE_INVALID");
     for (const log of response) {
       allLogs.push(
@@ -434,7 +460,6 @@ async function fetchCompleteHistory(
     }
     cursor = end + 1n;
   }
-
   allLogs.sort(compareLogs);
   const seen = new Set();
   const seenBlockIndices = new Set();
