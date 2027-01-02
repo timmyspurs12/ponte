@@ -79,6 +79,18 @@ function sanitizeProviderError(error) {
         "The RPC provider cannot serve historical state at the requested block. Use an archive-capable endpoint.",
     };
   }
+  const logRangeLimit =
+    /(?:eth_getLogs|eth_newFilter|log(?:s)? (?:query|request)).{0,120}(?:limit(?:ed)?|exceed|maximum|too many)|(?:block|log)[ -]range.{0,80}(?:limit|too large|exceed|maximum|less than)|(?:query returned more than|response size).{0,80}(?:limit|exceed|maximum)/i.test(
+      message,
+    );
+  if (logRangeLimit) {
+    return {
+      category: "query_range_limit",
+      providerCode,
+      message:
+        "The RPC provider rejected the requested log-query range or response size.",
+    };
+  }
   return {
     category: "provider_rejected_request",
     providerCode,
@@ -430,12 +442,17 @@ async function fetchCompleteHistory(
     } catch (error) {
       // Retry only explicit provider range/response-size errors. Authentication,
       // archive-state, generic HTTP, and transport failures must fail closed.
-      const rangeLimited =
+      const diagnostic = error?.providerDiagnostic;
+      const explicitRpcRangeLimit =
         error instanceof RegistryRpcError &&
-        ["RPC_ERROR_RESPONSE", "RPC_HTTP_FAILURE"].includes(error.code) &&
-        /block range|range limit|too many blocks|query returned more than|response size|more than [0-9,]+ (?:blocks|logs)|exceed(?:s|ed)? (?:the )?(?:block )?range/i.test(
-          error.providerDiagnostic?.message ?? "",
-        );
+        error.code === "RPC_ERROR_RESPONSE" &&
+        diagnostic?.category === "query_range_limit";
+      const boundedHttpLogRangeFailure =
+        error instanceof RegistryRpcError &&
+        error.code === "RPC_HTTP_FAILURE" &&
+        diagnostic?.method === "eth_getLogs" &&
+        [400, 413].includes(diagnostic?.httpStatus);
+      const rangeLimited = explicitRpcRangeLimit || boundedHttpLogRangeFailure;
 
       if (!rangeLimited || effectiveChunkSize <= 1n) throw error;
 
