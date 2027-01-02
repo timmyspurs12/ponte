@@ -754,6 +754,33 @@ test("history replay rejects logs returned outside the requested block chunk", a
   assert.equal(result.errorCode, "HISTORY_LOG_OUT_OF_RANGE");
 });
 
+test("history log-query budget prevents unbounded adaptive retries", async () => {
+  const finalizedBlock = { number: "0x59d8", hash: FINALIZED_BLOCK_HASH };
+  const { rpc } = successfulRpc({ finalizedBlock });
+  let calls = 0;
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      calls += 1;
+      throw new RegistryRpcError("RPC_HTTP_FAILURE", {
+        category: "http_error",
+        httpStatus: 400,
+        method: "eth_getLogs",
+        message: "The RPC provider returned a non-success HTTP status.",
+      });
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+    ...VERIFY_OPTIONS,
+    logChunkSize: 5000,
+    maxLogQueryAttempts: 3,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "HISTORY_LOG_QUERY_BUDGET_EXCEEDED");
+  assert.equal(calls, 3);
+});
+
 test("receipt constructor logs must contain exactly the two expected deployment events", async () => {
   const { rpc } = successfulRpc({ receiptLogs: [makeConstructorLogs()[0]] });
   const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
