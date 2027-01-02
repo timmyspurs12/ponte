@@ -21,6 +21,7 @@ import {
   REGISTRY_INTERFACE_SELECTORS,
   RegistryRpcError,
   appendNotCheckedUnique,
+  applyEndpointComparisonResult,
   compareRegistryVerificationResults,
   verifyRegistryDeployment,
 } from "./verify-registry-deployment.mjs";
@@ -920,4 +921,76 @@ test("notChecked entries are deduplicated when endpoint independence remains unv
   const scope = { notChecked: ["rpc_provider_independence"] };
   appendNotCheckedUnique(scope, "rpc_provider_independence");
   assert.deepEqual(scope.notChecked, ["rpc_provider_independence"]);
+});
+
+
+test("two-endpoint success path removes secondary corroboration and keeps provider independence unique", () => {
+  const result = {
+    status: "checks_passed",
+    errorCode: null,
+    scope: {
+      endpointCount: 1,
+      endpointComparison: "not_configured",
+      notChecked: [
+        "second_rpc_endpoint_corroboration",
+        "rpc_provider_independence",
+        "independent_human_review_and_sign_off",
+      ],
+    },
+  };
+  const secondary = {
+    status: "checks_passed",
+    errorCode: null,
+    providerDiagnostic: null,
+  };
+  const output = applyEndpointComparisonResult(
+    result,
+    {
+      matched: true,
+      blockNumber: FINALIZED_BLOCK_NUMBER,
+      blockHash: FINALIZED_BLOCK_HASH,
+    },
+    secondary,
+  );
+
+  assert.equal(output.status, "checks_passed");
+  assert.equal(output.scope.endpointCount, 2);
+  assert.equal(output.scope.endpointComparison.matched, true);
+  assert.equal(
+    output.scope.notChecked.filter((item) => item === "rpc_provider_independence").length,
+    1,
+  );
+  assert.equal(
+    output.scope.notChecked.includes("second_rpc_endpoint_corroboration"),
+    false,
+  );
+  assert.equal(
+    output.scope.notChecked.includes("independent_human_review_and_sign_off"),
+    true,
+  );
+});
+
+test("two-endpoint failure path adds its corroboration warning only once", () => {
+  const result = {
+    status: "checks_passed",
+    errorCode: null,
+    scope: {
+      endpointCount: 1,
+      endpointComparison: "not_configured",
+      notChecked: ["two_endpoint_corroboration"],
+    },
+  };
+  const output = applyEndpointComparisonResult(
+    result,
+    { matched: false, reason: "RPC_ENDPOINT_DISAGREEMENT" },
+    { status: "failed", errorCode: "RPC_ERROR_RESPONSE" },
+  );
+
+  assert.equal(output.status, "failed");
+  assert.equal(output.errorCode, "RPC_ENDPOINT_DISAGREEMENT");
+  assert.equal(
+    output.scope.notChecked.filter((item) => item === "two_endpoint_corroboration").length,
+    1,
+  );
+  assert.equal(output.scope.endpointComparison.secondaryStatus, "failed");
 });
