@@ -67,22 +67,43 @@ function rpcFail(code, providerDiagnostic = null) {
 // Throughput/quota wording must never be mistaken for a log-query range limit.
 const RATE_LIMIT_PROVIDER_MESSAGE =
   /\b(?:rate[ -]?limit(?:ing|ed)?|throughput|compute[ -]?units?|quota|too many requests|requests? (?:limit|per|rate)|concurrent requests?|throttl(?:e|ed|ing)|usage limit|capacity limit|bandwidth)\b/i;
-const RANGE_OR_SIZE_EXCEEDANCE =
+const RANGE_OR_SIZE_RESTRICTION =
   /\b(?:limit(?:ed|ing)?|exceed(?:s|ed|ing)?|max(?:imum)?|too (?:large|wide|big|many)|less than|no more than|at most|returned more than)\b/i;
 const LOG_BLOCK_RANGE_SUBJECT =
   /\b(?:block|blocks)[ -]?(?:range|window)\b|\b\d[\d,]*\s*blocks?\s+range\b|\bblocks?\s+(?:per|of)\s+(?:query|request|filter)\b/i;
 const LOG_RESPONSE_SIZE_SUBJECT =
   /\b(?:response[ -]?size|result[ -]?size|log[ -]?(?:response[ -]?)?size|log[ -]?results?|logs?|result[ -]?count)\b|\b(?:query returned|returned)\s+(?:more than\s+)?\d[\d,]*\s*(?:logs?|results?|entries?)\b/i;
+const MAX_SUBJECT_RESTRICTION_GAP = 80;
+
+function matchSpans(pattern, message) {
+  return [...message.matchAll(new RegExp(pattern.source, "gi"))].map((match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+}
+
+// Independently require an explicit subject and an explicit restriction near
+// each other in either order, so subject wording alone can never match.
+function hasNearbyRestriction(message, subject) {
+  const restrictions = matchSpans(RANGE_OR_SIZE_RESTRICTION, message);
+  const subjects = matchSpans(subject, message);
+  return restrictions.some((restriction) =>
+    subjects.some((candidate) => {
+      const gap = Math.max(
+        0,
+        candidate.start - restriction.end,
+        restriction.start - candidate.end,
+      );
+      return gap <= MAX_SUBJECT_RESTRICTION_GAP;
+    }),
+  );
+}
 
 function mentionsLogRangeOrResponseSizeLimit(message) {
   if (RATE_LIMIT_PROVIDER_MESSAGE.test(message)) return false;
-  const mentionsWithGap = (first, second) =>
-    new RegExp(`${first.source}.{0,80}${second.source}`, "i").test(message);
   return (
-    mentionsWithGap(RANGE_OR_SIZE_EXCEEDANCE, LOG_BLOCK_RANGE_SUBJECT) ||
-    mentionsWithGap(LOG_BLOCK_RANGE_SUBJECT, RANGE_OR_SIZE_EXCEEDANCE) ||
-    mentionsWithGap(RANGE_OR_SIZE_EXCEEDANCE, LOG_RESPONSE_SIZE_SUBJECT) ||
-    mentionsWithGap(LOG_RESPONSE_SIZE_SUBJECT, RANGE_OR_SIZE_EXCEEDANCE)
+    hasNearbyRestriction(message, LOG_BLOCK_RANGE_SUBJECT) ||
+    hasNearbyRestriction(message, LOG_RESPONSE_SIZE_SUBJECT)
   );
 }
 

@@ -1595,6 +1595,47 @@ test("RPC client never classifies rate-limit, throughput, or generic limit error
   }
 });
 
+test("RPC client never classifies subject-only provider messages as query_range_limit", async () => {
+  const originalFetch = globalThis.fetch;
+  const messages = [
+    "block range",
+    "blocks per query",
+    "response size",
+    "10,000 blocks range",
+    "log results",
+  ];
+
+  try {
+    for (const message of messages) {
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32602, message },
+        }),
+      });
+      const rpc = createFetchRpcClient("https://rpc.example/v1");
+      await assert.rejects(
+        () => rpc("eth_getLogs", []),
+        (error) => {
+          assert.equal(error.code, "RPC_ERROR_RESPONSE");
+          assert.deepEqual(error.providerDiagnostic, {
+            category: "provider_rejected_request",
+            providerCode: -32602,
+            message:
+              "The RPC provider rejected a read request. Raw provider details were omitted.",
+          });
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(message), false);
+          return true;
+        },
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("RPC client omits arbitrary provider text for non-archive errors", async () => {
   const originalFetch = globalThis.fetch;
   const secret = "opaque-provider-detail";
