@@ -870,7 +870,7 @@ test("history range retry budget prevents unbounded adaptive reductions", async 
 test("genuine JSON-RPC range-limit responses exhaust the adaptive retry budget without leaking provider text", async () => {
   const originalFetch = globalThis.fetch;
   const secret =
-    "eth_getLogs query limit exceeded - 10,000 blocks; secret=provider-token";
+    "eth_getLogs block range limit exceeded - max 10,000 blocks; secret=provider-token";
   let getLogsCalls = 0;
   globalThis.fetch = async (_url, init) => {
     const request = JSON.parse(init.body);
@@ -904,6 +904,59 @@ test("genuine JSON-RPC range-limit responses exhaust the adaptive retry budget w
     assert.equal(result.status, "failed");
     assert.equal(result.errorCode, "HISTORY_LOG_RANGE_RETRY_BUDGET_EXCEEDED");
     assert.equal(getLogsCalls, 3);
+    assert.equal(JSON.stringify(result).includes(secret), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("provider rate-limit errors fail closed without reducing chunks or consuming range retries", async () => {
+  const originalFetch = globalThis.fetch;
+  const finalizedBlock = { number: "0x59d8", hash: FINALIZED_BLOCK_HASH };
+  const { rpc } = successfulRpc({ finalizedBlock });
+  const secret = "eth_getLogs rate limit exceeded; api-key=provider-secret";
+  let getLogsCalls = 0;
+  let requestedRangeSize = null;
+  globalThis.fetch = async (_url, init) => {
+    const request = JSON.parse(init.body);
+    if (request.method === "eth_getLogs") {
+      getLogsCalls += 1;
+      requestedRangeSize =
+        BigInt(request.params[0].toBlock) - BigInt(request.params[0].fromBlock) + 1n;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: request.id,
+          error: { code: -32602, message: secret },
+        }),
+      };
+    }
+    throw new Error("unexpected fetch method: " + request.method);
+  };
+
+  try {
+    const fetchRpc = createFetchRpcClient("https://rpc.example/v1");
+    const wrapped = async (method, params) =>
+      method === "eth_getLogs" ? fetchRpc(method, params) : rpc(method, params);
+
+    const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+      ...VERIFY_OPTIONS,
+      logChunkSize: 5000,
+      maxLogRangeRetries: 3,
+    });
+    assert.equal(result.status, "rpc_error");
+    assert.equal(result.errorCode, "RPC_ERROR_RESPONSE");
+    assert.deepEqual(result.providerDiagnostic, {
+      category: "provider_rejected_request",
+      providerCode: -32602,
+      message:
+        "The RPC provider rejected a read request. Raw provider details were omitted.",
+    });
+    assert.equal(getLogsCalls, 1);
+    assert.equal(requestedRangeSize, 5000n);
     assert.equal(JSON.stringify(result).includes(secret), false);
   } finally {
     globalThis.fetch = originalFetch;
@@ -1450,6 +1503,93 @@ test("RPC client classifies block-range rejection without exposing provider text
         return true;
       },
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client classifies explicit block-range and response-size restrictions as query_range_limit", async () => {
+  const originalFetch = globalThis.fetch;
+  const messages = [
+    "Maximum block range exceeded: the limit is 10,000 blocks",
+    "eth_getLogs is limited to a 10,000 blocks range",
+    "response size exceeds maximum allowed",
+    "query returned more than 10,000 log results",
+  ];
+
+  try {
+    for (const message of messages) {
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32602, message },
+        }),
+      });
+      const rpc = createFetchRpcClient("https://rpc.example/v1");
+      await assert.rejects(
+        () => rpc("eth_getLogs", []),
+        (error) => {
+          assert.equal(error.code, "RPC_ERROR_RESPONSE");
+          assert.deepEqual(error.providerDiagnostic, {
+            category: "query_range_limit",
+            providerCode: -32602,
+            message:
+              "The RPC provider rejected the requested log-query range or response size.",
+          });
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(message), false);
+          return true;
+        },
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client never classifies rate-limit, throughput, or generic limit errors as query_range_limit", async () => {
+  const originalFetch = globalThis.fetch;
+  const secret = "provider-private-detail";
+  const messages = [
+    "eth_getLogs rate limit exceeded",
+    "too many requests",
+    "request limit exceeded",
+    "compute unit rate limit exceeded",
+    "provider throughput limit exceeded",
+    "rate limit exceeded while scanning block range " + secret,
+    "eth_getLogs query limit exceeded " + secret,
+    "invalid params",
+    "eth_getLogs invalid parameter: topic filter " + secret,
+  ];
+
+  try {
+    for (const message of messages) {
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32602, message },
+        }),
+      });
+      const rpc = createFetchRpcClient("https://rpc.example/v1");
+      await assert.rejects(
+        () => rpc("eth_getLogs", []),
+        (error) => {
+          assert.equal(error.code, "RPC_ERROR_RESPONSE");
+          assert.deepEqual(error.providerDiagnostic, {
+            category: "provider_rejected_request",
+            providerCode: -32602,
+            message:
+              "The RPC provider rejected a read request. Raw provider details were omitted.",
+          });
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(secret), false);
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(message), false);
+          return true;
+        },
+      );
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

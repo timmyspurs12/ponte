@@ -64,6 +64,28 @@ function rpcFail(code, providerDiagnostic = null) {
   throw new RegistryRpcError(code, providerDiagnostic);
 }
 
+// Throughput/quota wording must never be mistaken for a log-query range limit.
+const RATE_LIMIT_PROVIDER_MESSAGE =
+  /\b(?:rate[ -]?limit(?:ing|ed)?|throughput|compute[ -]?units?|quota|too many requests|requests? (?:limit|per|rate)|concurrent requests?|throttl(?:e|ed|ing)|usage limit|capacity limit|bandwidth)\b/i;
+const RANGE_OR_SIZE_EXCEEDANCE =
+  /\b(?:limit(?:ed|ing)?|exceed(?:s|ed|ing)?|max(?:imum)?|too (?:large|wide|big|many)|less than|no more than|at most|returned more than)\b/i;
+const LOG_BLOCK_RANGE_SUBJECT =
+  /\b(?:block|blocks)[ -]?(?:range|window)\b|\b\d[\d,]*\s*blocks?\s+range\b|\bblocks?\s+(?:per|of)\s+(?:query|request|filter)\b/i;
+const LOG_RESPONSE_SIZE_SUBJECT =
+  /\b(?:response[ -]?size|result[ -]?size|log[ -]?(?:response[ -]?)?size|log[ -]?results?|logs?|result[ -]?count)\b|\b(?:query returned|returned)\s+(?:more than\s+)?\d[\d,]*\s*(?:logs?|results?|entries?)\b/i;
+
+function mentionsLogRangeOrResponseSizeLimit(message) {
+  if (RATE_LIMIT_PROVIDER_MESSAGE.test(message)) return false;
+  const mentionsWithGap = (first, second) =>
+    new RegExp(`${first.source}.{0,80}${second.source}`, "i").test(message);
+  return (
+    mentionsWithGap(RANGE_OR_SIZE_EXCEEDANCE, LOG_BLOCK_RANGE_SUBJECT) ||
+    mentionsWithGap(LOG_BLOCK_RANGE_SUBJECT, RANGE_OR_SIZE_EXCEEDANCE) ||
+    mentionsWithGap(RANGE_OR_SIZE_EXCEEDANCE, LOG_RESPONSE_SIZE_SUBJECT) ||
+    mentionsWithGap(LOG_RESPONSE_SIZE_SUBJECT, RANGE_OR_SIZE_EXCEEDANCE)
+  );
+}
+
 function sanitizeProviderError(error) {
   const providerCode = Number.isSafeInteger(error?.code) ? error.code : null;
   const message =
@@ -81,10 +103,9 @@ function sanitizeProviderError(error) {
         "The RPC provider cannot serve historical state at the requested block. Use an archive-capable endpoint.",
     };
   }
-  const logRangeLimit =
-    /(?:eth_getLogs|eth_newFilter|log(?:s)? (?:query|request)).{0,120}(?:limit(?:ed)?|exceed|maximum|too many)|(?:block|log)[ -]range.{0,80}(?:limit|too large|exceed|maximum|less than)|(?:query returned more than|response size).{0,80}(?:limit|exceed|maximum)/i.test(
-      message,
-    );
+  // Require an explicit block-range or response-size restriction; method name,
+  // JSON-RPC code, and generic/throughput limit wording are not sufficient.
+  const logRangeLimit = mentionsLogRangeOrResponseSizeLimit(message);
   if (logRangeLimit) {
     return {
       category: "query_range_limit",
