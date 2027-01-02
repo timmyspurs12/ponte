@@ -55,7 +55,7 @@ See `../docs/PHASE0_1_ROUTE_DECISION_EVIDENCE_REGISTRY.md` for the frozen produc
 
 The deployment verifier is read-only. It requires the locally rebuilt Foundry artifact and verifies the deployment transaction input against the artifact's creation bytecode plus the manifest's ABI-encoded constructor addresses. It validates the receipt and constructor events, pins bytecode and state reads to explicit deployment/finalized block numbers, and replays the Registry's complete event history in bounded log ranges before reconciling role and evidence-head getters.
 
-Both endpoints must be **archive-capable**: verification reads runtime code at the deployment block and scans logs from deployment through the pinned finalized block. A standard/free endpoint that prunes historical state may fail with `RPC_ERROR_RESPONSE` and a sanitised `providerDiagnostic.category = "archive_state_unavailable"`; use an archive-capable endpoint instead. Both endpoints should be independently operated providers, not merely different URLs owned by the same provider.
+Both endpoints must be **archive-capable**: verification reads runtime code at the deployment block and scans logs from deployment through the pinned finalized block. A standard/free endpoint that prunes historical state may fail with `RPC_ARCHIVE_STATE_UNAVAILABLE` and a sanitised `providerDiagnostic.category = "archive_state_unavailable"`; use an archive-capable endpoint instead. Both endpoints should be independently operated providers, not merely different URLs owned by the same provider.
 
 For the approval-grade two-endpoint comparison, configure two HTTPS RPC endpoints from distinct providers:
 
