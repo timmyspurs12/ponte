@@ -1066,7 +1066,10 @@ export function compareRegistryVerificationResults(primary, secondary) {
 /**
  * Creates a read-only JSON-RPC client. No request occurs until rpcCall is used.
  */
-export function createFetchRpcClient(rpcUrl) {
+export function createFetchRpcClient(
+  rpcUrl,
+  { authorization = null, xToken = null } = {},
+) {
   let endpoint;
   try {
     endpoint = new URL(rpcUrl);
@@ -1076,9 +1079,32 @@ export function createFetchRpcClient(rpcUrl) {
   if (
     endpoint.protocol !== "https:" ||
     endpoint.username ||
-    endpoint.password
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash
   ) {
     throw new RegistryRpcError("RPC_URL_INVALID");
+  }
+  if (
+    (authorization !== null &&
+      (typeof authorization !== "string" ||
+        authorization.trim() === "" ||
+        /[\r\n]/.test(authorization))) ||
+    (xToken !== null &&
+      (typeof xToken !== "string" ||
+        xToken.trim() === "" ||
+        /[\r\n]/.test(xToken))) ||
+    (authorization !== null && xToken !== null)
+  ) {
+    throw new RegistryRpcError("RPC_AUTH_CONFIGURATION_INVALID");
+  }
+
+  const headers = { "content-type": "application/json" };
+  if (authorization !== null) {
+    headers.authorization = "Bearer " + authorization;
+  }
+  if (xToken !== null) {
+    headers["x-token"] = xToken;
   }
 
   let requestId = 0;
@@ -1088,7 +1114,7 @@ export function createFetchRpcClient(rpcUrl) {
     try {
       response = await fetch(endpoint, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
       });
     } catch {
@@ -1126,12 +1152,14 @@ function readJson(path) {
   }
 }
 
-function parseArgs(argv) {
+export function parseVerifierArguments(argv, env = process.env) {
   const parsed = {
     manifestPath: null,
     artifactPath: DEFAULT_REGISTRY_ARTIFACT_PATH,
-    rpcUrl: null,
-    rpcUrlSecondary: null,
+    rpcUrl: env.PONTE_REGISTRY_RPC_URL?.trim() || null,
+    rpcUrlSecondary: env.PONTE_REGISTRY_RPC_URL_SECONDARY?.trim() || null,
+    rpcAuthorization: env.PONTE_REGISTRY_RPC_AUTHORIZATION?.trim() || null,
+    rpcXToken: env.PONTE_REGISTRY_RPC_X_TOKEN?.trim() || null,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const option = argv[index];
@@ -1153,8 +1181,11 @@ function parseArgs(argv) {
   }
   if (!parsed.manifestPath || !parsed.rpcUrl) {
     throw new RegistryRpcError(
-      "USAGE: --manifest <path> --rpc-url <url> [--rpc-url-secondary <url>] [--artifact <path>]",
+      "USAGE: --manifest <path> [--rpc-url <url>] [--rpc-url-secondary <url>] [--artifact <path>]; alternatively set PONTE_REGISTRY_RPC_URL and PONTE_REGISTRY_RPC_URL_SECONDARY",
     );
+  }
+  if (parsed.rpcXToken && !parsed.rpcUrlSecondary) {
+    throw new RegistryRpcError("RPC_AUTH_CONFIGURATION_INVALID");
   }
   return parsed;
 }
@@ -1173,7 +1204,7 @@ function invalidManifestResult() {
 
 async function main() {
   try {
-    const args = parseArgs(process.argv.slice(2));
+    const args = parseVerifierArguments(process.argv.slice(2), process.env);
     const artifactPath = resolve(process.cwd(), args.artifactPath);
     const artifact = readJson(artifactPath);
     const creationBytecode = artifact?.bytecode?.object;
@@ -1182,7 +1213,9 @@ async function main() {
       readRegistryBuildIdentity(artifactPath),
     );
 
-    const primaryRpc = createFetchRpcClient(args.rpcUrl);
+    const primaryRpc = createFetchRpcClient(args.rpcUrl, {
+      authorization: args.rpcAuthorization,
+    });
     const primary = await verifyRegistryDeployment(
       manifest,
       primaryRpc,
@@ -1199,7 +1232,9 @@ async function main() {
       } else if (primary.status !== "checks_passed") {
         result.scope.endpointComparison = "not_run_primary_failed";
       } else {
-        const secondaryRpc = createFetchRpcClient(args.rpcUrlSecondary);
+        const secondaryRpc = createFetchRpcClient(args.rpcUrlSecondary, {
+          xToken: args.rpcXToken,
+        });
         const secondary = await verifyRegistryDeployment(
           manifest,
           secondaryRpc,
