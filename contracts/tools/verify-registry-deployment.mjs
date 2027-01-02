@@ -1082,7 +1082,13 @@ export function createFetchRpcClient(rpcUrl) {
       rpcFail("RPC_INVALID_RESPONSE");
     }
     if (payload.error) {
-      rpcFail("RPC_ERROR_RESPONSE", sanitizeProviderError(payload.error));
+      const providerDiagnostic = sanitizeProviderError(payload.error);
+      rpcFail(
+        providerDiagnostic.category === "archive_state_unavailable"
+          ? "RPC_ARCHIVE_STATE_UNAVAILABLE"
+          : "RPC_ERROR_RESPONSE",
+        providerDiagnostic,
+      );
     }
     if (!("result" in payload)) rpcFail("RPC_INVALID_RESPONSE");
     return payload.result;
