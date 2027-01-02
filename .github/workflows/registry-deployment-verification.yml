@@ -68,7 +68,7 @@ jobs:
             PONTE_REGISTRY_RPC_X_TOKEN
           )
 
-          for name in "${!required_secrets[@]}"; do
+          for name in "${required_secrets[@]}"; do
             if [[ -z "${!name:-}" ]]; then
               printf '::error::Missing required GitHub Actions secret: %s\n' "$name"
               exit 1
