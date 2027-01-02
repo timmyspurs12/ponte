@@ -994,3 +994,85 @@ test("two-endpoint failure path adds its corroboration warning only once", () =>
   );
   assert.equal(output.scope.endpointComparison.secondaryStatus, "failed");
 });
+
+
+test("RPC client sends Alchemy credentials only in the Authorization header", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured;
+  globalThis.fetch = async (url, init) => {
+    captured = { url: String(url), headers: init.headers, body: init.body };
+    return {
+      ok: true,
+      json: async () => ({
+        jsonrpc: "2.0",
+        id: 1,
+        result: "0x66eee",
+      }),
+    };
+  };
+  const apiKey = "alchemy-secret-test-key";
+  try {
+    const rpc = createFetchRpcClient(
+      "https://arb-sepolia.g.alchemy.com/v2",
+      { authorization: apiKey },
+    );
+    const result = await rpc("eth_chainId", []);
+    assert.equal(result, "0x66eee");
+    assert.equal(captured.headers.authorization, "Bearer " + apiKey);
+    assert.equal(captured.url.includes(apiKey), false);
+    assert.equal(captured.body.includes(apiKey), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client sends QuickNode credentials only in the x-token header", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured;
+  globalThis.fetch = async (url, init) => {
+    captured = { url: String(url), headers: init.headers, body: init.body };
+    return {
+      ok: true,
+      json: async () => ({
+        jsonrpc: "2.0",
+        id: 1,
+        result: "0x66eee",
+      }),
+    };
+  };
+  const token = "quicknode-secret-test-token";
+  try {
+    const rpc = createFetchRpcClient(
+      "https://example.arbitrum-sepolia.quiknode.pro/",
+      { xToken: token },
+    );
+    const result = await rpc("eth_chainId", []);
+    assert.equal(result, "0x66eee");
+    assert.equal(captured.headers["x-token"], token);
+    assert.equal(captured.url.includes(token), false);
+    assert.equal(captured.body.includes(token), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client rejects newline or combined authentication header configuration", () => {
+  assert.throws(
+    () => createFetchRpcClient("https://rpc.example", { authorization: "key\nInjected: yes" }),
+    (error) => error.code === "RPC_AUTH_CONFIGURATION_INVALID",
+  );
+  assert.throws(
+    () => createFetchRpcClient("https://rpc.example", {
+      authorization: "alchemy-key",
+      xToken: "quicknode-token",
+    }),
+    (error) => error.code === "RPC_AUTH_CONFIGURATION_INVALID",
+  );
+});
+
+test("RPC client rejects query-string and fragment credentials in endpoint URLs", () => {
+  assert.throws(
+    () => createFetchRpcClient("https://rpc.example/v2?apiKey=secret"),
+    (error) => error.code === "RPC_URL_INVALID",
+  );
+});
