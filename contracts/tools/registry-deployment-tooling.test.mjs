@@ -194,7 +194,7 @@ function successfulRpc(overrides = {}) {
 
     if (method === "eth_getCode") {
       if (overrides.archiveStateFailure && params[1] === "0x3039") {
-        throw new RegistryRpcError("RPC_ERROR_RESPONSE", {
+        throw new RegistryRpcError("RPC_ARCHIVE_STATE_UNAVAILABLE", {
           category: "archive_state_unavailable",
           providerCode: -32000,
           message:
@@ -843,7 +843,7 @@ test("archive-state RPC failures are returned with a safe actionable diagnostic"
   const { rpc } = successfulRpc({ archiveStateFailure: true });
   const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
   assert.equal(result.status, "rpc_error");
-  assert.equal(result.errorCode, "RPC_ERROR_RESPONSE");
+  assert.equal(result.errorCode, "RPC_ARCHIVE_STATE_UNAVAILABLE");
   assert.deepEqual(result.providerDiagnostic, {
     category: "archive_state_unavailable",
     providerCode: -32000,
@@ -875,7 +875,7 @@ test("RPC client sanitizes archive errors and never returns raw provider message
     await assert.rejects(
       () => rpc("eth_getCode", [REGISTRY_ADDRESS, "0x123"]),
       (error) => {
-        assert.equal(error.code, "RPC_ERROR_RESPONSE");
+        assert.equal(error.code, "RPC_ARCHIVE_STATE_UNAVAILABLE");
         assert.equal(error.providerDiagnostic.category, "archive_state_unavailable");
         assert.equal(error.providerDiagnostic.providerCode, -32000);
         assert.match(error.providerDiagnostic.message, /archive-capable endpoint/);
