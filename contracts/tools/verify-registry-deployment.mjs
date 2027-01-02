@@ -87,6 +87,58 @@ function sanitizeProviderError(error) {
   };
 }
 
+function sanitizeHttpFailure(status, method) {
+  const safeStatus =
+    Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
+  const safeMethod =
+    typeof method === "string" && /^eth_[A-Za-z0-9]+$/.test(method)
+      ? method
+      : "unknown";
+
+  if (safeStatus === 401) {
+    return {
+      category: "authentication_rejected",
+      httpStatus: safeStatus,
+      method: safeMethod,
+      message:
+        "The RPC provider rejected the configured credentials. Check the endpoint credential configuration.",
+    };
+  }
+  if (safeStatus === 403) {
+    return {
+      category: "access_denied",
+      httpStatus: safeStatus,
+      method: safeMethod,
+      message:
+        "The RPC provider denied access to this endpoint or method. Check endpoint permissions.",
+    };
+  }
+  if (safeStatus === 429) {
+    return {
+      category: "rate_limited",
+      httpStatus: safeStatus,
+      method: safeMethod,
+      message:
+        "The RPC provider rate-limited the request. Check the provider quota and retry guidance.",
+    };
+  }
+  if (safeStatus !== null && safeStatus >= 500) {
+    return {
+      category: "provider_unavailable",
+      httpStatus: safeStatus,
+      method: safeMethod,
+      message:
+        "The RPC provider returned a server error. Check provider status and retry guidance.",
+    };
+  }
+  return {
+    category: "http_error",
+    httpStatus: safeStatus,
+    method: safeMethod,
+    message: "The RPC provider returned a non-success HTTP status.",
+  };
+}
+
 export function appendNotCheckedUnique(scope, item) {
   if (!scope.notChecked.includes(item)) {
     scope.notChecked.push(item);
@@ -1120,7 +1172,7 @@ export function createFetchRpcClient(
     } catch {
       rpcFail("RPC_REQUEST_FAILED");
     }
-    if (!response.ok) rpcFail("RPC_HTTP_FAILURE");
+    if (!response.ok) rpcFail("RPC_HTTP_FAILURE", sanitizeHttpFailure(response.status, method));
     let payload;
     try {
       payload = await response.json();
