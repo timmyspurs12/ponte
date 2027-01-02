@@ -42,10 +42,11 @@ export const REGISTRY_EVENT_TOPICS = Object.freeze({
 });
 
 export class RegistryRpcError extends Error {
-  constructor(code) {
+  constructor(code, providerDiagnostic = null) {
     super(code);
     this.name = "RegistryRpcError";
     this.code = code;
+    this.providerDiagnostic = providerDiagnostic;
   }
 }
 
@@ -57,8 +58,39 @@ class RegistryVerificationError extends Error {
   }
 }
 
-function rpcFail(code) {
-  throw new RegistryRpcError(code);
+function rpcFail(code, providerDiagnostic = null) {
+  throw new RegistryRpcError(code, providerDiagnostic);
+}
+
+function sanitizeProviderError(error) {
+  const providerCode = Number.isSafeInteger(error?.code) ? error.code : null;
+  const message =
+    typeof error?.message === "string" ? error.message.slice(0, 1000) : "";
+  const archiveUnavailable =
+    /historical state.{0,120}(?:not available|unavailable|pruned|missing)|(?:archive|historical) state.{0,80}(?:required|unavailable|not supported)|missing trie node|state is not available at block/i.test(
+      message,
+    );
+
+  if (archiveUnavailable) {
+    return {
+      category: "archive_state_unavailable",
+      providerCode,
+      message:
+        "The RPC provider cannot serve historical state at the requested block. Use an archive-capable endpoint.",
+    };
+  }
+  return {
+    category: "provider_rejected_request",
+    providerCode,
+    message:
+      "The RPC provider rejected a read request. Raw provider details were omitted.",
+  };
+}
+
+export function appendNotCheckedUnique(scope, item) {
+  if (!scope.notChecked.includes(item)) {
+    scope.notChecked.push(item);
+  }
 }
 
 function verifyFail(code) {
@@ -563,6 +595,7 @@ function baseResult(manifest) {
       transactionHash: manifest.deployment.transactionHash,
       runtimeBytecodeHash: manifest.deployment.runtimeBytecodeHash,
     },
+    providerDiagnostic: null,
     scope: {
       endpointCount: 1,
       endpointComparison: "not_configured",
@@ -586,6 +619,9 @@ function setFailed(result, error, fallbackCode) {
     error instanceof RegistryVerificationError || error instanceof RegistryRpcError
       ? error.code
       : fallbackCode;
+  if (error instanceof RegistryRpcError && error.providerDiagnostic) {
+    result.providerDiagnostic = error.providerDiagnostic;
+  }
   return result;
 }
 
@@ -1045,7 +1081,9 @@ export function createFetchRpcClient(rpcUrl) {
     if (!payload || payload.jsonrpc !== "2.0" || payload.id !== requestId) {
       rpcFail("RPC_INVALID_RESPONSE");
     }
-    if (payload.error) rpcFail("RPC_ERROR_RESPONSE");
+    if (payload.error) {
+      rpcFail("RPC_ERROR_RESPONSE", sanitizeProviderError(payload.error));
+    }
     if (!("result" in payload)) rpcFail("RPC_INVALID_RESPONSE");
     return payload.result;
   };
@@ -1148,6 +1186,7 @@ async function main() {
           ...comparison,
           secondaryStatus: secondary.status,
           secondaryErrorCode: secondary.errorCode,
+          secondaryDiagnostic: secondary.providerDiagnostic,
         };
         if (!comparison.matched) {
           result.status = "failed";
