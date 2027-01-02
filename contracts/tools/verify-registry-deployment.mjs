@@ -67,7 +67,7 @@ function sanitizeProviderError(error) {
   const message =
     typeof error?.message === "string" ? error.message.slice(0, 1000) : "";
   const archiveUnavailable =
-    /historical state.{0,120}(?:not available|unavailable|pruned|missing)|(?:archive|historical) state.{0,80}(?:required|unavailable|not supported)|missing trie node|state is not available at block/i.test(
+    /historical state.{0,120}(?:not available|unavailable|pruned|missing)|(?:archive|historical) state.{0,80}(?:required|unavailable|not supported)|archive requests?.{0,100}(?:require|need|needs).{0,80}(?:personal )?token|missing trie node|state is not available at block/i.test(
       message,
     );
 
@@ -91,6 +91,29 @@ export function appendNotCheckedUnique(scope, item) {
   if (!scope.notChecked.includes(item)) {
     scope.notChecked.push(item);
   }
+}
+
+export function applyEndpointComparisonResult(result, comparison, secondary = {}) {
+  result.scope.endpointCount = 2;
+  result.scope.endpointComparison = {
+    ...comparison,
+    secondaryStatus: secondary.status ?? null,
+    secondaryErrorCode: secondary.errorCode ?? null,
+    secondaryDiagnostic: secondary.providerDiagnostic ?? null,
+  };
+
+  if (!comparison.matched) {
+    result.status = "failed";
+    result.errorCode = comparison.reason;
+    appendNotCheckedUnique(result.scope, "two_endpoint_corroboration");
+  } else {
+    result.scope.notChecked = result.scope.notChecked.filter(
+      (item) => item !== "second_rpc_endpoint_corroboration",
+    );
+    appendNotCheckedUnique(result.scope, "rpc_provider_independence");
+  }
+
+  return result;
 }
 
 function verifyFail(code) {
@@ -1187,26 +1210,10 @@ async function main() {
           },
         );
         const comparison = compareRegistryVerificationResults(primary, secondary);
-        result.scope.endpointCount = 2;
-        result.scope.endpointComparison = {
-          ...comparison,
-          secondaryStatus: secondary.status,
-          secondaryErrorCode: secondary.errorCode,
-          secondaryDiagnostic: secondary.providerDiagnostic,
-        };
-        if (!comparison.matched) {
-          result.status = "failed";
-          result.errorCode = comparison.reason;
-          result.scope.notChecked.push("two_endpoint_corroboration");
-        } else {
-          result.scope.notChecked = result.scope.notChecked.filter(
-            (item) => item !== "second_rpc_endpoint_corroboration",
-          );
-          result.scope.notChecked.push("rpc_provider_independence");
-        }
+        applyEndpointComparisonResult(result, comparison, secondary);
       }
     } else {
-      result.scope.notChecked.push("approval_grade_two_endpoint_comparison");
+      appendNotCheckedUnique(result.scope, "approval_grade_two_endpoint_comparison");
     }
 
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
