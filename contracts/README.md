@@ -57,6 +57,19 @@ The deployment verifier is read-only. It requires the locally rebuilt Foundry ar
 
 Both endpoints must be **archive-capable**: verification reads runtime code at the deployment block and scans logs from deployment through the pinned finalized block. A standard/free endpoint that prunes historical state may fail with `RPC_ARCHIVE_STATE_UNAVAILABLE` and a sanitised `providerDiagnostic.category = "archive_state_unavailable"`; use an archive-capable endpoint instead. Both endpoints should be independently operated providers, not merely different URLs owned by the same provider.
 
+The recommended execution path is the manual GitHub Actions workflow `.github/workflows/registry-deployment-verification.yml`. Add these four values under **Repository Settings → Secrets and variables → Actions → New repository secret**:
+
+| Secret name | Value |
+| --- | --- |
+| `PONTE_REGISTRY_RPC_URL` | Alchemy Arbitrum Sepolia base URL: `https://arb-sepolia.g.alchemy.com/v2` |
+| `PONTE_REGISTRY_RPC_AUTHORIZATION` | Alchemy API key (the workflow sends it as `Authorization: Bearer …`) |
+| `PONTE_REGISTRY_RPC_URL_SECONDARY` | QuickNode Arbitrum Sepolia Base URL, without the auth token |
+| `PONTE_REGISTRY_RPC_X_TOKEN` | QuickNode endpoint Auth token (sent in the `x-token` header) |
+
+The verifier also accepts the two URL values from `PONTE_REGISTRY_RPC_URL` and `PONTE_REGISTRY_RPC_URL_SECONDARY` in its process environment. Authentication values are read only from `PONTE_REGISTRY_RPC_AUTHORIZATION` and `PONTE_REGISTRY_RPC_X_TOKEN`; they are sent in headers and are never command-line arguments. Do not use URL-path or query-string authentication for this verification run.
+
+After saving all four secrets, open **Actions → Registry deployment verification → Run workflow** on `main`. The workflow builds the committed contract artifact, validates the manifest, runs the two-provider read-only verification, and uploads the sanitised JSON result as an artifact even when the verification fails. It has read-only repository permission and contains no transaction-signing or broadcasting step.
+
 For the approval-grade two-endpoint comparison, configure two HTTPS RPC endpoints from distinct providers:
 
 ```bash
