@@ -25,6 +25,7 @@ const ZERO_BYTES32 = "0x" + "0".repeat(64);
 const MAX_UINT64 = (1n << 64n) - 1n;
 const DEFAULT_LOG_CHUNK_SIZE = 5000n;
 const MAX_LOG_QUERY_ATTEMPTS = 5000;
+const MAX_LOG_RANGE_RETRIES = 16;
 
 export const REGISTRY_INTERFACE_SELECTORS = Object.freeze({
   admin: "0x" + keccak256("admin()").slice(0, 8),
@@ -440,28 +441,24 @@ async function fetchCompleteHistory(
   manifest,
   finalizedBlockNumber,
   chunkSize = DEFAULT_LOG_CHUNK_SIZE,
-  maxQueryAttempts = MAX_LOG_QUERY_ATTEMPTS,
+  maxRangeRetries = MAX_LOG_RANGE_RETRIES,
 ) {
   const from = BigInt(manifest.deployment.blockNumber);
   const to = BigInt(finalizedBlockNumber);
   expect(to >= from, "FINALIZED_BLOCK_BEFORE_DEPLOYMENT");
   expect(chunkSize > 0n && chunkSize <= DEFAULT_LOG_CHUNK_SIZE, "LOG_CHUNK_SIZE_INVALID");
   expect(
-    Number.isSafeInteger(maxQueryAttempts) &&
-      maxQueryAttempts > 0 &&
-      maxQueryAttempts <= MAX_LOG_QUERY_ATTEMPTS,
-    "LOG_QUERY_BUDGET_INVALID",
+    Number.isSafeInteger(maxRangeRetries) &&
+      maxRangeRetries >= 0 &&
+      maxRangeRetries <= MAX_LOG_RANGE_RETRIES,
+    "LOG_RANGE_RETRY_BUDGET_INVALID",
   );
 
   const allLogs = [];
   let cursor = from;
   let effectiveChunkSize = chunkSize;
-  let queryAttempts = 0;
+  let rangeRetries = 0;
   while (cursor <= to) {
-    if (queryAttempts >= maxQueryAttempts) {
-      verifyFail("HISTORY_LOG_QUERY_BUDGET_EXCEEDED");
-    }
-    queryAttempts += 1;
     const end =
       cursor + effectiveChunkSize - 1n > to
         ? to
@@ -492,6 +489,10 @@ async function fetchCompleteHistory(
       const rangeLimited = explicitRpcRangeLimit || boundedHttpLogRangeFailure;
 
       if (!rangeLimited || effectiveChunkSize <= 1n) throw error;
+      if (rangeRetries >= maxRangeRetries) {
+        verifyFail("HISTORY_LOG_RANGE_RETRY_BUDGET_EXCEEDED");
+      }
+      rangeRetries += 1;
 
       effectiveChunkSize =
         effectiveChunkSize > 1000n
@@ -912,8 +913,8 @@ export async function verifyRegistryDeployment(
     const creationBytecode = normalizeRpcHex(options.creationBytecode);
     expect(creationBytecode !== "0x", "CREATION_BYTECODE_MISSING");
     const chunkSize = BigInt(options.logChunkSize ?? DEFAULT_LOG_CHUNK_SIZE);
-    const maxLogQueryAttempts =
-      options.maxLogQueryAttempts ?? MAX_LOG_QUERY_ATTEMPTS;
+    const maxLogRangeRetries =
+      options.maxLogRangeRetries ?? MAX_LOG_RANGE_RETRIES;
 
     const chainId = parseRpcQuantity(await rpcCall("eth_chainId", []));
     result.checks.chainId = check(ARBITRUM_SEPOLIA_CHAIN_ID, chainId);
@@ -1060,7 +1061,7 @@ export async function verifyRegistryDeployment(
       manifest,
       pinnedBlock.number,
       chunkSize,
-      maxLogQueryAttempts,
+      maxLogRangeRetries,
     );
     const deploymentTransactionLogs = logs.filter(
       (log) => log.transactionHash === manifest.deployment.transactionHash,
