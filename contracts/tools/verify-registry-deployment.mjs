@@ -1152,14 +1152,14 @@ function readJson(path) {
   }
 }
 
-function parseArgs(argv, env = process.env) {
+export function parseVerifierArguments(argv, env = process.env) {
   const parsed = {
     manifestPath: null,
     artifactPath: DEFAULT_REGISTRY_ARTIFACT_PATH,
     rpcUrl: env.PONTE_REGISTRY_RPC_URL?.trim() || null,
     rpcUrlSecondary: env.PONTE_REGISTRY_RPC_URL_SECONDARY?.trim() || null,
-    rpcAuthorization: env.PONTE_REGISTRY_RPC_AUTHORIZATION || null,
-    rpcXToken: env.PONTE_REGISTRY_RPC_X_TOKEN || null,
+    rpcAuthorization: env.PONTE_REGISTRY_RPC_AUTHORIZATION?.trim() || null,
+    rpcXToken: env.PONTE_REGISTRY_RPC_X_TOKEN?.trim() || null,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const option = argv[index];
@@ -1184,9 +1184,6 @@ function parseArgs(argv, env = process.env) {
       "USAGE: --manifest <path> [--rpc-url <url>] [--rpc-url-secondary <url>] [--artifact <path>]; alternatively set PONTE_REGISTRY_RPC_URL and PONTE_REGISTRY_RPC_URL_SECONDARY",
     );
   }
-  if (parsed.rpcAuthorization && !parsed.rpcUrl) {
-    throw new RegistryRpcError("RPC_AUTH_CONFIGURATION_INVALID");
-  }
   if (parsed.rpcXToken && !parsed.rpcUrlSecondary) {
     throw new RegistryRpcError("RPC_AUTH_CONFIGURATION_INVALID");
   }
@@ -1207,7 +1204,7 @@ function invalidManifestResult() {
 
 async function main() {
   try {
-    const args = parseArgs(process.argv.slice(2), process.env);
+    const args = parseVerifierArguments(process.argv.slice(2), process.env);
     const artifactPath = resolve(process.cwd(), args.artifactPath);
     const artifact = readJson(artifactPath);
     const creationBytecode = artifact?.bytecode?.object;
