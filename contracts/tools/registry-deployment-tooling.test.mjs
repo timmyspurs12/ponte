@@ -17,6 +17,7 @@ import {
 } from "./registry-deployment-manifest.mjs";
 import {
   createFetchRpcClient,
+  parseVerifierArguments,
   REGISTRY_EVENT_TOPICS,
   REGISTRY_INTERFACE_SELECTORS,
   RegistryRpcError,
@@ -1074,5 +1075,63 @@ test("RPC client rejects query-string and fragment credentials in endpoint URLs"
   assert.throws(
     () => createFetchRpcClient("https://rpc.example/v2?apiKey=secret"),
     (error) => error.code === "RPC_URL_INVALID",
+  );
+});
+
+
+test("verifier reads both provider URLs and authentication values from environment variables", () => {
+  const args = parseVerifierArguments(
+    ["--manifest", "ponte-registry-deployment-manifest.json"],
+    {
+      PONTE_REGISTRY_RPC_URL: " https://arb-sepolia.g.alchemy.com/v2 ",
+      PONTE_REGISTRY_RPC_AUTHORIZATION: " alchemy-key ",
+      PONTE_REGISTRY_RPC_URL_SECONDARY:
+        " https://example.arbitrum-sepolia.quiknode.pro/ ",
+      PONTE_REGISTRY_RPC_X_TOKEN: " quicknode-token ",
+    },
+  );
+
+  assert.equal(args.rpcUrl, "https://arb-sepolia.g.alchemy.com/v2");
+  assert.equal(args.rpcAuthorization, "alchemy-key");
+  assert.equal(
+    args.rpcUrlSecondary,
+    "https://example.arbitrum-sepolia.quiknode.pro/",
+  );
+  assert.equal(args.rpcXToken, "quicknode-token");
+});
+
+test("verifier allows explicit endpoint URL overrides while keeping auth in environment", () => {
+  const args = parseVerifierArguments(
+    [
+      "--manifest",
+      "ponte-registry-deployment-manifest.json",
+      "--rpc-url",
+      "https://arb-sepolia.g.alchemy.com/v2",
+      "--rpc-url-secondary",
+      "https://example.arbitrum-sepolia.quiknode.pro/",
+    ],
+    {
+      PONTE_REGISTRY_RPC_AUTHORIZATION: "alchemy-key",
+      PONTE_REGISTRY_RPC_X_TOKEN: "quicknode-token",
+    },
+  );
+
+  assert.equal(args.rpcUrl, "https://arb-sepolia.g.alchemy.com/v2");
+  assert.equal(args.rpcUrlSecondary, "https://example.arbitrum-sepolia.quiknode.pro/");
+  assert.equal(args.rpcAuthorization, "alchemy-key");
+  assert.equal(args.rpcXToken, "quicknode-token");
+});
+
+test("verifier rejects secondary header credentials without a secondary endpoint", () => {
+  assert.throws(
+    () =>
+      parseVerifierArguments(
+        ["--manifest", "manifest.json"],
+        {
+          PONTE_REGISTRY_RPC_URL: "https://arb-sepolia.g.alchemy.com/v2",
+          PONTE_REGISTRY_RPC_X_TOKEN: "orphan-quicknode-token",
+        },
+      ),
+    (error) => error.code === "RPC_AUTH_CONFIGURATION_INVALID",
   );
 });
