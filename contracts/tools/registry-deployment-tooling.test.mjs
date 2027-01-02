@@ -801,9 +801,13 @@ test("long history does not exhaust the range-retry budget on successful pages",
     maxLogRangeRetries: 1,
   });
   assert.equal(result.status, "checks_passed");
-  assert.equal(ranges.length, 10);
+  assert.equal(ranges.length, 8);
   assert.equal(ranges[0].fromBlock, 12345n);
   assert.equal(ranges.at(-1).toBlock, 50000n);
+  assert.equal(
+    ranges.reduce((total, range) => total + range.toBlock - range.fromBlock + 1n, 0n),
+    37656n,
+  );
 });
 
 test("receipt constructor logs must contain exactly the two expected deployment events", async () => {
