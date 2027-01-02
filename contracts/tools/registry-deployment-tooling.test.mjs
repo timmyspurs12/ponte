@@ -168,12 +168,11 @@ function successfulRpc(overrides = {}) {
 
     if (method === "eth_getBlockByNumber") {
       const tag = params[0];
-      if (tag === "finalized") {
-        return overrides.finalizedBlock ?? {
-          number: "0x32c8",
-          hash: FINALIZED_BLOCK_HASH,
-        };
-      }
+      const finalizedBlock = overrides.finalizedBlock ?? {
+        number: "0x32c8",
+        hash: FINALIZED_BLOCK_HASH,
+      };
+      if (tag === "finalized") return finalizedBlock;
       if (tag === "0x3039") {
         if (Object.hasOwn(overrides, "canonicalBlock")) {
           return overrides.canonicalBlock;
@@ -185,10 +184,10 @@ function successfulRpc(overrides = {}) {
             : DEPLOYMENT_BLOCK_HASH,
         };
       }
-      if (tag === "0x32c8") {
+      if (tag === finalizedBlock.number) {
         return {
-          number: "0x32c8",
-          hash: overrides.pinnedBlockHash ?? FINALIZED_BLOCK_HASH,
+          number: finalizedBlock.number,
+          hash: overrides.pinnedBlockHash ?? finalizedBlock.hash,
         };
       }
       throw new Error("unexpected test block tag: " + tag);
@@ -388,6 +387,118 @@ test("manifest rejects noncanonical source verification metadata", () => {
       error instanceof DeploymentManifestValidationError &&
       error.code === "SOURCE_VERIFICATION_URL_INVALID",
   );
+});
+
+test("verification uses bounded default log chunks across a wider history interval", async () => {
+  const finalizedBlock = { number: "0x59d8", hash: FINALIZED_BLOCK_HASH };
+  const { rpc } = successfulRpc({ finalizedBlock });
+  const requestedRanges = [];
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      const range = {
+        fromBlock: BigInt(params[0].fromBlock),
+        toBlock: BigInt(params[0].toBlock),
+      };
+      requestedRanges.push(range);
+      const response = await rpc(method, params);
+      return range.fromBlock === 12345n ? response : [];
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, VERIFY_OPTIONS);
+  assert.equal(result.status, "checks_passed");
+  assert.deepEqual(
+    requestedRanges.map((range) => range.toBlock - range.fromBlock + 1n),
+    [5000n, 5000n, 656n],
+  );
+  assert.equal(requestedRanges[0].fromBlock, 12345n);
+  assert.equal(requestedRanges.at(-1).toBlock, 23000n);
+  for (let index = 1; index < requestedRanges.length; index += 1) {
+    assert.equal(
+      requestedRanges[index].fromBlock,
+      requestedRanges[index - 1].toBlock + 1n,
+    );
+  }
+});
+
+test("HTTP 400 log-range failures retry smaller chunks and preserve complete coverage", async () => {
+  const finalizedBlock = { number: "0x59d8", hash: FINALIZED_BLOCK_HASH };
+  const { rpc } = successfulRpc({ finalizedBlock });
+  const requestedRanges = [];
+  const acceptedRanges = [];
+  let rejectedLargeRange = false;
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      const range = {
+        fromBlock: BigInt(params[0].fromBlock),
+        toBlock: BigInt(params[0].toBlock),
+      };
+      range.size = range.toBlock - range.fromBlock + 1n;
+      requestedRanges.push(range);
+
+      if (range.size > 1000n && !rejectedLargeRange) {
+        rejectedLargeRange = true;
+        throw new RegistryRpcError("RPC_HTTP_FAILURE", {
+          category: "http_error",
+          httpStatus: 400,
+          method: "eth_getLogs",
+          message: "The RPC provider returned a non-success HTTP status.",
+        });
+      }
+
+      acceptedRanges.push(range);
+      const response = await rpc(method, params);
+      return range.fromBlock === 12345n ? response : [];
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+    ...VERIFY_OPTIONS,
+    logChunkSize: 5000,
+  });
+  assert.equal(result.status, "checks_passed");
+  assert.equal(rejectedLargeRange, true);
+  assert.equal(requestedRanges[0].size, 5000n);
+  assert.equal(requestedRanges[1].size, 2500n);
+  assert.deepEqual(
+    acceptedRanges.map((range) => range.size),
+    [2500n, 2500n, 2500n, 2500n, 656n],
+  );
+  assert.equal(acceptedRanges[0].fromBlock, 12345n);
+  assert.equal(acceptedRanges.at(-1).toBlock, 23000n);
+  for (let index = 1; index < acceptedRanges.length; index += 1) {
+    assert.equal(
+      acceptedRanges[index].fromBlock,
+      acceptedRanges[index - 1].toBlock + 1n,
+    );
+  }
+});
+
+test("history retries do not swallow generic HTTP failures", async () => {
+  const { rpc } = successfulRpc();
+  let calls = 0;
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      calls += 1;
+      throw new RegistryRpcError("RPC_HTTP_FAILURE", {
+        category: "provider_unavailable",
+        httpStatus: 503,
+        method: "eth_getLogs",
+        message: "The RPC provider returned a server error.",
+      });
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+    ...VERIFY_OPTIONS,
+    logChunkSize: 5000,
+  });
+  assert.equal(result.status, "rpc_error");
+  assert.equal(result.errorCode, "RPC_HTTP_FAILURE");
+  assert.equal(calls, 1);
 });
 
 test("verification reports a fixed successful result from controlled RPC responses", async () => {
@@ -641,6 +752,33 @@ test("history replay rejects logs returned outside the requested block chunk", a
   });
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "HISTORY_LOG_OUT_OF_RANGE");
+});
+
+test("history log-query budget prevents unbounded adaptive retries", async () => {
+  const finalizedBlock = { number: "0x59d8", hash: FINALIZED_BLOCK_HASH };
+  const { rpc } = successfulRpc({ finalizedBlock });
+  let calls = 0;
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      calls += 1;
+      throw new RegistryRpcError("RPC_HTTP_FAILURE", {
+        category: "http_error",
+        httpStatus: 400,
+        method: "eth_getLogs",
+        message: "The RPC provider returned a non-success HTTP status.",
+      });
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+    ...VERIFY_OPTIONS,
+    logChunkSize: 5000,
+    maxLogQueryAttempts: 3,
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorCode, "HISTORY_LOG_QUERY_BUDGET_EXCEEDED");
+  assert.equal(calls, 3);
 });
 
 test("receipt constructor logs must contain exactly the two expected deployment events", async () => {
@@ -956,6 +1094,38 @@ test("RPC client sanitizes archive errors and never returns raw provider message
         assert.match(error.providerDiagnostic.message, /archive-capable endpoint/);
         assert.equal(JSON.stringify(error.providerDiagnostic).includes(secret), false);
         assert.equal(JSON.stringify(error.providerDiagnostic).includes("https://"), false);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client classifies block-range rejection without exposing provider text", async () => {
+  const originalFetch = globalThis.fetch;
+  const privateDetail = "eth_getLogs and eth_newFilter are limited to a 10,000 blocks range";
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      jsonrpc: "2.0",
+      id: 1,
+      error: { code: -32602, message: privateDetail },
+    }),
+  });
+  try {
+    const rpc = createFetchRpcClient("https://rpc.example/v1");
+    await assert.rejects(
+      () => rpc("eth_getLogs", []),
+      (error) => {
+        assert.equal(error.code, "RPC_ERROR_RESPONSE");
+        assert.deepEqual(error.providerDiagnostic, {
+          category: "query_range_limit",
+          providerCode: -32602,
+          message:
+            "The RPC provider rejected the requested log-query range or response size.",
+        });
+        assert.equal(JSON.stringify(error.providerDiagnostic).includes(privateDetail), false);
         return true;
       },
     );

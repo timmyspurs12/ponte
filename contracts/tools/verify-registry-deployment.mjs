@@ -23,7 +23,8 @@ const { keccak256 } = sha3;
 const ZERO_ADDRESS = "0x" + "0".repeat(40);
 const ZERO_BYTES32 = "0x" + "0".repeat(64);
 const MAX_UINT64 = (1n << 64n) - 1n;
-const DEFAULT_LOG_CHUNK_SIZE = 50000n;
+const DEFAULT_LOG_CHUNK_SIZE = 5000n;
+const MAX_LOG_QUERY_ATTEMPTS = 5000;
 
 export const REGISTRY_INTERFACE_SELECTORS = Object.freeze({
   admin: "0x" + keccak256("admin()").slice(0, 8),
@@ -77,6 +78,18 @@ function sanitizeProviderError(error) {
       providerCode,
       message:
         "The RPC provider cannot serve historical state at the requested block. Use an archive-capable endpoint.",
+    };
+  }
+  const logRangeLimit =
+    /(?:eth_getLogs|eth_newFilter|log(?:s)? (?:query|request)).{0,120}(?:limit(?:ed)?|exceed|maximum|too many)|(?:block|log)[ -]range.{0,80}(?:limit|too large|exceed|maximum|less than)|(?:query returned more than|response size).{0,80}(?:limit|exceed|maximum)/i.test(
+      message,
+    );
+  if (logRangeLimit) {
+    return {
+      category: "query_range_limit",
+      providerCode,
+      message:
+        "The RPC provider rejected the requested log-query range or response size.",
     };
   }
   return {
@@ -404,23 +417,67 @@ async function fetchCompleteHistory(
   manifest,
   finalizedBlockNumber,
   chunkSize = DEFAULT_LOG_CHUNK_SIZE,
+  maxQueryAttempts = MAX_LOG_QUERY_ATTEMPTS,
 ) {
   const from = BigInt(manifest.deployment.blockNumber);
   const to = BigInt(finalizedBlockNumber);
   expect(to >= from, "FINALIZED_BLOCK_BEFORE_DEPLOYMENT");
   expect(chunkSize > 0n && chunkSize <= DEFAULT_LOG_CHUNK_SIZE, "LOG_CHUNK_SIZE_INVALID");
+  expect(
+    Number.isSafeInteger(maxQueryAttempts) &&
+      maxQueryAttempts > 0 &&
+      maxQueryAttempts <= MAX_LOG_QUERY_ATTEMPTS,
+    "LOG_QUERY_BUDGET_INVALID",
+  );
 
   const allLogs = [];
   let cursor = from;
+  let effectiveChunkSize = chunkSize;
+  let queryAttempts = 0;
   while (cursor <= to) {
-    const end = cursor + chunkSize - 1n > to ? to : cursor + chunkSize - 1n;
-    const response = await rpcCall("eth_getLogs", [
-      {
-        address: manifest.deployment.registryAddress,
-        fromBlock: decimalQuantity(cursor),
-        toBlock: decimalQuantity(end),
-      },
-    ]);
+    if (queryAttempts >= maxQueryAttempts) {
+      verifyFail("HISTORY_LOG_QUERY_BUDGET_EXCEEDED");
+    }
+    queryAttempts += 1;
+    const end =
+      cursor + effectiveChunkSize - 1n > to
+        ? to
+        : cursor + effectiveChunkSize - 1n;
+    let response;
+    try {
+      response = await rpcCall("eth_getLogs", [
+        {
+          address: manifest.deployment.registryAddress,
+          fromBlock: decimalQuantity(cursor),
+          toBlock: decimalQuantity(end),
+        },
+      ]);
+    } catch (error) {
+      // Retry explicit JSON-RPC range-limit errors, or HTTP 400/413 from
+      // eth_getLogs (the response body is deliberately never read). All other
+      // HTTP statuses, authentication, archive-state, and transport failures fail closed.
+      const diagnostic = error?.providerDiagnostic;
+      const explicitRpcRangeLimit =
+        error instanceof RegistryRpcError &&
+        error.code === "RPC_ERROR_RESPONSE" &&
+        diagnostic?.category === "query_range_limit";
+      const boundedHttpLogRangeFailure =
+        error instanceof RegistryRpcError &&
+        error.code === "RPC_HTTP_FAILURE" &&
+        diagnostic?.method === "eth_getLogs" &&
+        [400, 413].includes(diagnostic?.httpStatus);
+      const rangeLimited = explicitRpcRangeLimit || boundedHttpLogRangeFailure;
+
+      if (!rangeLimited || effectiveChunkSize <= 1n) throw error;
+
+      effectiveChunkSize =
+        effectiveChunkSize > 1000n
+          ? effectiveChunkSize / 2n
+          : effectiveChunkSize - 1n;
+      if (effectiveChunkSize < 1n) effectiveChunkSize = 1n;
+      continue;
+    }
+
     if (!Array.isArray(response)) verifyFail("HISTORY_LOGS_RESPONSE_INVALID");
     for (const log of response) {
       allLogs.push(
@@ -434,7 +491,6 @@ async function fetchCompleteHistory(
     }
     cursor = end + 1n;
   }
-
   allLogs.sort(compareLogs);
   const seen = new Set();
   const seenBlockIndices = new Set();
@@ -833,6 +889,8 @@ export async function verifyRegistryDeployment(
     const creationBytecode = normalizeRpcHex(options.creationBytecode);
     expect(creationBytecode !== "0x", "CREATION_BYTECODE_MISSING");
     const chunkSize = BigInt(options.logChunkSize ?? DEFAULT_LOG_CHUNK_SIZE);
+    const maxLogQueryAttempts =
+      options.maxLogQueryAttempts ?? MAX_LOG_QUERY_ATTEMPTS;
 
     const chainId = parseRpcQuantity(await rpcCall("eth_chainId", []));
     result.checks.chainId = check(ARBITRUM_SEPOLIA_CHAIN_ID, chainId);
@@ -979,6 +1037,7 @@ export async function verifyRegistryDeployment(
       manifest,
       pinnedBlock.number,
       chunkSize,
+      maxLogQueryAttempts,
     );
     const deploymentTransactionLogs = logs.filter(
       (log) => log.transactionHash === manifest.deployment.transactionHash,
