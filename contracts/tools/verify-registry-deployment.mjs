@@ -64,6 +64,49 @@ function rpcFail(code, providerDiagnostic = null) {
   throw new RegistryRpcError(code, providerDiagnostic);
 }
 
+// Throughput/quota wording must never be mistaken for a log-query range limit.
+const RATE_LIMIT_PROVIDER_MESSAGE =
+  /\b(?:rate[ -]?limit(?:ing|ed)?|throughput|compute[ -]?units?|quota|too many requests|requests? (?:limit|per|rate)|concurrent requests?|throttl(?:e|ed|ing)|usage limit|capacity limit|bandwidth)\b/i;
+const RANGE_OR_SIZE_RESTRICTION =
+  /\b(?:limit(?:ed|ing)?|exceed(?:s|ed|ing)?|max(?:imum)?|too (?:large|wide|big|many)|less than|no more than|at most|returned more than)\b/i;
+const LOG_BLOCK_RANGE_SUBJECT =
+  /\b(?:block|blocks)[ -]?(?:range|window)\b|\b\d[\d,]*\s*blocks?\s+range\b|\bblocks?\s+(?:per|of)\s+(?:query|request|filter)\b/i;
+const LOG_RESPONSE_SIZE_SUBJECT =
+  /\b(?:response[ -]?size|result[ -]?size|log[ -]?(?:response[ -]?)?size|log[ -]?results?|logs?|result[ -]?count)\b|\b(?:query returned|returned)\s+(?:more than\s+)?\d[\d,]*\s*(?:logs?|results?|entries?)\b/i;
+const MAX_SUBJECT_RESTRICTION_GAP = 80;
+
+function matchSpans(pattern, message) {
+  return [...message.matchAll(new RegExp(pattern.source, "gi"))].map((match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+}
+
+// Independently require an explicit subject and an explicit restriction near
+// each other in either order, so subject wording alone can never match.
+function hasNearbyRestriction(message, subject) {
+  const restrictions = matchSpans(RANGE_OR_SIZE_RESTRICTION, message);
+  const subjects = matchSpans(subject, message);
+  return restrictions.some((restriction) =>
+    subjects.some((candidate) => {
+      const gap = Math.max(
+        0,
+        candidate.start - restriction.end,
+        restriction.start - candidate.end,
+      );
+      return gap <= MAX_SUBJECT_RESTRICTION_GAP;
+    }),
+  );
+}
+
+function mentionsLogRangeOrResponseSizeLimit(message) {
+  if (RATE_LIMIT_PROVIDER_MESSAGE.test(message)) return false;
+  return (
+    hasNearbyRestriction(message, LOG_BLOCK_RANGE_SUBJECT) ||
+    hasNearbyRestriction(message, LOG_RESPONSE_SIZE_SUBJECT)
+  );
+}
+
 function sanitizeProviderError(error) {
   const providerCode = Number.isSafeInteger(error?.code) ? error.code : null;
   const message =
@@ -81,10 +124,9 @@ function sanitizeProviderError(error) {
         "The RPC provider cannot serve historical state at the requested block. Use an archive-capable endpoint.",
     };
   }
-  const logRangeLimit =
-    /(?:eth_getLogs|eth_newFilter|log(?:s)? (?:query|request)).{0,120}(?:limit(?:ed)?|exceed|maximum|too many)|(?:block|log)[ -]range.{0,80}(?:limit|too large|exceed|maximum|less than)|(?:query returned more than|response size).{0,80}(?:limit|exceed|maximum)/i.test(
-      message,
-    );
+  // Require an explicit block-range or response-size restriction; method name,
+  // JSON-RPC code, and generic/throughput limit wording are not sufficient.
+  const logRangeLimit = mentionsLogRangeOrResponseSizeLimit(message);
   if (logRangeLimit) {
     return {
       category: "query_range_limit",
@@ -473,20 +515,18 @@ async function fetchCompleteHistory(
         },
       ]);
     } catch (error) {
-      // Retry explicit JSON-RPC range-limit errors, or HTTP 400/413 from
-      // eth_getLogs (the response body is deliberately never read). All other
-      // HTTP statuses, authentication, archive-state, and transport failures fail closed.
+      // Only retry when the provider explicitly reported a log-query range or
+      // response-size limit via a sanitised JSON-RPC error diagnostic. HTTP 400
+      // and 413 statuses alone do not confirm a range limitation because the
+      // HTTP response body is deliberately never read; they must fail closed
+      // with their sanitised HTTP diagnostic rather than consuming adaptive
+      // range retries. All other HTTP statuses, authentication, archive-state,
+      // and transport failures fail closed as well.
       const diagnostic = error?.providerDiagnostic;
-      const explicitRpcRangeLimit =
+      const rangeLimited =
         error instanceof RegistryRpcError &&
         error.code === "RPC_ERROR_RESPONSE" &&
         diagnostic?.category === "query_range_limit";
-      const boundedHttpLogRangeFailure =
-        error instanceof RegistryRpcError &&
-        error.code === "RPC_HTTP_FAILURE" &&
-        diagnostic?.method === "eth_getLogs" &&
-        [400, 413].includes(diagnostic?.httpStatus);
-      const rangeLimited = explicitRpcRangeLimit || boundedHttpLogRangeFailure;
 
       if (!rangeLimited || effectiveChunkSize <= 1n) throw error;
       if (rangeRetries >= maxRangeRetries) {

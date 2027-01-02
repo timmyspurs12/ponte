@@ -422,7 +422,7 @@ test("verification uses bounded default log chunks across a wider history interv
   }
 });
 
-test("HTTP 400 log-range failures retry smaller chunks and preserve complete coverage", async () => {
+test("provider-confirmed log-range failures retry smaller chunks and preserve complete coverage", async () => {
   const finalizedBlock = { number: "0x59d8", hash: FINALIZED_BLOCK_HASH };
   const { rpc } = successfulRpc({ finalizedBlock });
   const requestedRanges = [];
@@ -439,11 +439,11 @@ test("HTTP 400 log-range failures retry smaller chunks and preserve complete cov
 
       if (range.size > 1000n && !rejectedLargeRange) {
         rejectedLargeRange = true;
-        throw new RegistryRpcError("RPC_HTTP_FAILURE", {
-          category: "http_error",
-          httpStatus: 400,
-          method: "eth_getLogs",
-          message: "The RPC provider returned a non-success HTTP status.",
+        throw new RegistryRpcError("RPC_ERROR_RESPONSE", {
+          category: "query_range_limit",
+          providerCode: -32602,
+          message:
+            "The RPC provider rejected the requested log-query range or response size.",
         });
       }
 
@@ -499,6 +499,92 @@ test("history retries do not swallow generic HTTP failures", async () => {
   assert.equal(result.status, "rpc_error");
   assert.equal(result.errorCode, "RPC_HTTP_FAILURE");
   assert.equal(calls, 1);
+});
+
+test("unrelated HTTP 400 and 413 log responses fail closed without range retries", async () => {
+  for (const httpStatus of [400, 413]) {
+    const { rpc } = successfulRpc();
+    let calls = 0;
+    const wrapped = async (method, params) => {
+      if (method === "eth_getLogs") {
+        calls += 1;
+        throw new RegistryRpcError("RPC_HTTP_FAILURE", {
+          category: "http_error",
+          httpStatus,
+          method: "eth_getLogs",
+          message: "The RPC provider returned a non-success HTTP status.",
+        });
+      }
+      return rpc(method, params);
+    };
+
+    const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+      ...VERIFY_OPTIONS,
+      logChunkSize: 5000,
+      maxLogRangeRetries: 3,
+    });
+    assert.equal(result.status, "rpc_error");
+    assert.equal(result.errorCode, "RPC_HTTP_FAILURE");
+    assert.deepEqual(result.providerDiagnostic, {
+      category: "http_error",
+      httpStatus,
+      method: "eth_getLogs",
+      message: "The RPC provider returned a non-success HTTP status.",
+    });
+    assert.equal(calls, 1);
+  }
+});
+
+test("HTTP 400 with a range-limit body fails closed without reading the body", async () => {
+  const originalFetch = globalThis.fetch;
+  const secret = "eth_getLogs is limited to a 10,000 blocks range; key=provider-secret";
+  let getLogsCalls = 0;
+  let bodyRead = false;
+  globalThis.fetch = async (_url, init) => {
+    const request = JSON.parse(init.body);
+    if (request.method === "eth_getLogs") {
+      getLogsCalls += 1;
+      return {
+        ok: false,
+        status: 400,
+        headers: { get: () => null },
+        text: async () => {
+          bodyRead = true;
+          return secret;
+        },
+        json: async () => {
+          bodyRead = true;
+          return { error: { code: -32602, message: secret } };
+        },
+      };
+    }
+    throw new Error("unexpected fetch method: " + request.method);
+  };
+
+  try {
+    const { rpc } = successfulRpc();
+    const fetchRpc = createFetchRpcClient("https://rpc.example/v1");
+    const wrapped = async (method, params) =>
+      method === "eth_getLogs" ? fetchRpc(method, params) : rpc(method, params);
+
+    const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+      ...VERIFY_OPTIONS,
+      maxLogRangeRetries: 3,
+    });
+    assert.equal(result.status, "rpc_error");
+    assert.equal(result.errorCode, "RPC_HTTP_FAILURE");
+    assert.deepEqual(result.providerDiagnostic, {
+      category: "http_error",
+      httpStatus: 400,
+      method: "eth_getLogs",
+      message: "The RPC provider returned a non-success HTTP status.",
+    });
+    assert.equal(getLogsCalls, 1);
+    assert.equal(bodyRead, false);
+    assert.equal(JSON.stringify(result).includes(secret), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("verification reports a fixed successful result from controlled RPC responses", async () => {
@@ -761,11 +847,11 @@ test("history range retry budget prevents unbounded adaptive reductions", async 
   const wrapped = async (method, params) => {
     if (method === "eth_getLogs") {
       calls += 1;
-      throw new RegistryRpcError("RPC_HTTP_FAILURE", {
-        category: "http_error",
-        httpStatus: 400,
-        method: "eth_getLogs",
-        message: "The RPC provider returned a non-success HTTP status.",
+      throw new RegistryRpcError("RPC_ERROR_RESPONSE", {
+        category: "query_range_limit",
+        providerCode: -32602,
+        message:
+          "The RPC provider rejected the requested log-query range or response size.",
       });
     }
     return rpc(method, params);
@@ -779,6 +865,102 @@ test("history range retry budget prevents unbounded adaptive reductions", async 
   assert.equal(result.status, "failed");
   assert.equal(result.errorCode, "HISTORY_LOG_RANGE_RETRY_BUDGET_EXCEEDED");
   assert.equal(calls, 4);
+});
+
+test("genuine JSON-RPC range-limit responses exhaust the adaptive retry budget without leaking provider text", async () => {
+  const originalFetch = globalThis.fetch;
+  const secret =
+    "eth_getLogs block range limit exceeded - max 10,000 blocks; secret=provider-token";
+  let getLogsCalls = 0;
+  globalThis.fetch = async (_url, init) => {
+    const request = JSON.parse(init.body);
+    if (request.method === "eth_getLogs") {
+      getLogsCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: request.id,
+          error: { code: -32602, message: secret },
+        }),
+      };
+    }
+    throw new Error("unexpected fetch method: " + request.method);
+  };
+
+  try {
+    const { rpc } = successfulRpc();
+    const fetchRpc = createFetchRpcClient("https://rpc.example/v1");
+    const wrapped = async (method, params) =>
+      method === "eth_getLogs" ? fetchRpc(method, params) : rpc(method, params);
+
+    const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+      ...VERIFY_OPTIONS,
+      logChunkSize: 5000,
+      maxLogRangeRetries: 2,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.errorCode, "HISTORY_LOG_RANGE_RETRY_BUDGET_EXCEEDED");
+    assert.equal(getLogsCalls, 3);
+    assert.equal(JSON.stringify(result).includes(secret), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("provider rate-limit errors fail closed without reducing chunks or consuming range retries", async () => {
+  const originalFetch = globalThis.fetch;
+  const finalizedBlock = { number: "0x59d8", hash: FINALIZED_BLOCK_HASH };
+  const { rpc } = successfulRpc({ finalizedBlock });
+  const secret = "eth_getLogs rate limit exceeded; api-key=provider-secret";
+  let getLogsCalls = 0;
+  let requestedRangeSize = null;
+  globalThis.fetch = async (_url, init) => {
+    const request = JSON.parse(init.body);
+    if (request.method === "eth_getLogs") {
+      getLogsCalls += 1;
+      requestedRangeSize =
+        BigInt(request.params[0].toBlock) - BigInt(request.params[0].fromBlock) + 1n;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: request.id,
+          error: { code: -32602, message: secret },
+        }),
+      };
+    }
+    throw new Error("unexpected fetch method: " + request.method);
+  };
+
+  try {
+    const fetchRpc = createFetchRpcClient("https://rpc.example/v1");
+    const wrapped = async (method, params) =>
+      method === "eth_getLogs" ? fetchRpc(method, params) : rpc(method, params);
+
+    const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+      ...VERIFY_OPTIONS,
+      logChunkSize: 5000,
+      maxLogRangeRetries: 3,
+    });
+    assert.equal(result.status, "rpc_error");
+    assert.equal(result.errorCode, "RPC_ERROR_RESPONSE");
+    assert.deepEqual(result.providerDiagnostic, {
+      category: "provider_rejected_request",
+      providerCode: -32602,
+      message:
+        "The RPC provider rejected a read request. Raw provider details were omitted.",
+    });
+    assert.equal(getLogsCalls, 1);
+    assert.equal(requestedRangeSize, 5000n);
+    assert.equal(JSON.stringify(result).includes(secret), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("long history does not exhaust the range-retry budget on successful pages", async () => {
@@ -1050,7 +1232,17 @@ test("RPC client reports safe HTTP status and method diagnostics without reading
         "The RPC provider returned a server error. Check provider status and retry guidance.",
     },
     {
+      status: 400,
+      category: "http_error",
+      message: "The RPC provider returned a non-success HTTP status.",
+    },
+    {
       status: 404,
+      category: "http_error",
+      message: "The RPC provider returned a non-success HTTP status.",
+    },
+    {
+      status: 413,
       category: "http_error",
       message: "The RPC provider returned a non-success HTTP status.",
     },
@@ -1184,6 +1376,69 @@ test("RPC client stops retrying HTTP 429 after the bounded retry budget", async 
   }
 });
 
+test("HTTP 429 Retry-After backoff stays independent of history range retries", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalTimeout = globalThis.setTimeout;
+  const delays = [];
+  let getLogsCalls = 0;
+  let rateLimitedOnce = false;
+  globalThis.setTimeout = (callback, ms) => {
+    delays.push(ms);
+    queueMicrotask(callback);
+    return 0;
+  };
+  globalThis.fetch = async (_url, init) => {
+    const request = JSON.parse(init.body);
+    if (request.method === "eth_getLogs") {
+      getLogsCalls += 1;
+      if (!rateLimitedOnce) {
+        rateLimitedOnce = true;
+        return {
+          ok: false,
+          status: 429,
+          headers: { get: (name) => name === "retry-after" ? "0" : null },
+          json: async () => {
+            throw new Error("429 response body must not be read");
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: request.id,
+          error: {
+            code: -32602,
+            message: "eth_getLogs is limited to a 10,000 blocks range",
+          },
+        }),
+      };
+    }
+    throw new Error("unexpected fetch method: " + request.method);
+  };
+
+  try {
+    const { rpc } = successfulRpc();
+    const fetchRpc = createFetchRpcClient("https://rpc.example/v1");
+    const wrapped = async (method, params) =>
+      method === "eth_getLogs" ? fetchRpc(method, params) : rpc(method, params);
+
+    const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+      ...VERIFY_OPTIONS,
+      maxLogRangeRetries: 1,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.errorCode, "HISTORY_LOG_RANGE_RETRY_BUDGET_EXCEEDED");
+    assert.deepEqual(delays, [0]);
+    assert.equal(getLogsCalls, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalTimeout;
+  }
+});
+
 test("RPC client sanitizes archive errors and never returns raw provider messages", async () => {
   const originalFetch = globalThis.fetch;
   const secret = "provider-secret-token";
@@ -1248,6 +1503,134 @@ test("RPC client classifies block-range rejection without exposing provider text
         return true;
       },
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client classifies explicit block-range and response-size restrictions as query_range_limit", async () => {
+  const originalFetch = globalThis.fetch;
+  const messages = [
+    "Maximum block range exceeded: the limit is 10,000 blocks",
+    "eth_getLogs is limited to a 10,000 blocks range",
+    "response size exceeds maximum allowed",
+    "query returned more than 10,000 log results",
+  ];
+
+  try {
+    for (const message of messages) {
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32602, message },
+        }),
+      });
+      const rpc = createFetchRpcClient("https://rpc.example/v1");
+      await assert.rejects(
+        () => rpc("eth_getLogs", []),
+        (error) => {
+          assert.equal(error.code, "RPC_ERROR_RESPONSE");
+          assert.deepEqual(error.providerDiagnostic, {
+            category: "query_range_limit",
+            providerCode: -32602,
+            message:
+              "The RPC provider rejected the requested log-query range or response size.",
+          });
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(message), false);
+          return true;
+        },
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client never classifies rate-limit, throughput, or generic limit errors as query_range_limit", async () => {
+  const originalFetch = globalThis.fetch;
+  const secret = "provider-private-detail";
+  const messages = [
+    "eth_getLogs rate limit exceeded",
+    "too many requests",
+    "request limit exceeded",
+    "compute unit rate limit exceeded",
+    "provider throughput limit exceeded",
+    "rate limit exceeded while scanning block range " + secret,
+    "eth_getLogs query limit exceeded " + secret,
+    "invalid params",
+    "eth_getLogs invalid parameter: topic filter " + secret,
+  ];
+
+  try {
+    for (const message of messages) {
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32602, message },
+        }),
+      });
+      const rpc = createFetchRpcClient("https://rpc.example/v1");
+      await assert.rejects(
+        () => rpc("eth_getLogs", []),
+        (error) => {
+          assert.equal(error.code, "RPC_ERROR_RESPONSE");
+          assert.deepEqual(error.providerDiagnostic, {
+            category: "provider_rejected_request",
+            providerCode: -32602,
+            message:
+              "The RPC provider rejected a read request. Raw provider details were omitted.",
+          });
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(secret), false);
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(message), false);
+          return true;
+        },
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client never classifies subject-only provider messages as query_range_limit", async () => {
+  const originalFetch = globalThis.fetch;
+  const messages = [
+    "block range",
+    "blocks per query",
+    "response size",
+    "10,000 blocks range",
+    "log results",
+  ];
+
+  try {
+    for (const message of messages) {
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32602, message },
+        }),
+      });
+      const rpc = createFetchRpcClient("https://rpc.example/v1");
+      await assert.rejects(
+        () => rpc("eth_getLogs", []),
+        (error) => {
+          assert.equal(error.code, "RPC_ERROR_RESPONSE");
+          assert.deepEqual(error.providerDiagnostic, {
+            category: "provider_rejected_request",
+            providerCode: -32602,
+            message:
+              "The RPC provider rejected a read request. Raw provider details were omitted.",
+          });
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(message), false);
+          return true;
+        },
+      );
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }
