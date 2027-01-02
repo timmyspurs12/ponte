@@ -854,6 +854,79 @@ test("archive-state RPC failures are returned with a safe actionable diagnostic"
   });
 });
 
+test("RPC client reports safe HTTP status and method diagnostics without reading response bodies", async () => {
+  const originalFetch = globalThis.fetch;
+  const secret = "opaque-provider-response-body";
+  const cases = [
+    {
+      status: 401,
+      category: "authentication_rejected",
+      message:
+        "The RPC provider rejected the configured credentials. Check the endpoint credential configuration.",
+    },
+    {
+      status: 403,
+      category: "access_denied",
+      message:
+        "The RPC provider denied access to this endpoint or method. Check endpoint permissions.",
+    },
+    {
+      status: 429,
+      category: "rate_limited",
+      message:
+        "The RPC provider rate-limited the request. Check the provider quota and retry guidance.",
+    },
+    {
+      status: 503,
+      category: "provider_unavailable",
+      message:
+        "The RPC provider returned a server error. Check provider status and retry guidance.",
+    },
+    {
+      status: 404,
+      category: "http_error",
+      message: "The RPC provider returned a non-success HTTP status.",
+    },
+  ];
+
+  try {
+    for (const item of cases) {
+      let responseBodyRead = false;
+      globalThis.fetch = async () => ({
+        ok: false,
+        status: item.status,
+        text: async () => {
+          responseBodyRead = true;
+          return secret;
+        },
+        json: async () => {
+          responseBodyRead = true;
+          return { error: { message: secret } };
+        },
+      });
+
+      const rpc = createFetchRpcClient("https://rpc.example/v1");
+      await assert.rejects(
+        () => rpc("eth_getLogs", []),
+        (error) => {
+          assert.equal(error.code, "RPC_HTTP_FAILURE");
+          assert.deepEqual(error.providerDiagnostic, {
+            category: item.category,
+            httpStatus: item.status,
+            method: "eth_getLogs",
+            message: item.message,
+          });
+          assert.equal(JSON.stringify(error.providerDiagnostic).includes(secret), false);
+          return true;
+        },
+      );
+      assert.equal(responseBodyRead, false);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("RPC client sanitizes archive errors and never returns raw provider messages", async () => {
   const originalFetch = globalThis.fetch;
   const secret = "provider-secret-token";
