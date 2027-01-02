@@ -1,0 +1,96 @@
+name: Registry deployment verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: registry-deployment-verification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Read-only Arbitrum Sepolia archive verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24.22.1"
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+
+      - name: Install locked contract dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=low
+
+      - name: Check Solidity formatting
+        run: npm run fmt:check
+
+      - name: Build the frozen Registry artifact
+        run: npm run build
+
+      - name: Run local contract tests
+        run: npm test
+
+      - name: Run deployment verifier tests
+        run: npm run test:deployment
+
+      - name: Validate committed manifest against the rebuilt artifact
+        run: npm run manifest:check -- --manifest ponte-registry-deployment-manifest.json
+
+      - name: Run two-provider read-only deployment verification
+        id: verify
+        shell: bash
+        env:
+          PONTE_REGISTRY_RPC_URL: ${{ secrets.PONTE_REGISTRY_RPC_URL }}
+          PONTE_REGISTRY_RPC_AUTHORIZATION: ${{ secrets.PONTE_REGISTRY_RPC_AUTHORIZATION }}
+          PONTE_REGISTRY_RPC_URL_SECONDARY: ${{ secrets.PONTE_REGISTRY_RPC_URL_SECONDARY }}
+          PONTE_REGISTRY_RPC_X_TOKEN: ${{ secrets.PONTE_REGISTRY_RPC_X_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          required_secrets=(
+            PONTE_REGISTRY_RPC_URL
+            PONTE_REGISTRY_RPC_AUTHORIZATION
+            PONTE_REGISTRY_RPC_URL_SECONDARY
+            PONTE_REGISTRY_RPC_X_TOKEN
+          )
+
+          for name in "${!required_secrets[@]}"; do
+            if [[ -z "${!name:-}" ]]; then
+              printf '::error::Missing required GitHub Actions secret: %s\n' "$name"
+              exit 1
+            fi
+          done
+
+          set +e
+          node ./tools/verify-registry-deployment.mjs \
+            --manifest ponte-registry-deployment-manifest.json \
+            > registry-verification.json
+          verification_status=$?
+          set -e
+
+          cat registry-verification.json
+          printf 'verification_exit_code=%s\n' "$verification_status" >> "$GITHUB_OUTPUT"
+          exit "$verification_status"
+
+      - name: Upload sanitised verification result
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ponte-registry-verification-${{ github.run_id }}
+          path: contracts/registry-verification.json
+          if-no-files-found: warn
+          retention-days: 14
