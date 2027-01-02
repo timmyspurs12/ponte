@@ -473,20 +473,18 @@ async function fetchCompleteHistory(
         },
       ]);
     } catch (error) {
-      // Retry explicit JSON-RPC range-limit errors, or HTTP 400/413 from
-      // eth_getLogs (the response body is deliberately never read). All other
-      // HTTP statuses, authentication, archive-state, and transport failures fail closed.
+      // Only retry when the provider explicitly reported a log-query range or
+      // response-size limit via a sanitised JSON-RPC error diagnostic. HTTP 400
+      // and 413 statuses alone do not confirm a range limitation because the
+      // HTTP response body is deliberately never read; they must fail closed
+      // with their sanitised HTTP diagnostic rather than consuming adaptive
+      // range retries. All other HTTP statuses, authentication, archive-state,
+      // and transport failures fail closed as well.
       const diagnostic = error?.providerDiagnostic;
-      const explicitRpcRangeLimit =
+      const rangeLimited =
         error instanceof RegistryRpcError &&
         error.code === "RPC_ERROR_RESPONSE" &&
         diagnostic?.category === "query_range_limit";
-      const boundedHttpLogRangeFailure =
-        error instanceof RegistryRpcError &&
-        error.code === "RPC_HTTP_FAILURE" &&
-        diagnostic?.method === "eth_getLogs" &&
-        [400, 413].includes(diagnostic?.httpStatus);
-      const rangeLimited = explicitRpcRangeLimit || boundedHttpLogRangeFailure;
 
       if (!rangeLimited || effectiveChunkSize <= 1n) throw error;
       if (rangeRetries >= maxRangeRetries) {
