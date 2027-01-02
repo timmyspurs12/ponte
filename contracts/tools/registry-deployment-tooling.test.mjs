@@ -20,6 +20,7 @@ import {
   REGISTRY_EVENT_TOPICS,
   REGISTRY_INTERFACE_SELECTORS,
   RegistryRpcError,
+  appendNotCheckedUnique,
   compareRegistryVerificationResults,
   verifyRegistryDeployment,
 } from "./verify-registry-deployment.mjs";
@@ -192,6 +193,14 @@ function successfulRpc(overrides = {}) {
     }
 
     if (method === "eth_getCode") {
+      if (overrides.archiveStateFailure && params[1] === "0x3039") {
+        throw new RegistryRpcError("RPC_ERROR_RESPONSE", {
+          category: "archive_state_unavailable",
+          providerCode: -32000,
+          message:
+            "The RPC provider cannot serve historical state at the requested block. Use an archive-capable endpoint.",
+        });
+      }
       if (params[1] === "0x3039") {
         return overrides.codeAtDeployment ?? overrides.code ?? DEMO_RUNTIME_BYTECODE;
       }
@@ -827,4 +836,88 @@ test("verification refreshes the finalized head after history replay", async () 
     ).length,
     2,
   );
+});
+
+
+test("archive-state RPC failures are returned with a safe actionable diagnostic", async () => {
+  const { rpc } = successfulRpc({ archiveStateFailure: true });
+  const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
+  assert.equal(result.status, "rpc_error");
+  assert.equal(result.errorCode, "RPC_ERROR_RESPONSE");
+  assert.deepEqual(result.providerDiagnostic, {
+    category: "archive_state_unavailable",
+    providerCode: -32000,
+    message:
+      "The RPC provider cannot serve historical state at the requested block. Use an archive-capable endpoint.",
+  });
+});
+
+test("RPC client sanitizes archive errors and never returns raw provider messages", async () => {
+  const originalFetch = globalThis.fetch;
+  const secret = "provider-secret-token";
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      jsonrpc: "2.0",
+      id: 1,
+      error: {
+        code: -32000,
+        message:
+          "historical state is not available; authorization token " +
+          secret +
+          " at https://rpc.example/" +
+          secret,
+      },
+    }),
+  });
+  try {
+    const rpc = createFetchRpcClient("https://rpc.example/v1");
+    await assert.rejects(
+      () => rpc("eth_getCode", [REGISTRY_ADDRESS, "0x123"]),
+      (error) => {
+        assert.equal(error.code, "RPC_ERROR_RESPONSE");
+        assert.equal(error.providerDiagnostic.category, "archive_state_unavailable");
+        assert.equal(error.providerDiagnostic.providerCode, -32000);
+        assert.match(error.providerDiagnostic.message, /archive-capable endpoint/);
+        assert.equal(JSON.stringify(error.providerDiagnostic).includes(secret), false);
+        assert.equal(JSON.stringify(error.providerDiagnostic).includes("https://"), false);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("RPC client omits arbitrary provider text for non-archive errors", async () => {
+  const originalFetch = globalThis.fetch;
+  const secret = "opaque-provider-detail";
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      jsonrpc: "2.0",
+      id: 1,
+      error: { code: -32005, message: "rate limit " + secret },
+    }),
+  });
+  try {
+    const rpc = createFetchRpcClient("https://rpc.example/v1");
+    await assert.rejects(
+      () => rpc("eth_getLogs", []),
+      (error) => {
+        assert.equal(error.providerDiagnostic.category, "provider_rejected_request");
+        assert.equal(error.providerDiagnostic.providerCode, -32005);
+        assert.equal(JSON.stringify(error.providerDiagnostic).includes(secret), false);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("notChecked entries are deduplicated when endpoint independence remains unverified", () => {
+  const scope = { notChecked: ["rpc_provider_independence"] };
+  appendNotCheckedUnique(scope, "rpc_provider_independence");
+  assert.deepEqual(scope.notChecked, ["rpc_provider_independence"]);
 });
