@@ -754,7 +754,7 @@ test("history replay rejects logs returned outside the requested block chunk", a
   assert.equal(result.errorCode, "HISTORY_LOG_OUT_OF_RANGE");
 });
 
-test("history log-query budget prevents unbounded adaptive retries", async () => {
+test("history range retry budget prevents unbounded adaptive reductions", async () => {
   const finalizedBlock = { number: "0x59d8", hash: FINALIZED_BLOCK_HASH };
   const { rpc } = successfulRpc({ finalizedBlock });
   let calls = 0;
@@ -774,11 +774,36 @@ test("history log-query budget prevents unbounded adaptive retries", async () =>
   const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
     ...VERIFY_OPTIONS,
     logChunkSize: 5000,
-    maxLogQueryAttempts: 3,
+    maxLogRangeRetries: 3,
   });
   assert.equal(result.status, "failed");
-  assert.equal(result.errorCode, "HISTORY_LOG_QUERY_BUDGET_EXCEEDED");
-  assert.equal(calls, 3);
+  assert.equal(result.errorCode, "HISTORY_LOG_RANGE_RETRY_BUDGET_EXCEEDED");
+  assert.equal(calls, 4);
+});
+
+test("long history does not exhaust the range-retry budget on successful pages", async () => {
+  const finalizedBlock = { number: "0xc350", hash: FINALIZED_BLOCK_HASH };
+  const { rpc } = successfulRpc({ finalizedBlock });
+  const ranges = [];
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      const fromBlock = BigInt(params[0].fromBlock);
+      const toBlock = BigInt(params[0].toBlock);
+      ranges.push({ fromBlock, toBlock });
+      const response = await rpc(method, params);
+      return fromBlock === 12345n ? response : [];
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+    ...VERIFY_OPTIONS,
+    maxLogRangeRetries: 1,
+  });
+  assert.equal(result.status, "checks_passed");
+  assert.equal(ranges.length, 10);
+  assert.equal(ranges[0].fromBlock, 12345n);
+  assert.equal(ranges.at(-1).toBlock, 50000n);
 });
 
 test("receipt constructor logs must contain exactly the two expected deployment events", async () => {
