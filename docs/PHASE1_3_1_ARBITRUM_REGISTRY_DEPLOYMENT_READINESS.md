@@ -171,32 +171,32 @@ The command proves manifest/build identity agreement; it does not prove that the
 
 ## 6. Independent read-only deployment verification
 
-\`contracts/tools/verify-registry-deployment.mjs\` performs read-only deployment and state verification against the manifest and freshly rebuilt local artifact. It is invoked with one or two HTTPS JSON-RPC endpoints:
+`contracts/tools/verify-registry-deployment.mjs` performs read-only deployment and state verification against the manifest and freshly rebuilt local artifact. It is invoked with one or two HTTPS JSON-RPC endpoints:
 
-\`\`\`sh
+```sh
 npm run verify:deployment -- \\
   --manifest path/to/authorized-deployment-manifest.json \\
   --rpc-url https://<primary-archive-rpc-endpoint> \\
   --rpc-url-secondary https://<secondary-archive-rpc-endpoint>
-\`\`\`
+```
 
-**Both endpoints must provide archive-state access** for the registry deployment block and support the complete \`eth_getLogs\` range from deployment through the chosen finalized block. Ordinary pruned/public endpoints may not serve historical \`eth_getCode\` state. When the provider reports that historical state is unavailable, the verifier fails closed and emits a sanitised \`providerDiagnostic\` recommending an archive-capable endpoint; raw provider messages, URLs and credentials are not included.
+**Both endpoints must provide archive-state access** for the registry deployment block and support the complete `eth_getLogs` range from deployment through the chosen finalized block. Ordinary pruned/public endpoints may not serve historical `eth_getCode` state. When the provider reports that historical state is unavailable, the verifier fails closed and emits a sanitised `providerDiagnostic` recommending an archive-capable endpoint; raw provider messages, URLs and credentials are not included.
 
 The verifier validates the manifest against the locally rebuilt artifact, then checks:
 
-1. \`eth_chainId\` against \`421614\`;
+1. `eth_chainId` against `421614`;
 2. the deployment receipt, including transaction hash, successful status, contract address, block number and block hash;
-3. the deployment transaction via \`eth_getTransactionByHash\`, requiring contract creation and exact equality between transaction input and rebuilt creation bytecode plus the ABI-encoded manifest constructor arguments;
+3. the deployment transaction via `eth_getTransactionByHash`, requiring contract creation and exact equality between transaction input and rebuilt creation bytecode plus the ABI-encoded manifest constructor arguments;
 4. the two constructor events, including emitting contract, event topics, indexed role addresses, event data, transaction and block provenance;
-5. the canonical deployment block and a pinned \`finalized\` block;
+5. the canonical deployment block and a pinned `finalized` block;
 6. runtime bytecode hashes at both the deployment and finalized blocks;
 7. the complete Registry event history, fetched in bounded inclusive chunks from the deployment block through the pinned finalized block, with log metadata and event-block hashes checked;
 8. replayed administrator, pending administrator, attestor and evidence-head state, reconciled against on-chain getters at the pinned finalized block; and
 9. the finalized head and pinned block hash again after history replay and state reconciliation.
 
-The two-endpoint mode resolves the primary endpoint's finalized block and requires the secondary to verify the same block number and hash. It compares the deployment transaction, runtime bytecode, reconstructed state and complete event-history fingerprint. The tool rejects URLs with the same origin. Different origins do not prove independent provider ownership; that remains an operator responsibility and is disclosed in \`scope.notChecked\`.
+The two-endpoint mode resolves the primary endpoint's finalized block and requires the secondary to verify the same block number and hash. It compares the deployment transaction, runtime bytecode, reconstructed state and complete event-history fingerprint. The tool rejects URLs with the same origin. Different origins do not prove independent provider ownership; that remains an operator responsibility and is disclosed in `scope.notChecked`.
 
-A result of \`checks_passed\` means the implemented checks passed. It is not a human audit, independent sign-off or permission to enable the confirmation worker. A single-endpoint run exits \`2\` to indicate that endpoint corroboration is missing. Two matching endpoints exit \`0\`; verification failures exit \`1\`. Wrappers must preserve and inspect the process exit code rather than infer success from the JSON status alone.
+A result of `checks_passed` means the implemented checks passed. It is not a human audit, independent sign-off or permission to enable the confirmation worker. A single-endpoint run exits `2` to indicate that endpoint corroboration is missing. Two matching endpoints exit `0`; verification failures exit `1`. Wrappers must preserve and inspect the process exit code rather than infer success from the JSON status alone.
 
 RPC URLs are supplied as command-line arguments and may be visible to other processes under the same host account. Prefer keyless endpoints and run the command in a restricted operator session. Do not expose API-key-bearing URLs in shell history, logs or support material.
 
