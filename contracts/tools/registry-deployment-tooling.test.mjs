@@ -390,6 +390,83 @@ test("manifest rejects noncanonical source verification metadata", () => {
   );
 });
 
+test("verification uses bounded default log chunks", async () => {
+  let observedRange = null;
+  const { rpc } = successfulRpc();
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      observedRange = {
+        fromBlock: BigInt(params[0].fromBlock),
+        toBlock: BigInt(params[0].toBlock),
+      };
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, VERIFY_OPTIONS);
+  assert.equal(result.status, "checks_passed");
+  assert.equal(observedRange.toBlock - observedRange.fromBlock + 1n, 5000n);
+});
+
+test("history range-limit errors retry with smaller chunks and preserve full coverage", async () => {
+  const { rpc } = successfulRpc();
+  const requestedRanges = [];
+  let rejectedLargeRange = false;
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      const fromBlock = BigInt(params[0].fromBlock);
+      const toBlock = BigInt(params[0].toBlock);
+      const size = toBlock - fromBlock + 1n;
+      requestedRanges.push({ fromBlock, toBlock, size });
+      if (size > 1000n && !rejectedLargeRange) {
+        rejectedLargeRange = true;
+        throw new RegistryRpcError("RPC_ERROR_RESPONSE", {
+          category: "provider_rejected_request",
+          providerCode: -32602,
+          message: "The RPC provider rejected a block range limit.",
+        });
+      }
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+    ...VERIFY_OPTIONS,
+    logChunkSize: 5000,
+  });
+  assert.equal(result.status, "checks_passed");
+  assert.equal(rejectedLargeRange, true);
+  assert.equal(requestedRanges[0].size, 5000n);
+  assert.ok(requestedRanges.some((range) => range.size === 2500n));
+  assert.ok(requestedRanges.some((range) => range.fromBlock === 12345n));
+  assert.ok(requestedRanges.some((range) => range.toBlock === 13000n));
+});
+
+test("history retries do not swallow generic HTTP failures", async () => {
+  const { rpc } = successfulRpc();
+  let calls = 0;
+  const wrapped = async (method, params) => {
+    if (method === "eth_getLogs") {
+      calls += 1;
+      throw new RegistryRpcError("RPC_HTTP_FAILURE", {
+        category: "http_error",
+        httpStatus: 400,
+        method: "eth_getLogs",
+        message: "The RPC provider returned a non-success HTTP status.",
+      });
+    }
+    return rpc(method, params);
+  };
+
+  const result = await verifyRegistryDeployment(fixtureManifest(), wrapped, {
+    ...VERIFY_OPTIONS,
+    logChunkSize: 5000,
+  });
+  assert.equal(result.status, "rpc_error");
+  assert.equal(result.errorCode, "RPC_HTTP_FAILURE");
+  assert.equal(calls, 1);
+});
+
 test("verification reports a fixed successful result from controlled RPC responses", async () => {
   const { rpc, calls } = successfulRpc();
   const result = await verifyRegistryDeployment(fixtureManifest(), rpc, VERIFY_OPTIONS);
